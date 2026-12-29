@@ -4,6 +4,14 @@ import { mapOpenLibraryDoc } from '../src/main/providers/openLibrary';
 import { searchInternetArchive, resolveArchiveDownload } from '../src/main/providers/internetArchive';
 import { cleanWikisourceHtml } from '../src/main/providers/wikisource';
 import { parseArxivAtomXml } from '../src/main/providers/arxiv';
+import { parseOpds12Xml, parseOpds20Json } from '../src/main/providers/opdsProvider';
+import { parseStandardEbooksHtml, parseLocResponse } from '../src/main/providers/classicProviders';
+import { parseShugePosts, filterCtextTitles } from '../src/main/providers/chineseProviders';
+import {
+  parseOpenStaxResponse,
+  parseOpenTextbookLibraryResponse,
+  parseGoogleBooksResponse,
+} from '../src/main/providers/academicProviders';
 import { dedupeAndRankBooks } from '../src/main/providers/registry';
 import type { BookRecord } from '../src/shared/types';
 
@@ -498,5 +506,154 @@ describe('dedupeAndRankBooks', () => {
     const readable = book({ id: 'gutenberg:9', sourceId: '9', title: 'Dune', authors: ['B'], downloads: 1 });
     const ranked = dedupeAndRankBooks([external, readable], 'Dune');
     expect(ranked.map(b => b.copyright.readableInApp)).toEqual([true, false]);
+  });
+});
+
+describe('OPDS 1.2 / 2.0 parsers', () => {
+  it('parseOpds12Xml skips navigation entries and extracts EPUB acquisition + cover links', () => {
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Custom Feed</title>
+  <entry>
+    <id>urn:nav:1</id>
+    <title>Browse Subjects</title>
+    <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="/subjects.xml"/>
+  </entry>
+  <entry>
+    <id>urn:book:42</id>
+    <title>Meditations</title>
+    <author><name>Marcus Aurelius</name></author>
+    <summary>Stoic reflections.</summary>
+    <link rel="http://opds-spec.org/image" type="image/jpeg" href="/covers/42.jpg"/>
+    <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="/books/42.epub"/>
+  </entry>
+</feed>`;
+    const books = parseOpds12Xml(xml, 'https://catalog.example.org/opds.xml', 'My OPDS');
+    expect(books).toHaveLength(1);
+    expect(books[0].title).toBe('Meditations');
+    expect(books[0].authors).toEqual(['Marcus Aurelius']);
+    expect(books[0].coverUrl).toBe('https://catalog.example.org/covers/42.jpg');
+    expect(books[0].formats.epub).toBe('https://catalog.example.org/books/42.epub');
+    expect(books[0].copyright.readableInApp).toBe(true);
+  });
+
+  it('parseOpds20Json parses publications and groups with images and acquisition links', () => {
+    const feed = {
+      metadata: { title: 'OPDS 2 Feed' },
+      publications: [
+        {
+          metadata: { title: 'Republic', identifier: 'urn:rep', author: { name: 'Plato' }, language: 'en', published: '2020-01-01' },
+          images: [{ href: '/img/rep.png' }],
+          links: [{ rel: 'http://opds-spec.org/acquisition', type: 'application/epub+zip', href: '/dl/rep.epub' }],
+        },
+      ],
+      groups: [
+        {
+          publications: [
+            {
+              metadata: { title: 'Poetics', identifier: 'urn:poe', author: 'Aristotle', language: ['en'] },
+              links: [{ rel: 'http://opds-spec.org/acquisition', type: 'application/pdf', href: '/dl/poe.pdf' }],
+            },
+          ],
+        },
+      ],
+    };
+    const books = parseOpds20Json(feed, 'https://opds2.example.org/feed.json', 'OPDS2');
+    expect(books.map(b => b.title)).toEqual(['Republic', 'Poetics']);
+    expect(books[0].coverUrl).toBe('https://opds2.example.org/img/rep.png');
+    expect(books[0].formats.epub).toBe('https://opds2.example.org/dl/rep.epub');
+    expect(books[1].formats.pdf).toBe('https://opds2.example.org/dl/poe.pdf');
+  });
+});
+
+describe('Classic, Chinese & Academic open source parsers', () => {
+  it('parseStandardEbooksHtml and parseLocResponse map official catalog entries safely', () => {
+    const seHtml = `<ul><li typeof="schema:Book" about="/ebooks/jane-austen/pride-and-prejudice">
+      <p><a href="/ebooks/jane-austen/pride-and-prejudice"><span property="schema:name">Pride and Prejudice</span></a></p>
+      <p class="author">Jane Austen</p>
+      <img src="/images/covers/pride.jpg" />
+    </li></ul>`;
+    const se = parseStandardEbooksHtml(seHtml);
+    expect(se).toHaveLength(1);
+    expect(se[0].id).toBe('standard_ebooks:jane-austen/pride-and-prejudice');
+    expect(se[0].copyright.attributionUrl).toBe('https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice');
+
+    const loc = parseLocResponse({
+      results: [{
+        title: 'Walden',
+        url: 'http://www.loc.gov/item/01000001/',
+        contributor: ['Thoreau, Henry David'],
+        language: ['english'],
+        date: '1854',
+        image_url: ['http://tile.loc.gov/img.jpg#h=200'],
+      }],
+    });
+    expect(loc).toHaveLength(1);
+    expect(loc[0].source).toBe('loc');
+    expect(loc[0].language).toBe('en');
+    expect(loc[0].coverUrl).toBe('https://tile.loc.gov/img.jpg');
+    expect(loc[0].publishYear).toBe(1854);
+  });
+
+  it('parseShugePosts attaches readableInApp only for direct shuge.org PDFs and filterCtextTitles ranks matches', () => {
+    const shuge = parseShugePosts([
+      {
+        id: 101,
+        title: { rendered: '道德經 &#8211; 宋刻本' },
+        link: 'https://new.shuge.org/view/dao_de_jing/',
+        content: { rendered: '<p><a href="https://files.shuge.org/dao.pdf">PDF</a></p>' },
+        _embedded: { 'wp:featuredmedia': [{ source_url: 'https://new.shuge.org/cover.jpg' }] },
+      },
+      {
+        id: 102,
+        title: { rendered: '世說新語' },
+        link: 'https://new.shuge.org/view/shishuo/',
+        content: { rendered: '<p>影像预览页</p>' },
+      },
+    ]);
+    expect(shuge).toHaveLength(2);
+    expect(shuge[0].copyright.readableInApp).toBe(true);
+    expect(shuge[0].formats.pdf).toBe('https://files.shuge.org/dao.pdf');
+    expect(shuge[1].copyright.readableInApp).toBe(false);
+
+    const ctext = filterCtextTitles(
+      { books: [{ title: '論語注疏', urn: 'ctp:lunyu-zs' }, { title: '論語', urn: 'ctp:analects' }] },
+      '論語',
+    );
+    expect(ctext.map(b => b.title)).toEqual(['論語', '論語注疏']);
+    expect(ctext[0].ctextUrn).toBe('ctp:analects');
+    expect(ctext[0].copyright.readableInApp).toBe(true);
+  });
+
+  it('parseOpenStaxResponse, parseOpenTextbookLibraryResponse, and parseGoogleBooksResponse filter cleanly', () => {
+    const openstax = parseOpenStaxResponse(
+      { items: [{ title: 'Calculus Volume 1', slug: 'calculus-volume-1', book_subjects: [{ subject_name: 'Math' }] }] },
+      'calculus',
+    );
+    expect(openstax).toHaveLength(1);
+    expect(openstax[0].id).toBe('openstax:calculus-volume-1');
+
+    const otl = parseOpenTextbookLibraryResponse({
+      data: [{
+        id: 55,
+        title: 'Linear Algebra',
+        contributors: [{ first_name: 'Jim', last_name: 'Hefferon' }],
+        formats: [{ url: 'https://open.umn.edu/files/la.pdf' }],
+        copyright_year: 2020,
+      }],
+    });
+    expect(otl).toHaveLength(1);
+    expect(otl[0].copyright.readableInApp).toBe(true);
+    expect(otl[0].formats.pdf).toBe('https://open.umn.edu/files/la.pdf');
+
+    const gbooks = parseGoogleBooksResponse({
+      items: [
+        { id: 'paid1', volumeInfo: { title: 'Paid Only' }, accessInfo: { publicDomain: false, viewability: 'PARTIAL' } },
+        { id: 'pd1', volumeInfo: { title: 'Free Classic', infoLink: 'https://books.google.com/pd1' }, accessInfo: { publicDomain: true, viewability: 'ALL_PAGES' } },
+      ],
+    });
+    expect(gbooks).toHaveLength(1);
+    expect(gbooks[0].id).toBe('google_books:pd1');
+    expect(gbooks[0].copyright.tier).toBe('public_domain');
   });
 });

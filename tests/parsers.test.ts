@@ -118,6 +118,77 @@ describe('parseEpubBuffer', () => {
     await expect(parseEpubBuffer(await zip.generateAsync({ type: 'nodebuffer' })))
       .rejects.toThrow('EPUB 缺少文件');
   });
+
+  async function buildStitchedGutenbergEpub(parts: Array<{ name: string; body: string }>): Promise<Buffer> {
+    const zip = new JSZip();
+    zip.file('mimetype', 'application/epub+zip');
+    zip.file('META-INF/container.xml', `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`);
+    const manifestItems = parts.map((p, i) => `<item id="p${i}" href="${p.name}" media-type="application/xhtml+xml"/>`).join('\n');
+    const spineItems = parts.map((_, i) => `<itemref idref="p${i}"/>`).join('\n');
+    zip.file('OEBPS/content.opf', `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Stitched</dc:title></metadata>
+  <manifest>${manifestItems}</manifest>
+  <spine>${spineItems}</spine>
+</package>`);
+    for (const part of parts) {
+      zip.file(`OEBPS/${part.name}`, `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body>${part.body}</body></html>`);
+    }
+    return zip.generateAsync({ type: 'nodebuffer' });
+  }
+
+  it('stitches Walden-style multi-file Gutenberg EPUBs on editorial <h2> without duplicating Economy', async () => {
+    const epub = await buildStitchedGutenbergEpub([
+      {
+        name: '205-h-0.htm.html',
+        body: '<h2>Contents</h2><p><a href="#e">Economy</a></p><h2>Economy</h2><p>When I wrote the following pages I lived alone in the woods a mile from any neighbor in a house which I had built myself on the shore of Walden Pond in Concord Massachusetts and earned my living by the labor of my hands only.</p>',
+      },
+      {
+        name: '205-h-1.htm.html',
+        body: '<p>Continuation of Economy across a Gutenberg split boundary with many additional reflections on shelter and simplicity.</p><h2>Where I Lived, and What I Lived For</h2><p>At a certain season of our life we are accustomed to consider every spot as the possible site of a house.</p><h2>THE FULL PROJECT GUTENBERG LICENSE</h2><p>License text to drop.</p>',
+      },
+    ]);
+    const chapters = await parseEpubBuffer(epub);
+    expect(chapters.map(c => c.title)).toEqual(['Economy', 'Where I Lived, and What I Lived For']);
+    expect(chapters[0].plainText).toContain('Continuation of Economy');
+    expect(chapters.map(c => c.plainText).join(' ')).not.toContain('License text to drop');
+    expect(detectStartChapterIndex(chapters, 'Walden')).toBe(0);
+  });
+
+  it('stitches Gatsby-style multi-file Gutenberg EPUBs with bare Roman numerals I..IX', async () => {
+    const mkChap = (num: string) =>
+      `<h2>${num}</h2><p>${Array.from({ length: 45 }, () => 'prose').join(' ')} section ${num}.</p>`;
+    const epub = await buildStitchedGutenbergEpub([
+      { name: '64317-h-0.htm.html', body: '<h1>The Great Gatsby</h1>' + mkChap('I') + mkChap('II') + mkChap('III') + mkChap('IV') },
+      { name: '64317-h-1.htm.html', body: mkChap('V') + mkChap('VI') + mkChap('VII') + mkChap('VIII') + mkChap('IX') },
+    ]);
+    const chapters = await parseEpubBuffer(epub);
+    expect(chapters.map(c => c.title)).toEqual(['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX']);
+    expect(detectStartChapterIndex(chapters, 'The Great Gatsby')).toBe(0);
+  });
+
+  it('merges short ACT I divider into ACT I · SCENE I and skips Hamlet title/cast front matter', async () => {
+    const actProse = Array.from({ length: 45 }, () => 'Elsinore').join(' ');
+    const epub = await buildStitchedGutenbergEpub([
+      {
+        name: '1524-h-0.htm.html',
+        body: '<h2>THE TRAGEDY OF HAMLET</h2><p>By William Shakespeare</p><h2>ACT I</h2><h3>SCENE I. Elsinore. A platform before the Castle.</h3><p>' + actProse + '</p>',
+      },
+      {
+        name: '1524-h-1.htm.html',
+        body: '<h3>SCENE II. A Room of State in the Castle.</h3><p>' + actProse + '</p>',
+      },
+    ]);
+    const chapters = await parseEpubBuffer(epub);
+    expect(chapters.map(c => c.title)).toEqual([
+      'ACT I · SCENE I. Elsinore. A platform before the Castle.',
+      'SCENE II. A Room of State in the Castle.',
+    ]);
+    expect(detectStartChapterIndex(chapters, 'Hamlet')).toBe(0);
+  });
 });
 
 describe('sanitizeBookHtml', () => {

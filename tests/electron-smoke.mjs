@@ -288,6 +288,26 @@ async function stepBookshelf() {
   return `${count} loaded book(s) on shelf, view toggle present`;
 }
 
+// Step 6: Settings modal — Source Manager (17 sources + custom OPDS) & Temp Cache panel.
+async function stepSettings() {
+  await evaluate(`document.querySelector('[data-testid="nav-settings"]').click(); true`);
+  await waitFor(
+    `!!document.querySelector('[data-testid="settings-modal"]') && !!document.querySelector('[data-testid="source-toggle-gutenberg"]')`,
+    10_000, 'settings modal sources tab',
+  );
+  await sleep(600);
+  await screenshot('song-settings.png');
+  const sourceCount = await evaluate(`document.querySelectorAll('[data-testid^="source-toggle-"]').length`);
+  await evaluate(`document.querySelector('[data-testid="settings-tab-cache"]').click(); true`);
+  await waitFor(
+    `!!document.querySelector('[data-testid="cache-memory-only-toggle"]') && !!document.querySelector('[data-testid="cache-clear-btn"]')`,
+    10_000, 'settings cache tab',
+  );
+  await sleep(600);
+  await screenshot('song-cache.png');
+  return `${sourceCount} built-in source toggles + Temp Cache panel verified`;
+}
+
 async function main() {
   const started = Date.now();
   mkdirSync(artifactsDir, { recursive: true });
@@ -351,6 +371,7 @@ async function main() {
   await runStep('3 song-reader-en', stepReaderEn);
   await runStep('4 song-reader-zh-vertical', stepReaderZhVertical);
   await runStep('5 song-bookshelf', stepBookshelf);
+  await runStep('6 song-settings', stepSettings);
   summary.totalDurationMs = Date.now() - started;
 }
 
@@ -394,9 +415,11 @@ const requiredShots = [
   'song-reader-en.png',
   'song-reader-zh-vertical.png',
   'song-bookshelf.png',
+  'song-settings.png',
+  'song-cache.png',
 ];
 const allShots = requiredShots.every((n) => (summary.screenshots[n]?.bytes ?? 0) > 0);
-const allSteps = summary.steps.length === 5 && summary.steps.every((s) => s.ok);
+const allSteps = summary.steps.length === 6 && summary.steps.every((s) => s.ok);
 summary.exitCode = allShots && allSteps && summary.errors.length === 0 ? 0 : 1;
 console.log(JSON.stringify(summary, null, 2));
 process.exit(summary.exitCode);

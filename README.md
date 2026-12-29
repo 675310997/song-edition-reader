@@ -1,6 +1,6 @@
 # Lumina Folio · 寰宇书阁（宋刻新印 Song Edition）
 
-全球免费、版权合规的桌面电子书阅读器。基于 Electron + React + TypeScript，聚合五大合法免费书源，支持应用内全文 READ、本地导入、摘录笔记与沉浸式阅读。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
+全球免费、版权合规的电子书阅读器（桌面端 + Android 移动端）。基于 Electron + Capacitor + React + TypeScript，聚合 **17 个合法开放书源 + 自定义 OPDS 1.2/2.0**，支持自动过期临时缓存（7天 TTL / 300 MB LRU / 仅内存阅读）、应用内全文阅读、本地导入、摘录笔记与沉浸式排版。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
 
 A free, copyright-compliant desktop book reader aggregating five legal open sources, with in-app full-text reading, local import, annotations and an immersive reader. The current UI is **Scheme 3 · "Song Edition"**: xuan-paper tones, vermilion seals and wusilan rules, with offline-bundled Cormorant Garamond & Source Serif 4 fonts.
 
@@ -9,8 +9,9 @@ A free, copyright-compliant desktop book reader aggregating five legal open sour
 - **宋刻新印视觉**：宣纸 × 朱砂印章美学，乌丝栏界行；Cormorant Garamond 与 Source Serif 4 字体离线内置，无网络亦可排版。
 - **书脊墙（Book-Spine Wall）**：东方经典以布面书脊陈列，悬停/聚焦切换函套书志，点击书脊开卷阅读。
 - **竖排古籍（Vertical-RTL）**：中文典籍自右向左竖排阅读，滚动 / 分页 / 竖排三种排版一键切换。
-- **章节智能切分**：自动探测 Chapter 1 / 第一回 正文起点，跳过序言、目录与插图页；超长 EPUB 章节自动拆分。
-- **联邦搜索**：一次查询并行搜索 5 个书源，流式返回、按书名去重排序，可读公版优先。
+- **全量开放书源 + 自定义 OPDS**：内置 17 个开放书源（分「经典公版」「中文古籍」「开放教材与学术」三类）并支持添加/测试自定义 OPDS 1.2 / 2.0 书源，3.5 秒单源超时并行流式返回。
+- **自动过期临时缓存**：在线书籍默认 7 天 TTL + 300 MB LRU 自动清理，永不误删本地导入原件；可选「仅内存阅读（不落盘）」与一键清空临时缓存。
+- **章节智能切分**：支持多文件 Gutenberg EPUB 拼接与散文标题/纯罗马数字/剧本幕场切分，自动定位 Chapter I / 第一回 / ACT I 正文起读点。
 - **应用内阅读**：EPUB / HTML / TXT / Markdown 章节化渲染，PDF 画布阅读；正文经 XSS 消毒。
 - **本地导入**：拖拽或选择 `.epub` / `.pdf` / `.txt` / `.md`，自动提取 EPUB 元数据并入库。
 - **摘录与笔记**：高亮选段、批注，一键导出 Markdown。
@@ -19,13 +20,12 @@ A free, copyright-compliant desktop book reader aggregating five legal open sour
 
 ## 免费合规书源 / Free & Compliant Sources
 
-| 书源 Source | 内容 Content | 许可层级 License tier |
+| 分类 Category | 书源 Source | 说明 Content |
 | --- | --- | --- |
-| Project Gutenberg 古腾堡计划 | 70,000+ 公版经典（EPUB/HTML/TXT） | `public_domain` 公版全文 |
-| Wikisource 维基文库 | 多语种公版文献（含中文典籍） | `public_domain` 公版全文 |
-| Internet Archive 互联网档案馆 | 仅非受限开放文本（自动排除 restricted） | `open_access` 开放阅读 |
-| Open Library 开放图书馆 | 3000 万+ 书目；公版可直读，版权书仅官方书目/合法借阅入口 | `public_domain` / `catalog_external` |
-| arXiv | 开放获取学术论文 PDF | `open_access` 开放获取 |
+| 经典公版小说 | Project Gutenberg、Internet Archive、Open Library、Standard Ebooks、ManyBooks、Feedbooks、Library of Congress | 公版全文直读或官方书目入口 |
+| 中文古籍与典籍 | 维基文库 Wikisource、书格 Shuge、中国哲学书电子化计划 CText | 中文古籍竖排直读与高清善本影像 |
+| 开放教材与学术 | arXiv、OpenStax、Open Textbook Library、DOAB、OAPEN、Pressbooks、Google Books (free-ebooks) | 开放获取论文与 CC 许可大学教材 |
+| 自定义书源 | OPDS 1.2 (Atom/XML) & OPDS 2.0 (JSON) | 设置内一键测速、添加与启停 |
 
 受版权保护且未确认公开授权的书籍**不会**提供全文，仅展示正版书目与合法外部入口。
 
