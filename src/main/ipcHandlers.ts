@@ -47,7 +47,7 @@ function validateBook(book: BookRecord) {
 function validateSettings(patch: Partial<ReaderSettings>) {
   const enums: Record<string, string[]> = {
     theme: ['paper', 'sepia', 'sage', 'midnight'], font: ['serif', 'sans', 'kai', 'mono'],
-    locale: ['zh', 'en'], layout: ['scroll', 'paginated'],
+    locale: ['zh', 'en'], layout: ['scroll', 'paginated', 'vertical'],
   };
   check(patch && typeof patch === 'object' && !Array.isArray(patch));
   for (const [k, v] of Object.entries(patch)) {

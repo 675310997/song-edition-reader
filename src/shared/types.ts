@@ -46,6 +46,8 @@ export interface BookRecord {
   subjects?: string[];
   coverUrl?: string;
   coverAccent: string;
+  openingQuote?: string;
+  era?: string;
   downloads?: number;
   pageCount?: number;
   formats: BookFormats;
@@ -102,6 +104,7 @@ export interface LoadedBookContent {
   authors: string[];
   language: string;
   chapters: ChapterContent[];
+  startChapterIndex?: number;
   pdfPath?: string;
   pdfPageCount?: number;
   totalWords: number;
@@ -147,7 +150,7 @@ export interface LibraryEntry {
 
 export type ReaderTheme = 'paper' | 'sepia' | 'sage' | 'midnight';
 export type ReaderFont = 'serif' | 'sans' | 'kai' | 'mono';
-export type ReaderLayout = 'scroll' | 'paginated';
+export type ReaderLayout = 'scroll' | 'paginated' | 'vertical';
 export type AppLocale = 'zh' | 'en';
 
 export interface ReaderSettings {
@@ -184,10 +187,12 @@ export interface CuratedShelf {
   titleEn: string;
   subtitleZh: string;
   subtitleEn: string;
+  shelfStyle?: 'spines' | 'cards';
   books: BookRecord[];
 }
 
 export interface CuratedCatalogResponse {
   spotlightBook: BookRecord;
+  spotlightBooks?: BookRecord[];
   shelves: CuratedShelf[];
 }
