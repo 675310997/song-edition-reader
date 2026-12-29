@@ -1,0 +1,33 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { IPC_CHANNELS as C, type FolioApi } from '../shared/ipc';
+import type { SearchStreamEvent } from '../shared/types';
+
+const api: FolioApi = {
+  searchStart: q => ipcRenderer.invoke(C.SEARCH_START, q),
+  searchCancel: id => ipcRenderer.invoke(C.SEARCH_CANCEL, id),
+  onSearchChunk(cb) {
+    const listener = (_: IpcRendererEvent, event: SearchStreamEvent) => cb(event);
+    ipcRenderer.on(C.SEARCH_CHUNK, listener);
+    return () => { ipcRenderer.removeListener(C.SEARCH_CHUNK, listener); };
+  },
+  getCuratedCatalog: () => ipcRenderer.invoke(C.CATALOG_GET),
+  loadBook: book => ipcRenderer.invoke(C.BOOK_LOAD, book),
+  readPdfBytes: id => ipcRenderer.invoke(C.BOOK_READ_PDF, id),
+  libraryList: () => ipcRenderer.invoke(C.LIBRARY_LIST),
+  libraryAdd: (book, download) => ipcRenderer.invoke(C.LIBRARY_ADD, book, download),
+  libraryRemove: id => ipcRenderer.invoke(C.LIBRARY_REMOVE, id),
+  progressSave: p => ipcRenderer.invoke(C.PROGRESS_SAVE, p),
+  annotationsList: id => ipcRenderer.invoke(C.ANNOTATIONS_LIST, id),
+  annotationSave: note => ipcRenderer.invoke(C.ANNOTATION_SAVE, note),
+  annotationDelete: id => ipcRenderer.invoke(C.ANNOTATION_DELETE, id),
+  annotationsExportMarkdown: id => ipcRenderer.invoke(C.ANNOTATIONS_EXPORT_MD, id),
+  settingsGet: () => ipcRenderer.invoke(C.SETTINGS_GET),
+  settingsUpdate: patch => ipcRenderer.invoke(C.SETTINGS_UPDATE, patch),
+  importLocalBooks: () => ipcRenderer.invoke(C.LOCAL_IMPORT_DIALOG),
+  importLocalPaths: paths => ipcRenderer.invoke(C.LOCAL_IMPORT_PATHS, paths),
+  openExternal: url => ipcRenderer.invoke(C.OPEN_EXTERNAL, url),
+  windowControl: action => ipcRenderer.invoke(C.WINDOW_CONTROL, action),
+  getStats: () => ipcRenderer.invoke(C.STATS_GET),
+  getAppMeta: () => ipcRenderer.invoke(C.APP_META),
+};
+contextBridge.exposeInMainWorld('folio', api);
