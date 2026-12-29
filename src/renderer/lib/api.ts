@@ -1,4 +1,4 @@
-import { DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES } from '../../shared/constants';
+import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS } from '../../shared/constants';
 import type {
   AppMeta,
   ExportMarkdownResult,
@@ -9,6 +9,7 @@ import type {
 import type {
   AppLocale,
   BookAnnotation,
+  BookLoadProgressEvent,
   BookRecord,
   BookSource,
   HighlightColor,
@@ -76,6 +77,14 @@ function createMockFolioApi(): FolioApi {
   const library: LibraryEntry[] = [];
   const annotations: BookAnnotation[] = [];
   const listeners = new Set<(event: SearchStreamEvent) => void>();
+  const progressListeners = new Set<(event: BookLoadProgressEvent) => void>();
+  const previewCache = new Map<string, number>();
+  const cacheStats = () => ({
+    totalBytes: [...previewCache.values()].reduce((sum, bytes) => sum + bytes, 0),
+    bookCount: previewCache.size,
+    evictedCount: 0,
+    memoryOnly: settings.cache?.memoryOnly ?? false,
+  });
   let searchSeq = 0;
 
   return {
@@ -83,7 +92,9 @@ function createMockFolioApi(): FolioApi {
       searchSeq += 1;
       const searchId = `mock-search-${searchSeq}`;
       const q = query.query.trim().toLowerCase();
-      const pool = (await catalog).shelves.flatMap(shelf => shelf.books);
+      const sources = query.sources ?? DEFAULT_ENABLED_SOURCES;
+      const pool = (await catalog).shelves.flatMap(shelf => shelf.books)
+        .filter(book => sources.includes(book.source));
       const matches = q
         ? pool.filter(
             (b) =>
@@ -93,10 +104,10 @@ function createMockFolioApi(): FolioApi {
           )
         : pool;
 
-      ONLINE_SEARCH_SOURCES.forEach((source: BookSource, idx) => {
+      sources.forEach((source: BookSource, idx) => {
         window.setTimeout(() => {
           const items = matches.filter((m) => m.source === source);
-          const done = idx === ONLINE_SEARCH_SOURCES.length - 1;
+          const done = idx === sources.length - 1;
           const event: SearchStreamEvent = {
             searchId,
             source,
@@ -127,7 +138,35 @@ function createMockFolioApi(): FolioApi {
       return catalog;
     },
     async loadBook(book) {
-      return createMockBookContent(book);
+      const fromCache = previewCache.has(book.id);
+      const stages = fromCache ? ['checking_cache'] as const : ['checking_cache', 'downloading', 'parsing'] as const;
+      for (const stage of stages) {
+        progressListeners.forEach(cb => cb({ bookId: book.id, stage, message: '' }));
+        await new Promise(resolve => window.setTimeout(resolve, 160));
+      }
+      const content = createMockBookContent(book);
+      if (book.source !== 'local') previewCache.set(book.id, new Blob([JSON.stringify(content)]).size);
+      return { ...content, fromCache };
+    },
+    onBookLoadProgress(cb) {
+      progressListeners.add(cb);
+      return () => progressListeners.delete(cb);
+    },
+    async cacheGetStats() {
+      return cacheStats();
+    },
+    async cacheClear() {
+      previewCache.clear();
+      return cacheStats();
+    },
+    async cacheRunCleanup() {
+      return { ...cacheStats(), lastCleanupAt: new Date().toISOString() };
+    },
+    async opdsTestFeed() {
+      return {
+        ok: false, latencyMs: 0,
+        error: settings.locale === 'zh' ? '请在桌面版测试 OPDS 连接。' : 'Test OPDS connections in the desktop app.',
+      };
     },
     async readPdfBytes() {
       return new Uint8Array();

@@ -11,6 +11,7 @@ import { BookshelfView } from './components/BookshelfView';
 import { NotesView } from './components/NotesView';
 import { ReaderView } from './components/ReaderView';
 import { BookDetailModal } from './components/BookDetailModal';
+import { SettingsModal } from './components/SettingsModal';
 
 const SUPPORTED_EXT_RE = /\.(epub|pdf|txt|md)$/i;
 
@@ -20,6 +21,7 @@ const AppShell: React.FC = () => {
     selectedBook,
     closeBookDetail,
     settings,
+    settingsModalOpen,
     importLocalPaths,
     toasts,
     dismissToast,
@@ -33,6 +35,7 @@ const AppShell: React.FC = () => {
   // Global keyboard shortcuts: Ctrl+K and Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (settingsModalOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         const input = titlebarSearchRef.current ?? document.getElementById('folio-search');
@@ -50,7 +53,7 @@ const AppShell: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedBook, closeBookDetail]);
+  }, [selectedBook, closeBookDetail, settingsModalOpen]);
 
   // Global drag-and-drop overlay for local books
   useEffect(() => {
@@ -146,6 +149,7 @@ const AppShell: React.FC = () => {
 
       {/* Book Detail Dossier Modal */}
       <BookDetailModal />
+      {settingsModalOpen && <SettingsModal />}
 
       {/* Global Drag & Drop Overlay */}
       {isDraggingFiles && (

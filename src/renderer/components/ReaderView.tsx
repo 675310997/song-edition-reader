@@ -108,8 +108,9 @@ export function ReaderView() {
         <h1 className="font-display text-[24px]">{book.title}</h1>
         {readerState.kind === 'loading' ? (
           <>
-            <p className="text-[13px] text-[var(--folio-muted)]">{readerState.stage}</p>
-            <div className="folio-skeleton w-56 h-1" />
+            <p role="status" data-testid="reader-load-stage"
+              className="font-folio-serif text-[15px] tracking-wide text-[var(--folio-secondary)]">{readerState.stage}</p>
+            <div aria-hidden className="folio-skeleton w-56 h-[2px]" />
           </>
         ) : (
           <>

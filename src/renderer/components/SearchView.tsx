@@ -1,15 +1,17 @@
 import { AlertCircle, Loader2, Search, X } from 'lucide-react';
-import { LANGUAGE_OPTIONS, ONLINE_SEARCH_SOURCES, SOURCE_META } from '../../shared/constants';
+import { LANGUAGE_OPTIONS, SOURCE_META } from '../../shared/constants';
 import { t } from '../../shared/i18n';
 import type { SearchLanguageFilter } from '../../shared/types';
-import { useAppStore } from '../store/useAppStore';
+import { enabledSearchSources, useAppStore } from '../store/useAppStore';
 import { BookCard } from './BookCard';
 
 const suggestions = ['紅樓夢', '論語', 'Pride and Prejudice', '道德經', 'Sherlock Holmes', '量子力学', 'Marcus Aurelius'];
 
 export function SearchView() {
-  const { settings: { locale }, searchQuery, setSearchQuery, searchFilters, setSearchFilters,
+  const { settings, openSettings, searchQuery, setSearchQuery, searchFilters, setSearchFilters,
     startSearch, clearSearch, isSearching, hasSearched, searchStatuses, searchResults } = useAppStore();
+  const { locale } = settings;
+  const sources = enabledSearchSources(settings);
   const zh = locale === 'zh';
   const all = searchFilters.source === 'all';
 
@@ -27,7 +29,7 @@ export function SearchView() {
             {searchQuery && <button type="button" aria-label={zh ? '清空搜索' : 'Clear'} onClick={clearSearch}><X size={16} /></button>}
           </div>
           <button data-testid="search-submit-btn" className="folio-primary min-w-24" type="submit"
-            disabled={!searchQuery.trim()}>{zh ? '搜索' : 'Search'}</button>
+            disabled={!searchQuery.trim() || !sources.length}>{zh ? '搜索' : 'Search'}</button>
         </form>
         <div className="flex gap-4 items-center justify-between text-[13px] my-5 whitespace-nowrap">
           <div className="flex gap-1 lg:gap-2 min-w-0 overflow-x-auto">
@@ -35,13 +37,14 @@ export function SearchView() {
               {t(locale, 'filterAll')}
               {all && hasSearched && (isSearching ? <Loader2 className="animate-spin" size={12} /> : ` (${searchResults.length})`)}
             </button>
-            {ONLINE_SEARCH_SOURCES.map(source => {
+            {sources.map(source => {
               const status = searchStatuses[source];
               const meta = SOURCE_META[source];
               const name = source === 'arxiv' ? 'arXiv' : source === 'gutenberg' ? (zh ? '古腾堡' : 'Gutenberg') : zh ? meta.nameZh : meta.nameEn;
               return (
                 <button key={source} className="folio-tab" aria-pressed={searchFilters.source === source}
-                  onClick={() => setSearchFilters({ source })} title={status.error || name}>
+                  onClick={() => setSearchFilters({ source })}
+                  title={status.state === 'error' ? (status.error || (zh ? '暂时无法连接' : 'Source unavailable')) : name}>
                   {name}
                   {isSearching && status.state === 'loading' && <Loader2 size={12} className="animate-spin" />}
                   {status.state === 'done' && <span className="tabular-nums text-[12px]">({status.count})</span>}
@@ -62,10 +65,16 @@ export function SearchView() {
               onChange={e => setSearchFilters({ language: e.target.value as SearchLanguageFilter })}>
               {LANGUAGE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{zh ? opt.labelZh : opt.labelEn}</option>)}
             </select>
+            <button className="folio-link" data-testid="search-manage-sources" aria-haspopup="dialog"
+              onClick={() => openSettings('sources')}>{t(locale, 'manageSources')}</button>
           </div>
         </div>
         <div className="folio-wusilan mb-7" />
-        {!hasSearched ? (
+        {!sources.length ? (
+          <p className="text-center py-20 font-folio-serif text-[var(--folio-secondary)]">
+            {zh ? '请先在「管理书源」中开启一个书源。' : 'Enable a source in Manage Sources to start searching.'}
+          </p>
+        ) : !hasSearched ? (
           <section className="mt-[14vh] text-center">
             <h2 className="font-folio-kai text-[24px] text-[var(--folio-secondary)]">{zh ? '不妨从这里读起' : 'Where to begin'}</h2>
             <div className="flex justify-center gap-3 max-w-xl mx-auto flex-wrap mt-6">

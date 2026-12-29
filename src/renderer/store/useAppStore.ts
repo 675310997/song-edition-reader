@@ -7,15 +7,21 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES } from '../../shared/constants';
+import {
+  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES,
+} from '../../shared/constants';
 import { t } from '../../shared/i18n';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 import type {
   BookAnnotation,
+  BookLoadStage,
   BookRecord,
   BookSource,
+  CacheSettings,
+  CacheStats,
   CuratedCatalogResponse,
   LibraryEntry,
+  OpdsTestResult,
   ProviderSearchStatus,
   ReaderLoadState,
   ReaderSettings,
@@ -27,6 +33,23 @@ import type {
 import { api } from '../lib/api';
 
 export type AppView = 'discover' | 'search' | 'bookshelf' | 'notes' | 'reader';
+type SettingsTab = 'sources' | 'cache';
+type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
+
+export function enabledSearchSources(settings: ReaderSettings): BookSource[] {
+  const enabled = settings.enabledSources ?? DEFAULT_ENABLED_SOURCES;
+  const sources = ONLINE_SEARCH_SOURCES.filter(source => enabled.includes(source));
+  if (settings.customOpdsFeeds?.some(feed => feed.enabled)) sources.push('opds');
+  return sources;
+}
+
+const stageLabels: Record<BookLoadStage, [string, string]> = {
+  checking_cache: ['正在检查临时缓存…', 'Checking temporary cache…'],
+  downloading: ['正在连接书源并下载正文…', 'Downloading the book…'],
+  parsing: ['正在解析章节结构…', 'Preparing chapters…'],
+  ready: ['正在展卷…', 'Opening the book…'],
+  error: ['载入失败', 'Could not load the book'],
+};
 
 export interface SearchFilters {
   freeFullTextOnly: boolean;
@@ -83,7 +106,16 @@ export interface AppContextValue {
   exportMarkdown: (bookId?: string) => Promise<void>;
   importLocalBooks: () => Promise<void>;
   importLocalPaths: (paths: string[]) => Promise<void>;
-  updateSettings: (patch: Partial<ReaderSettings>) => Promise<void>;
+  updateSettings: (patch: SettingsPatch) => Promise<void>;
+  settingsModalOpen: boolean;
+  settingsModalTab: SettingsTab;
+  openSettings: (tab?: SettingsTab) => void;
+  closeSettings: () => void;
+  cacheStats: CacheStats | null;
+  refreshCacheStats: () => Promise<void>;
+  clearCache: () => Promise<void>;
+  runCacheCleanup: () => Promise<void>;
+  opdsTestFeed: (url: string) => Promise<OpdsTestResult>;
   openExternal: (url: string) => Promise<void>;
   refreshStats: () => Promise<void>;
   toasts: ToastItem[];
@@ -111,6 +143,7 @@ function createEmptyStatuses(initialState: 'pending' | 'loading' = 'pending'): R
     result[source] = { source, state: initialState, count: 0 };
   }
   result.local = { source: 'local', state: 'done', count: 0 };
+  result.opds = { source: 'opds', state: initialState, count: 0 };
   return result;
 }
 
@@ -123,6 +156,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchId, setSearchId] = useState<string | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
+  const searchSeq = useRef(0);
   const startingSearchRef = useRef(false);
   const bufferedChunksRef = useRef<SearchStreamEvent[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -144,6 +178,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [annotations, setAnnotations] = useState<BookAnnotation[]>([]);
   const [settings, setSettings] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
   const settingsRef = useRef<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const settingsWrite = useRef(Promise.resolve());
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab>('sources');
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const cacheSeq = useRef(0);
   const [stats, setStats] = useState<ReadingStats>(DEFAULT_STATS);
 
   const [selectedBook, setSelectedBook] = useState<BookRecord | null>(null);
@@ -162,7 +201,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [searchQuery]);
 
   useEffect(() => {
-    settingsRef.current = settings;
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.theme = settings.theme;
       document.documentElement.lang = settings.locale === 'zh' ? 'zh-CN' : 'en';
@@ -216,7 +254,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           api.getStats().catch(() => DEFAULT_STATS),
         ]);
         if (cancelled) return;
-        const mergedSettings: ReaderSettings = { ...DEFAULT_READER_SETTINGS, ...loadedSettings };
+        const mergedSettings: ReaderSettings = {
+          ...DEFAULT_READER_SETTINGS, ...loadedSettings,
+          cache: { ...DEFAULT_CACHE_SETTINGS, ...loadedSettings.cache },
+        };
+        settingsRef.current = mergedSettings;
         setSettings(mergedSettings);
         document.documentElement.dataset.theme = mergedSettings.theme;
         document.documentElement.lang = mergedSettings.locale === 'zh' ? 'zh-CN' : 'en';
@@ -237,6 +279,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cancelled = true;
     };
   }, [reloadCatalog]);
+
+  useEffect(() => api.onBookLoadProgress?.(event => {
+    setReaderState(current => {
+      if (current.kind !== 'loading' || current.book.id !== event.bookId) return current;
+      const localRead = current.book.source === 'local' && event.stage === 'downloading';
+      const labels = localRead ? ['正在读取本地文件…', 'Reading local file…'] : stageLabels[event.stage];
+      return { ...current, stage: labels[settingsRef.current.locale === 'zh' ? 0 : 1] };
+    });
+  }), []);
 
   // Progressive search stream subscription with stale searchId guard and pre-ack buffering
   useEffect(() => {
@@ -277,6 +328,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [],
   );
 
+  const resetSearchResults = useCallback(() => {
+    searchSeq.current += 1;
+    if (activeSearchIdRef.current) {
+      void api.searchCancel(activeSearchIdRef.current).catch(() => {});
+      activeSearchIdRef.current = null;
+    }
+    startingSearchRef.current = false;
+    bufferedChunksRef.current = [];
+    setSearchId(null);
+    setSearchResults([]);
+    setHasSearched(false);
+    setIsSearching(false);
+    setSearchStatuses(createEmptyStatuses());
+  }, []);
+
   const startSearch = useCallback(
     async (overrideQuery?: string, overrideFilters?: Partial<SearchFilters>) => {
       const nextQuery = (overrideQuery !== undefined ? overrideQuery : searchQueryRef.current).trim();
@@ -298,19 +364,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      if (activeSearchIdRef.current) {
-        void api.searchCancel(activeSearchIdRef.current).catch(() => {});
-        activeSearchIdRef.current = null;
-      }
-
+      resetSearchResults();
+      const seq = searchSeq.current;
       setView('search');
+      const current = settingsRef.current;
+      const sources = enabledSearchSources(current)
+        .filter(source => nextFilters.source === 'all' || source === nextFilters.source);
+      if (!sources.length) return;
       setHasSearched(true);
       setIsSearching(true);
-      setSearchResults([]);
       startingSearchRef.current = true;
-      bufferedChunksRef.current = [];
 
-      const sources = nextFilters.source === 'all' ? ONLINE_SEARCH_SOURCES : [nextFilters.source];
       const nextStatuses = createEmptyStatuses('pending');
       for (const s of sources) {
         nextStatuses[s] = { source: s, state: 'loading', count: 0 };
@@ -321,9 +385,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await api.searchStart({
           query: nextQuery,
           sources,
+          customOpdsFeeds: current.customOpdsFeeds ?? [],
+          googleBooksApiKey: current.googleBooksApiKey,
           language: nextFilters.language,
           freeFullTextOnly: nextFilters.freeFullTextOnly,
         });
+        if (seq !== searchSeq.current) {
+          void api.searchCancel(res.searchId).catch(() => {});
+          return;
+        }
         activeSearchIdRef.current = res.searchId;
         setSearchId(res.searchId);
         const queued = bufferedChunksRef.current.filter((evt) => evt.searchId === res.searchId);
@@ -340,13 +410,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
       } catch (err) {
+        if (seq !== searchSeq.current) return;
         bufferedChunksRef.current = [];
         startingSearchRef.current = false;
         setIsSearching(false);
         addToast(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [addToast, setView],
+    [addToast, resetSearchResults, setView],
   );
 
   const setSearchFilters = useCallback(
@@ -362,18 +433,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const clearSearch = useCallback(() => {
-    if (activeSearchIdRef.current) {
-      void api.searchCancel(activeSearchIdRef.current).catch(() => {});
-      activeSearchIdRef.current = null;
-    }
-    setSearchId(null);
+    resetSearchResults();
     setSearchQuery('');
     searchQueryRef.current = '';
-    setSearchResults([]);
-    setHasSearched(false);
-    setIsSearching(false);
-    setSearchStatuses(createEmptyStatuses('pending'));
-  }, []);
+  }, [resetSearchResults]);
 
   const openBookDetail = useCallback((book: BookRecord) => {
     setSelectedBook(book);
@@ -397,10 +460,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const stage =
-        settingsRef.current.locale === 'zh'
-          ? '正在从合法书源获取并排版正文…'
-          : 'Fetching and typesetting full text from source…';
+      const stage = stageLabels.checking_cache[settingsRef.current.locale === 'zh' ? 0 : 1];
       setReaderState({ kind: 'loading', book, stage });
 
       try {
@@ -435,6 +495,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.speechSynthesis.cancel();
     }
     activeBookLoadSeqRef.current += 1;
+    setReaderState({ kind: 'idle' });
     setReaderTargetChapter(null);
     const back = previousViewRef.current === 'reader' ? 'discover' : previousViewRef.current;
     setViewState(back);
@@ -607,22 +668,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [addToast, refreshStats, setView],
   );
 
-  const updateSettings = useCallback(async (patch: Partial<ReaderSettings>) => {
-    setSettings((prev) => {
-      const optimistic = { ...prev, ...patch };
-      if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = optimistic.theme;
-        document.documentElement.lang = optimistic.locale === 'zh' ? 'zh-CN' : 'en';
-      }
-      return optimistic;
-    });
-    try {
-      const saved = await api.settingsUpdate(patch);
-      setSettings((prev) => ({ ...prev, ...saved }));
-    } catch {
-      // keep optimistic UI update
-    }
+  const openSettings = useCallback((tab: SettingsTab = 'sources') => {
+    setSettingsModalTab(tab);
+    setSettingsModalOpen(true);
   }, []);
+  const closeSettings = useCallback(() => setSettingsModalOpen(false), []);
+
+  const cacheAction = useCallback(async (method: 'cacheGetStats' | 'cacheClear' | 'cacheRunCleanup') => {
+    const seq = ++cacheSeq.current;
+    try {
+      await settingsWrite.current;
+      const next = await api[method]();
+      if (seq === cacheSeq.current) setCacheStats(next);
+      if (method !== 'cacheGetStats') {
+        const entries = await api.libraryList();
+        if (seq === cacheSeq.current) setLibrary(entries);
+      }
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [addToast]);
+  const refreshCacheStats = useCallback(() => cacheAction('cacheGetStats'), [cacheAction]);
+  const clearCache = useCallback(() => cacheAction('cacheClear'), [cacheAction]);
+  const runCacheCleanup = useCallback(() => cacheAction('cacheRunCleanup'), [cacheAction]);
+  const opdsTestFeed = useCallback((url: string) => api.opdsTestFeed(url), []);
+
+  const updateSettings = useCallback(async ({ cache, ...fields }: SettingsPatch) => {
+    const patch: Partial<ReaderSettings> = { ...fields };
+    if (cache) patch.cache = { ...DEFAULT_CACHE_SETTINGS, ...settingsRef.current.cache, ...cache };
+    const next = { ...settingsRef.current, ...patch };
+    settingsRef.current = next;
+    setSettings(next);
+    if (patch.enabledSources || patch.customOpdsFeeds || patch.googleBooksApiKey !== undefined) {
+      const selected = searchFiltersRef.current.source;
+      if (selected !== 'all' && !enabledSearchSources(next).includes(selected)) {
+        setSearchFilters({ source: 'all' }, false);
+      }
+      resetSearchResults();
+    }
+    // 连续切换时按点击顺序保存，旧请求的回执不能覆盖更新的选择。
+    settingsWrite.current = settingsWrite.current.then(async () => {
+      try {
+        const saved = await api.settingsUpdate(patch);
+        if (settingsRef.current === next) {
+          settingsRef.current = { ...next, ...saved };
+          setSettings(settingsRef.current);
+        }
+      } catch {
+        addToast(next.locale === 'zh' ? '设置未能保存，重启后可能失效。' : 'Settings could not be saved.', 'error');
+      }
+    });
+    await settingsWrite.current;
+    if (cache) await refreshCacheStats();
+  }, [addToast, refreshCacheStats, resetSearchResults, setSearchFilters]);
 
   const openExternal = useCallback(
     async (url: string) => {
@@ -678,6 +776,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       importLocalBooks,
       importLocalPaths,
       updateSettings,
+      settingsModalOpen, settingsModalTab, openSettings, closeSettings,
+      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed,
       openExternal,
       refreshStats,
       toasts,
@@ -724,6 +824,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSearchFilters,
       setView,
       settings,
+      settingsModalOpen, settingsModalTab, openSettings, closeSettings,
+      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed,
       startSearch,
       stats,
       toasts,

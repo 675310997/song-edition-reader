@@ -1,7 +1,6 @@
-import { Bookmark, Compass, Info, Library, Plus, Search } from 'lucide-react';
+import { Bookmark, Compass, Library, Plus, Search, Settings2 } from 'lucide-react';
 import { t } from '../../shared/i18n';
 import { useAppStore } from '../store/useAppStore';
-import { usePopover } from './TitleBar';
 
 const links = [
   ['discover', '发现', 'Discover', Compass],
@@ -11,15 +10,8 @@ const links = [
 ] as const;
 
 export function Sidebar() {
-  const { view, setView, settings: { locale }, stats, importLocalBooks } = useAppStore();
-  const { ref, open, setOpen } = usePopover();
+  const { view, setView, settings: { locale }, openSettings, importLocalBooks } = useAppStore();
   const zh = locale === 'zh';
-  const items = [
-    ['readingStreak', stats.streakDays + t(locale, 'daysUnit')],
-    ['minutesRead', Math.round(stats.totalMinutesRead) + t(locale, 'minutesUnit')],
-    ['booksCount', stats.totalBooks],
-    ['notesCount', stats.totalAnnotations],
-  ] as const;
   return (
     <aside className="w-[72px] shrink-0 flex flex-col justify-between items-center border-r border-[var(--folio-border)] pt-5 pb-4 select-none">
       <nav className="flex flex-col w-full gap-2">
@@ -38,26 +30,9 @@ export function Sidebar() {
       <div className="flex flex-col gap-3">
         <button className="folio-tool" title={t(locale, 'importLocal')} aria-label={t(locale, 'importLocal')}
           onClick={() => void importLocalBooks()}><Plus size={19} /></button>
-        <div ref={ref} className="relative z-30">
-          <button className="folio-tool" aria-expanded={open} title={zh ? '阅读印记与版权' : 'Reading log and copyright'}
-            onClick={() => setOpen(!open)}><Info size={17} /></button>
-          {open && (
-            <section className="folio-popover absolute left-14 bottom-0 w-72">
-              <h2 className="font-folio-serif text-[18px]">{zh ? '阅读印记' : 'Reading log'}</h2>
-              <dl className="grid grid-cols-2 gap-3 my-4">
-                {items.map(([key, value]) => <div key={key}>
-                  <dt className="text-[12px] text-[var(--folio-muted)]">{t(locale, key)}</dt>
-                  <dd className="font-folio-serif text-[18px]">{value}</dd>
-                </div>)}
-              </dl>
-              <div className="folio-wusilan" />
-              <p className="mt-3 text-[13px] leading-relaxed text-[var(--folio-ink-soft)]">
-                {zh ? '仅聚合公版典籍、开放获取文献与正版书目链接。版权及授权信息见各书详情。'
-                  : 'Public domain, open access and authorized listings only. See each book for its license.'}
-              </p>
-            </section>
-          )}
-        </div>
+        <button className="folio-tool" data-testid="nav-settings" aria-haspopup="dialog"
+          title={t(locale, 'settings')} aria-label={t(locale, 'settings')}
+          onClick={() => openSettings('sources')}><Settings2 size={18} strokeWidth={1.55} /></button>
       </div>
     </aside>
   );
