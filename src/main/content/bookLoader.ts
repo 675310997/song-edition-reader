@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { BookRecord, ChapterContent, LoadedBookContent } from '../../shared/types';
+import type { BookLoadProgressEvent, BookRecord, CacheSettings, ChapterContent, LoadedBookContent } from '../../shared/types';
+import type { createCacheManager } from '../store/cacheManager';
+import { fetchCtextChapters } from '../providers/chineseProviders';
 import { hashBookId } from '../store/libraryStore';
 import { fetchBuffer } from '../net/httpClient';
 import { resolveArchiveDownload } from '../providers/internetArchive';
@@ -9,7 +11,26 @@ import { fetchWikisourceChapters } from '../providers/wikisource';
 import { parseEpubBuffer } from './epubParser';
 import { chapterFromHtml, detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
 
-const PARSER_VERSION = 2;
+const SCHEMA_VERSION = 3;
+interface LoadOptions {
+  cacheSettings?: CacheSettings;
+  onProgress?: (event: BookLoadProgressEvent) => void;
+  cacheManager?: ReturnType<typeof createCacheManager>;
+}
+const memory = new Map<string, { content: LoadedBookContent; pdf?: Buffer }>();
+function memoryHit(key: string) {
+  const hit = memory.get(key);
+  if (hit) {
+    memory.delete(key);
+    memory.set(key, hit);
+  }
+  return hit;
+}
+export function clearOnlineMemoryCache(booksDir: string) {
+  for (const [key, { content }] of memory) {
+    if (content.source !== 'local' && key === path.resolve(booksDir, hashBookId(content.bookId))) memory.delete(key);
+  }
+}
 
 function inside(root: string, ...parts: string[]) {
   const dest = path.resolve(root, ...parts);
@@ -27,7 +48,8 @@ async function atomicWrite(file: string, bytes: string | Uint8Array) {
   await fs.rename(temp, file);
 }
 export async function readBookPdfBytes(bookId: string, booksDir: string): Promise<Uint8Array> {
-  return checkedRead(booksDir, inside(booksDir, hashBookId(bookId), 'book.pdf'));
+  const dir = inside(booksDir, hashBookId(bookId));
+  return memoryHit(dir)?.pdf ?? checkedRead(booksDir, inside(dir, 'book.pdf'));
 }
 async function parse(bytes: Buffer, format: string, title: string) {
   switch (format) {
@@ -39,100 +61,129 @@ async function parse(bytes: Buffer, format: string, title: string) {
     default: throw new Error('不支持的书籍格式');
   }
 }
-export async function loadBookContent(book: BookRecord, booksDir: string, signal?: AbortSignal): Promise<LoadedBookContent> {
-  if (!book.copyright.readableInApp || book.copyright.tier === 'catalog_external' ||
-    (book.source === 'open_library' && !book.iaIdentifier))
-    throw Object.assign(new Error('EXTERNAL_ONLY 请前往官方书目阅读'), { code: 'EXTERNAL_ONLY' });
-  const dir = inside(booksDir, hashBookId(book.id));
-  await fs.mkdir(dir, { recursive: true });
-  inside(await fs.realpath(booksDir), await fs.realpath(dir));
-  const json = inside(booksDir, dir, 'content.json');
-  const pdfPath = inside(booksDir, dir, 'book.pdf');
-  const base = { bookId: book.id, source: book.source, title: book.title, authors: book.authors, language: book.language };
-  try {
-    const cached: LoadedBookContent & { parserVersion?: number } = JSON.parse((await checkedRead(booksDir, json)).toString());
-    if (
-      cached.parserVersion === PARSER_VERSION &&
-      cached.bookId === book.id &&
-      cached.source === book.source &&
-      cached.chapters?.length
-    ) {
-      return {
-        ...cached,
-        fromCache: true,
-        startChapterIndex: typeof cached.startChapterIndex === 'number'
-          ? cached.startChapterIndex
-          : detectStartChapterIndex(cached.chapters, book.title),
-      };
-    }
-  } catch (err) {
-    if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  try {
-    const stat = await fs.stat(inside(await fs.realpath(booksDir), await fs.realpath(pdfPath)));
-    if (stat.isFile() && stat.size) return { ...base, format: 'pdf', chapters: [], totalWords: 0, pdfPath,
-      cachedAt: stat.mtime.toISOString(), fromCache: true };
-  } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
 
-  let chapters: ChapterContent[] = [];
-  let pdf: Buffer | undefined;
-  if (book.source === 'gutenberg') {
-    let lastError: unknown;
-    for (const fmt of ['epub', 'html', 'txt'] as const) {
-      const url = book.formats[fmt];
-      if (!url) continue;
-      try {
-        chapters = await parse(await fetchBuffer(url, { signal }), fmt, book.title);
-        if (chapters.length) break;
-      } catch (err) { signal?.throwIfAborted(); lastError = err; }
-    }
-    if (!chapters.length && lastError) throw lastError;
-  } else if (book.source === 'wikisource') {
-    const fetched = (await fetchWikisourceChapters(book, signal)).map(c => ({ ...c, html: sanitizeBookHtml(c.html) }));
-    if (fetched.length === 1) {
-      const split = splitHtmlSectionByChapterHeadings(fetched[0].html, fetched[0].title);
-      chapters = split.length > 1
-        ? split.map((section, index) => chapterFromHtml(section.title, section.html, index))
-        : fetched;
+export async function loadBookContent(
+  book: BookRecord, booksDir: string, signal?: AbortSignal, opts: LoadOptions = {},
+): Promise<LoadedBookContent> {
+  function progress(stage: BookLoadProgressEvent['stage'], message: string, percent?: number) {
+    opts.onProgress?.({ bookId: book.id, stage, message, percent });
+  }
+  try {
+    progress('checking_cache', '检查缓存', 5);
+    const result = await load();
+    progress('ready', '已就绪', 100);
+    return result;
+  } catch (error) {
+    progress('error', error instanceof Error ? error.message : '加载失败');
+    throw error;
+  }
+
+  async function load(): Promise<LoadedBookContent> {
+    signal?.throwIfAborted();
+    if (!book.copyright.readableInApp || book.copyright.tier === 'catalog_external' ||
+      (book.source === 'open_library' && !book.iaIdentifier))
+      throw Object.assign(new Error('EXTERNAL_ONLY 请前往官方书目阅读'), { code: 'EXTERNAL_ONLY' });
+    const dir = inside(booksDir, hashBookId(book.id));
+    const json = inside(dir, 'content.json');
+    const pdfPath = inside(dir, 'book.pdf');
+    const memoryOnly = opts.cacheSettings?.memoryOnly === true;
+    const local = book.source === 'local';
+    const touch = (size: number) => opts.cacheManager?.touchEntry(book.id, size, local);
+    if (memoryOnly) {
+      const hit = memoryHit(dir);
+      if (hit) return { ...hit.content, fromCache: true };
     } else {
-      chapters = fetched;
+      memory.delete(dir);
+      try {
+        const bytes = await checkedRead(booksDir, json);
+        const cached: LoadedBookContent & { schemaVersion?: number } = JSON.parse(bytes.toString());
+        if (cached?.schemaVersion === SCHEMA_VERSION && cached.bookId === book.id && cached.source === book.source) {
+          if (cached.format === 'pdf') {
+            const stat = await fs.stat(inside(await fs.realpath(booksDir), await fs.realpath(pdfPath)));
+            if (stat.isFile() && stat.size) {
+              await touch(bytes.length + stat.size);
+              return { ...cached, fromCache: true, pdfPath };
+            }
+          } else if (cached.chapters?.length) {
+            await touch(bytes.length);
+            return { ...cached, fromCache: true,
+              startChapterIndex: cached.startChapterIndex ?? detectStartChapterIndex(cached.chapters, book.title) };
+          }
+        }
+      } catch (err) {
+        if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
     }
-  } else if (book.source === 'arxiv') {
-    if (!book.formats.pdf) throw new Error('缺少论文链接');
-    pdf = await fetchBuffer(book.formats.pdf, { signal });
-  } else if (book.source === 'local') {
-    if (!book.localPath) throw new Error('本地书籍路径为空');
-    const bytes = await checkedRead(booksDir, inside(booksDir, book.localPath));
-    const fmt = path.extname(book.localPath).slice(1).toLowerCase();
-    if (fmt === 'pdf') pdf = bytes;
-    else chapters = await parse(bytes, fmt, book.title);
-  } else {
-    const verifiedPublicDomain =
-      book.source === 'open_library' &&
-      book.copyright.tier === 'public_domain' &&
-      Boolean(book.iaIdentifier);
-    const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal, {
-      verifiedPublicDomain,
-    });
-    if (!file) throw new Error('档案馆暂无已验证公版或开放许可的可读文件');
-    const bytes = await fetchBuffer(file.url, { signal });
-    if (file.format === 'pdf') pdf = bytes;
-    else chapters = await parse(bytes, file.format, book.title);
+
+    let chapters: ChapterContent[] = [];
+    let pdf: Buffer | undefined;
+    let parsing = false;
+    function beginParsing() {
+      if (!parsing) progress('parsing', '解析正文', 75);
+      parsing = true;
+    }
+    async function consume(bytes: Buffer, format: string) {
+      beginParsing();
+      if (format === 'pdf') {
+        if (!bytes.subarray(0, 1024).includes('%PDF-')) throw new Error('无效的 PDF 文件');
+        pdf = bytes;
+      } else chapters = await parse(bytes, format, book.title);
+    }
+    progress('downloading', local ? '读取本地文件' : '下载书籍', 20);
+    if (book.source === 'local') {
+      if (!book.localPath) throw new Error('本地书籍路径为空');
+      await consume(await checkedRead(booksDir, inside(booksDir, book.localPath)), path.extname(book.localPath).slice(1).toLowerCase());
+    } else if (book.source === 'wikisource' || book.source === 'ctext') {
+      const fetchChapters = book.source === 'ctext' ? fetchCtextChapters : fetchWikisourceChapters;
+      const fetched = await fetchChapters(book, signal);
+      beginParsing();
+      chapters = fetched.map((c, i) => chapterFromHtml(c.title, sanitizeBookHtml(c.html), i));
+      if (chapters.length === 1) {
+        const split = splitHtmlSectionByChapterHeadings(chapters[0].html, chapters[0].title);
+        if (split.length > 1) chapters = split.map((c, i) => chapterFromHtml(c.title, c.html, i));
+      }
+    } else if (book.source === 'internet_archive' || book.source === 'open_library') {
+      const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal, {
+        verifiedPublicDomain: book.source === 'open_library' && book.copyright.tier === 'public_domain' && !!book.iaIdentifier,
+      });
+      if (!file) throw new Error('档案馆暂无已验证公版或开放许可的可读文件');
+      await consume(await fetchBuffer(file.url, { signal }), file.format);
+    } else {
+      let lastError: unknown;
+      for (const fmt of ['epub', 'html', 'txt', 'pdf'] as const) {
+        const url = book.formats[fmt];
+        if (!url) continue;
+        try {
+          await consume(await fetchBuffer(url, { signal }), fmt);
+          if (pdf || chapters.length) break;
+        } catch (err) { signal?.throwIfAborted(); lastError = err; }
+      }
+      if (!pdf && !chapters.length && lastError) throw lastError;
+    }
+    signal?.throwIfAborted();
+    if (!pdf && !chapters.length) throw new Error('没有找到可阅读的正文');
+    const result: LoadedBookContent = {
+      bookId: book.id, source: book.source, title: book.title, authors: book.authors, language: book.language,
+      chapters, format: pdf ? 'pdf' : 'chapters', totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+      cachedAt: new Date().toISOString(), fromCache: false,
+    };
+    if (!pdf) result.startChapterIndex = detectStartChapterIndex(chapters, book.title);
+    if (memoryOnly) {
+      memory.set(dir, { content: result, pdf });
+      if (memory.size > 8) memory.delete(memory.keys().next().value!);
+    } else {
+      await fs.mkdir(dir, { recursive: true });
+      const root = await fs.realpath(booksDir);
+      if (path.relative(root, await fs.realpath(dir)) !== hashBookId(book.id)) throw new Error('缓存目录无效');
+      if (pdf) {
+        await atomicWrite(pdfPath, pdf);
+        result.pdfPath = pdfPath;
+      }
+      const data = JSON.stringify({ ...result, schemaVersion: SCHEMA_VERSION });
+      await atomicWrite(json, data);
+      await touch(Buffer.byteLength(data) + (pdf?.length ?? 0));
+    }
+    return result;
   }
-  signal?.throwIfAborted();
-  if (!pdf && !chapters.length) throw new Error('没有找到可阅读的正文');
-  const result: LoadedBookContent = {
-    ...base, chapters, format: pdf ? 'pdf' : 'chapters', totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
-    cachedAt: new Date().toISOString(), fromCache: false,
-  };
-  if (pdf) {
-    if (!pdf.subarray(0, 1024).includes('%PDF-')) throw new Error('无效的 PDF 文件');
-    await atomicWrite(pdfPath, pdf);
-    result.pdfPath = pdfPath;
-  } else {
-    result.startChapterIndex = detectStartChapterIndex(chapters, book.title);
-    await atomicWrite(json, JSON.stringify({ ...result, parserVersion: PARSER_VERSION }));
-  }
-  return result;
 }
 export { loadBookContent as loadBook };

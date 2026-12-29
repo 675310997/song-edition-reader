@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS as C, type FolioApi } from '../shared/ipc';
-import type { SearchStreamEvent } from '../shared/types';
+import type { BookLoadProgressEvent, SearchStreamEvent } from '../shared/types';
 
 const api: FolioApi = {
   searchStart: q => ipcRenderer.invoke(C.SEARCH_START, q),
@@ -12,6 +12,15 @@ const api: FolioApi = {
   },
   getCuratedCatalog: () => ipcRenderer.invoke(C.CATALOG_GET),
   loadBook: book => ipcRenderer.invoke(C.BOOK_LOAD, book),
+  onBookLoadProgress(cb) {
+    const listener = (_: IpcRendererEvent, event: BookLoadProgressEvent) => cb(event);
+    ipcRenderer.on(C.BOOK_LOAD_PROGRESS, listener);
+    return () => { ipcRenderer.removeListener(C.BOOK_LOAD_PROGRESS, listener); };
+  },
+  cacheGetStats: () => ipcRenderer.invoke(C.CACHE_STATS),
+  cacheClear: () => ipcRenderer.invoke(C.CACHE_CLEAR),
+  cacheRunCleanup: () => ipcRenderer.invoke(C.CACHE_CLEANUP),
+  opdsTestFeed: url => ipcRenderer.invoke(C.OPDS_TEST, url),
   readPdfBytes: id => ipcRenderer.invoke(C.BOOK_READ_PDF, id),
   libraryList: () => ipcRenderer.invoke(C.LIBRARY_LIST),
   libraryAdd: (book, download) => ipcRenderer.invoke(C.LIBRARY_ADD, book, download),

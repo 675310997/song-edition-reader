@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { IPC_CHANNELS as C, type SaveAnnotationInput } from '../shared/ipc';
-import { DEFAULT_READER_SETTINGS, LANGUAGE_OPTIONS, ONLINE_SEARCH_SOURCES } from '../shared/constants';
+import { LANGUAGE_OPTIONS, ONLINE_SEARCH_SOURCES } from '../shared/constants';
 import type { BookRecord, ReaderSettings, ReadingProgress, SearchQuery } from '../shared/types';
-import { createLibraryStore } from './store/libraryStore';
+import { createLibraryStore, hashBookId, validSetting } from './store/libraryStore';
+import { createCacheManager } from './store/cacheManager';
+import { testOpdsFeed } from './providers/opdsProvider';
 import { getCuratedCatalog } from './data/curatedCatalog';
-import { loadBookContent, readBookPdfBytes } from './content/bookLoader';
+import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
 import { importLocalBookFile } from './content/localImporter';
 import { cancelSearch, runFederatedSearch } from './providers/registry';
 import { isAllowedExternalUrl } from './net/httpClient';
@@ -32,7 +34,7 @@ function validateBook(book: BookRecord) {
     check(book.copyright.tier === 'local_user' && text(book.localPath) && path.isAbsolute(book.localPath));
     return;
   }
-  check(ONLINE_SEARCH_SOURCES.includes(book.source) && !book.localPath &&
+  check((book.source === 'opds' || ONLINE_SEARCH_SOURCES.includes(book.source)) && !book.localPath &&
     ['public_domain', 'open_access', 'catalog_external'].includes(book.copyright.tier) &&
     isAllowedExternalUrl(book.copyright.attributionUrl));
   for (const url of Object.values(book.formats)) {
@@ -45,20 +47,26 @@ function validateBook(book: BookRecord) {
   }
 }
 function validateSettings(patch: Partial<ReaderSettings>) {
-  const enums: Record<string, string[]> = {
-    theme: ['paper', 'sepia', 'sage', 'midnight'], font: ['serif', 'sans', 'kai', 'mono'],
-    locale: ['zh', 'en'], layout: ['scroll', 'paginated', 'vertical'],
-  };
   check(patch && typeof patch === 'object' && !Array.isArray(patch));
-  for (const [k, v] of Object.entries(patch)) {
-    check(Object.hasOwn(DEFAULT_READER_SETTINGS, k));
-    check(enums[k] ? enums[k].includes(v as string) : typeof v === 'number' && range(v, 5000));
-  }
+  for (const [k, v] of Object.entries(patch)) check(validSetting(k, v));
 }
 export function registerIpcHandlers() {
   const userDataDir = app.getPath('userData');
   const booksDir = path.join(userDataDir, 'books');
   const store = createLibraryStore(userDataDir);
+  const cacheManager = createCacheManager(booksDir);
+  const startupSettings = store.getSettings().cache;
+  if (!startupSettings?.memoryOnly) void cacheManager.cleanup(startupSettings).catch(() => {});
+  ipcMain.handle(C.CACHE_STATS, () => cacheManager.getStats(store.getSettings().cache));
+  ipcMain.handle(C.CACHE_CLEANUP, () => cacheManager.cleanup(store.getSettings().cache));
+  ipcMain.handle(C.CACHE_CLEAR, () => {
+    clearOnlineMemoryCache(booksDir);
+    return cacheManager.clearOnlineCache(store.getSettings().cache);
+  });
+  ipcMain.handle(C.OPDS_TEST, (_, url) => {
+    check(isAllowedExternalUrl(url));
+    return testOpdsFeed(url);
+  });
   const pending = new Map<string, NodeJS.Immediate>();
   function trustedBook(book: BookRecord) {
     validateBook(book);
@@ -79,18 +87,25 @@ export function registerIpcHandlers() {
   }
   ipcMain.handle(C.SEARCH_START, ({ sender }, q: SearchQuery) => {
     check(q && text(q.query) && q.query.length <= 512 &&
-      (q.sources === undefined || (Array.isArray(q.sources) && q.sources.every(s => ONLINE_SEARCH_SOURCES.includes(s)))) &&
+      (q.sources === undefined || validSetting('enabledSources', q.sources)) &&
+      (q.timeoutMs === undefined || (Number.isSafeInteger(q.timeoutMs) && q.timeoutMs > 0 && q.timeoutMs <= 2147483647)) &&
       (q.language === undefined || LANGUAGE_OPTIONS.some(o => o.value === q.language)) &&
       (q.freeFullTextOnly === undefined || typeof q.freeFullTextOnly === 'boolean') &&
       (q.limitPerSource === undefined || (Number.isInteger(q.limitPerSource) && q.limitPerSource > 0 && q.limitPerSource <= 100)));
     const searchId = randomUUID();
+    const settings = store.getSettings();
+    const query: SearchQuery = {
+      ...q, sources: q.sources ?? settings.enabledSources,
+      customOpdsFeeds: !q.sources || q.sources.includes('opds') ? settings.customOpdsFeeds : [],
+      googleBooksApiKey: settings.googleBooksApiKey,
+    };
     // 先让界面拿到编号，再发送可能立即命中缓存的结果。
     pending.set(searchId, setImmediate(() => {
       pending.delete(searchId);
       if (sender.isDestroyed()) return;
       const stop = () => cancelSearch(searchId);
       sender.once('destroyed', stop);
-      void runFederatedSearch(searchId, q, event => {
+      void runFederatedSearch(searchId, query, event => {
         if (!sender.isDestroyed()) sender.send(C.SEARCH_CHUNK, event);
       }).finally(() => sender.removeListener('destroyed', stop));
     }));
@@ -102,19 +117,30 @@ export function registerIpcHandlers() {
     cancelSearch(key);
   });
   ipcMain.handle(C.CATALOG_GET, () => getCuratedCatalog());
-  ipcMain.handle(C.BOOK_LOAD, async (_, input) => {
+  ipcMain.handle(C.BOOK_LOAD, async ({ sender }, input) => {
     const book = trustedBook(input);
-    const result = await loadBookContent(book, booksDir);
-    store.addBook(book, true, true);
+    const cacheSettings = store.getSettings().cache;
+    const result = await loadBookContent(book, booksDir, undefined, {
+      cacheSettings, cacheManager,
+      onProgress: progress => {
+        if (!sender.isDestroyed()) sender.send(C.BOOK_LOAD_PROGRESS, progress);
+      },
+    });
+    store.addBook(book, book.source === 'local' || !cacheSettings?.memoryOnly, true);
     return result;
   });
   ipcMain.handle(C.BOOK_READ_PDF, (_, key) => readBookPdfBytes(id(key), booksDir));
-  ipcMain.handle(C.LIBRARY_LIST, () => store.listLibrary());
+  ipcMain.handle(C.LIBRARY_LIST, () => Promise.all(store.listLibrary().map(async entry => {
+    if (!entry.cached || entry.book.source === 'local') return entry;
+    const file = path.join(booksDir, hashBookId(entry.book.id), 'content.json');
+    return { ...entry, cached: await fs.access(file).then(() => true, () => false) };
+  })));
   ipcMain.handle(C.LIBRARY_ADD, async (_, input, download = false) => {
     const book = trustedBook(input);
     check(typeof download === 'boolean');
-    if (download) await loadBookContent(book, booksDir);
-    return store.addBook(book, download);
+    const cacheSettings = store.getSettings().cache;
+    if (download) await loadBookContent(book, booksDir, undefined, { cacheSettings, cacheManager });
+    return store.addBook(book, download && !cacheSettings?.memoryOnly);
   });
   ipcMain.handle(C.LIBRARY_REMOVE, (_, key) => store.removeBook(id(key)));
   ipcMain.handle(C.PROGRESS_SAVE, (_, p: ReadingProgress) => {

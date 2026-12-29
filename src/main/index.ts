@@ -25,7 +25,12 @@ function createWindow() {
   const dev = process.env.ELECTRON_RENDERER_URL;
   if (dev) void win.loadURL(dev);
   else void win.loadFile(path.join(__dirname, '../dist/index.html'));
-  if (process.env.FOLIO_DISABLE_PREWARM !== '1') prewarmConnections();
+  if (process.env.FOLIO_DISABLE_PREWARM !== '1') {
+    prewarmConnections();
+    for (const url of ['https://new.shuge.org/', 'https://openstax.org/']) {
+      void fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(3500) }).catch(() => {});
+    }
+  }
 }
 app.whenReady().then(() => {
   registerIpcHandlers();

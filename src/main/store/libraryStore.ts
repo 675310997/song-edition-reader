@@ -1,12 +1,44 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_READER_SETTINGS } from '../../shared/constants';
-import type { BookAnnotation, BookRecord, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats } from '../../shared/types';
+import { DEFAULT_CACHE_SETTINGS, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES } from '../../shared/constants';
+import type { BookAnnotation, BookRecord, CacheSettings, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats } from '../../shared/types';
+import { isAllowedExternalUrl } from '../net/httpClient';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 
 export function hashBookId(bookId: string) {
   return createHash('sha256').update(bookId).digest('hex').slice(0, 32);
+}
+type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
+const nonempty = (v: unknown) => typeof v === 'string' && !!v.trim() && !v.includes('\0');
+export function validSetting(key: string, value: unknown): boolean {
+  switch (key) {
+    case 'enabledSources':
+      return Array.isArray(value) && value.every(s => s === 'opds' || ONLINE_SEARCH_SOURCES.includes(s));
+    case 'customOpdsFeeds':
+      return Array.isArray(value) && value.every(feed => feed && nonempty(feed.id) && nonempty(feed.name) &&
+        typeof feed.enabled === 'boolean' && isAllowedExternalUrl(feed.url));
+    case 'googleBooksApiKey':
+      return typeof value === 'string' && !value.includes('\0');
+    case 'cache':
+      return !!value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).every(([k, v]) => {
+        if (k === 'memoryOnly') return typeof v === 'boolean';
+        if (!Number.isFinite(v)) return false;
+        if (k === 'ttlDays') return v >= 1 && v <= 365;
+        return k === 'maxSizeMb' && v >= 20 && v <= 5120;
+      });
+    case 'theme': return typeof value === 'string' && ['paper', 'sepia', 'sage', 'midnight'].includes(value);
+    case 'font': return typeof value === 'string' && ['serif', 'sans', 'kai', 'mono'].includes(value);
+    case 'locale': return value === 'zh' || value === 'en';
+    case 'layout': return value === 'scroll' || value === 'paginated' || value === 'vertical';
+    default: return Object.hasOwn(DEFAULT_READER_SETTINGS, key) && typeof value === 'number' &&
+      Number.isFinite(value) && value >= 0 && value <= 5000;
+  }
+}
+function mergeSettings(base: ReaderSettings, patch: SettingsPatch): ReaderSettings {
+  return structuredClone({
+    ...base, ...patch, cache: { ...DEFAULT_CACHE_SETTINGS, ...base.cache, ...patch.cache },
+  });
 }
 export function formatAnnotationsMarkdown(notes: BookAnnotation[]) {
   return ['# 寰宇书阁 · 阅读摘录', ...notes.map(n => [
@@ -28,7 +60,7 @@ export function createLibraryStore(userDataDir: string) {
   mkdirSync(userDataDir, { recursive: true });
   const file = path.join(userDataDir, 'folio-state.json');
   const emptyState = (): State => ({
-    library: [], annotations: [], settings: { ...DEFAULT_READER_SETTINGS }, minutes: 0, dates: [],
+    library: [], annotations: [], settings: structuredClone(DEFAULT_READER_SETTINGS), minutes: 0, dates: [],
   });
   let state: State = emptyState();
   if (existsSync(file)) {
@@ -37,7 +69,9 @@ export function createLibraryStore(userDataDir: string) {
       state = {
         library: Array.isArray(parsed.library) ? parsed.library : [],
         annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
-        settings: { ...DEFAULT_READER_SETTINGS, ...(parsed.settings ?? {}) },
+        settings: mergeSettings(DEFAULT_READER_SETTINGS, Object.fromEntries(
+          Object.entries(parsed.settings ?? {}).filter(([k, v]) => validSetting(k, v)),
+        )),
         minutes: typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) ? parsed.minutes : 0,
         dates: Array.isArray(parsed.dates) ? parsed.dates : [],
       };
@@ -93,10 +127,11 @@ export function createLibraryStore(userDataDir: string) {
     },
     deleteAnnotation(id: string) { commit({ annotations: state.annotations.filter(n => n.id !== id) }); },
     formatAnnotationsMarkdown: (id?: string) => formatAnnotationsMarkdown(listAnnotations(id)),
-    getSettings: () => ({ ...state.settings }),
-    updateSettings(patch: Partial<ReaderSettings>) {
-      commit({ settings: { ...state.settings, ...patch } });
-      return state.settings;
+    getSettings: () => structuredClone(state.settings),
+    updateSettings(patch: SettingsPatch) {
+      if (!Object.entries(patch).every(([key, value]) => validSetting(key, value))) throw new TypeError('无效的设置');
+      commit({ settings: mergeSettings(state.settings, patch) });
+      return structuredClone(state.settings);
     },
     getStats(): ReadingStats {
       const dates = new Set(state.dates);

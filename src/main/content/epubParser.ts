@@ -2,7 +2,10 @@ import { posix } from 'node:path';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import type { ChapterContent } from '../../shared/types';
-import { chapterFromHtml, htmlToPlainText, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
+import {
+  chapterFromHtml, htmlToPlainText, sanitizeBookHtml,
+  splitHtmlSectionByChapterHeadings, splitHtmlSectionByEditorialHeadings,
+} from './htmlTextParser';
 
 const parser = new XMLParser({ ignoreAttributes: false, removeNSPrefix: true, parseTagValue: false });
 const array = <T>(v: T | T[] | undefined): T[] => v == null ? [] : Array.isArray(v) ? v : [v];
@@ -91,9 +94,13 @@ export async function parseEpubBuffer(buffer: Buffer | Uint8Array): Promise<Chap
     const parts = [first];
     i++;
     while (first.group && documents[i]?.group === first.group) parts.push(documents[i++]);
-    const sections = splitHtmlSectionByChapterHeadings(parts.map(part => part.html).join('\n'), first.title);
-    // 没有足够的章名时，保留原书的分文件方式和目录标题。
-    for (const section of sections.length > 1 ? sections : parts) {
+    const stitched = parts.map(part => part.html).join('\n');
+    let sections = splitHtmlSectionByChapterHeadings(stitched, first.title, parts.length > 1);
+    // 只有文章标题、没有章号时，仍然在拼好的全文上切分，绝不退回物理分页。
+    if (parts.length > 1 && sections.length === 1 && sections[0].title === first.title) {
+      sections = splitHtmlSectionByEditorialHeadings(stitched, first.title);
+    }
+    for (const section of sections) {
       const title = section.title || '第 ' + (chapters.length + 1) + ' 章';
       const chapter = chapterFromHtml(title, section.html, chapters.length);
       if (chapter.plainText) chapters.push(chapter);
