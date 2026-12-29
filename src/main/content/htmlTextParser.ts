@@ -68,7 +68,7 @@ export function chapterFromHtml(title: string, body: string, index: number): Cha
   return { id: 'chapter-' + index, index, title, html, plainText, wordCount: countWords(plainText) };
 }
 
-const chapterMarker = /(?:^|\n)\s*(?:(?:chapter|letter|book|part|act|scene|canto|section)\s+(?:[ivxlcdm]+|\d+)\b|第[一二三四五六七八九十百千万零〇兩两0-9]+[章回卷节節篇]|卷[一二三四五六七八九十百0-9]+)[\s\S]*/i;
+const chapterMarker = /(?:^|\n)\s*(?:(?:chapter|letter|book|part|act|scene|canto|section)\s+(?:[ivxlcdm]+|\d+)\b|第[一二三四五六七八九十百千万零〇兩两0-9]+[章回卷节節篇]|卷[一二三四五六七八九十百0-9]+|[一二三四五六七八九十百零〇兩两0-9]+章(?:\s|$)|[\u4e00-\u9fff]{1,6}第[一二三四五六七八九十百0-9]+$|[IVXLC]{1,7}\.?$)[\s\S]*/i;
 
 export function splitHtmlSectionByChapterHeadings(
   sanitizedHtml: string, fallbackTitle: string,
@@ -76,9 +76,9 @@ export function splitHtmlSectionByChapterHeadings(
   const headings: Array<{ title: string; offset: number }> = [];
   for (const match of sanitizedHtml.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)) {
     // 插图说明可能与章名共用一个标题，章号也可能紧贴 CHAPTER。
-    const text = htmlToPlainText(match[2]).replace(/\b(chapter)(?=[ivxlcdm]+\b)/gi, '$1 ');
-    const title = chapterMarker.exec(text)?.[0].trim().replace(/\s+/g, ' ');
-    if (title) headings.push({ title, offset: match.index! });
+    const text = htmlToPlainText(match[2]).replace(/\b(chapter)(?=[ivxlcdm]+\b)/gi, '$1 ').trim();
+    const matched = chapterMarker.exec(text)?.[0].trim().replace(/\s+/g, ' ');
+    if (matched) headings.push({ title: matched, offset: match.index! });
   }
   if (headings.length < 2) return [{ title: fallbackTitle, html: sanitizedHtml }];
 
@@ -92,19 +92,23 @@ export function splitHtmlSectionByChapterHeadings(
   return sections;
 }
 
-const firstChapter = /^(?:chapter\s+(?:1|i|one)\b|第[一1][章回卷节節篇]|學而第一|(?:letter|book|part|act)\s+(?:1|i)\b)/i;
+const firstChapter = /^(?:chapter\s+(?:1|i|one)\b|第0*[一1][章回卷节節篇]|一章$|[\u4e00-\u9fff]{1,6}第一$|學而第一|(?:letter|book|part|act|scene)\s+(?:1|i)\b|I\.?$)/i;
 const frontMatter = /^(?:cover|title\s*page|frontispiece|half[- ]?title|preface|foreword|introduction|contents|illustrations|copyright|dedication|acknowledgments?|note|transcriber['’]?s?\s+note|序|序言|自序|前言|凡例|目錄|目录|題辭|题辞|版權|版权|扉頁|扉页)[.。]?$/i;
 const frontMatterPhrase = /list of illustrations|table of contents|project gutenberg|colophon|transcriber['’]s note|title page/i;
 
-export function detectStartChapterIndex(chapters: ChapterContent[]): number {
+export function detectStartChapterIndex(chapters: ChapterContent[], bookTitle?: string): number {
+  const normBook = bookTitle?.toLowerCase().replace(/[\s\p{P}]+/gu, '');
   for (let i = 0; i < Math.min(15, chapters.length); i++) {
     const { title, html } = chapters[i];
     if (!firstChapter.test(title.trim()) || frontMatterPhrase.test(title)) continue;
     const words = proseWords(html);
     if (words >= 30 && (words >= 40 || (html.match(/<a\b/gi)?.length ?? 0) < 3)) return i;
   }
-  const index = chapters.findIndex(({ title, html }) =>
-    !frontMatter.test(title.trim()) && !frontMatterPhrase.test(title) && proseWords(html) >= 40);
+  const index = chapters.findIndex(({ title, html }) => {
+    if (frontMatter.test(title.trim()) || frontMatterPhrase.test(title)) return false;
+    if (normBook && title.toLowerCase().replace(/[\s\p{P}]+/gu, '') === normBook) return false;
+    return proseWords(html) >= 40;
+  });
   return index < 0 ? 0 : index;
 }
 

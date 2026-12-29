@@ -21,6 +21,10 @@ const STRIP_MARKERS = [
   'header_notes',
   'footertemplate',
   'mw-empty-elt',
+  'toc',
+  'toccolours',
+  'toctitle',
+  'mw-jump-link',
 ];
 const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
@@ -56,17 +60,24 @@ function mergeAbortSignals(signal?: AbortSignal): AbortSignal {
 }
 
 async function fetchWikisourceJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      Accept: 'application/json',
-    },
-    signal: mergeAbortSignals(signal),
-  });
-  if (!response.ok) {
-    throw new Error(`Wikisource request failed (${response.status})`);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+      },
+      signal: mergeAbortSignals(signal),
+    });
+    if (response.status === 429 && attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`Wikisource request failed (${response.status})`);
+    }
+    return (await response.json()) as T;
   }
-  return (await response.json()) as T;
+  throw new Error('Wikisource request failed (429)');
 }
 
 function detectSearchLangs(query: SearchQuery): WikisourceLang[] {
@@ -487,9 +498,13 @@ async function mapInBatches<T, R>(
   items: T[],
   batchSize: number,
   mapper: (item: T, index: number) => Promise<R>,
+  delayMs = 0,
 ): Promise<R[]> {
   const results: R[] = [];
   for (let i = 0; i < items.length; i += batchSize) {
+    if (i > 0 && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
     const batch = items.slice(i, i + batchSize);
     const mapped = await Promise.all(batch.map((item, offset) => mapper(item, i + offset)));
     results.push(...mapped);
@@ -510,7 +525,7 @@ export async function fetchWikisourceChapters(
   }
 
   if (subpages.length > 0) {
-    const parsed = await mapInBatches(subpages, 4, async (pageTitle, index) => {
+    const parsed = await mapInBatches(subpages, 2, async (pageTitle, index) => {
       try {
         const page = await parsePage(lang, pageTitle, signal);
         const chapterTitle = page.title.includes('/')
@@ -520,7 +535,7 @@ export async function fetchWikisourceChapters(
       } catch {
         return null;
       }
-    });
+    }, 150);
     const chapters = parsed.filter((chapter): chapter is ChapterContent => {
       return !!chapter && (chapter.plainText.length > 0 || chapter.html.length > 0);
     });

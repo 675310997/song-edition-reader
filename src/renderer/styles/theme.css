@@ -735,7 +735,7 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
 .folio-vertical-rtl .folio-prose p {
   margin: 0;
   margin-left: calc(1.15em + var(--reader-para-spacing, 16px) - 16px);
-  background: repeating-linear-gradient(to left, rgba(122,116,106,0.12) 0 1px, transparent 1px var(--reader-column, 2.2em));
+  background: repeating-linear-gradient(to left, color-mix(in srgb, var(--folio-muted) 18%, transparent) 0 1px, transparent 1px var(--reader-column, 2.2em));
 }
 .folio-vertical-rtl .folio-prose img { max-height: 95%; max-width: 70vw; object-fit: contain; }
 .folio-vertical-rtl .folio-prose hr { width: 1px; height: 42%; margin: auto 1em; }

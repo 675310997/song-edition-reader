@@ -7,7 +7,9 @@ import { fetchBuffer } from '../net/httpClient';
 import { resolveArchiveDownload } from '../providers/internetArchive';
 import { fetchWikisourceChapters } from '../providers/wikisource';
 import { parseEpubBuffer } from './epubParser';
-import { detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml } from './htmlTextParser';
+import { chapterFromHtml, detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
+
+const PARSER_VERSION = 2;
 
 function inside(root: string, ...parts: string[]) {
   const dest = path.resolve(root, ...parts);
@@ -48,10 +50,21 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
   const pdfPath = inside(booksDir, dir, 'book.pdf');
   const base = { bookId: book.id, source: book.source, title: book.title, authors: book.authors, language: book.language };
   try {
-    const cached: LoadedBookContent = JSON.parse((await checkedRead(booksDir, json)).toString());
-    if (cached.bookId === book.id && cached.source === book.source && cached.chapters?.length)
-      return { ...cached, fromCache: true, startChapterIndex: typeof cached.startChapterIndex === 'number'
-        ? cached.startChapterIndex : detectStartChapterIndex(cached.chapters) };
+    const cached: LoadedBookContent & { parserVersion?: number } = JSON.parse((await checkedRead(booksDir, json)).toString());
+    if (
+      cached.parserVersion === PARSER_VERSION &&
+      cached.bookId === book.id &&
+      cached.source === book.source &&
+      cached.chapters?.length
+    ) {
+      return {
+        ...cached,
+        fromCache: true,
+        startChapterIndex: typeof cached.startChapterIndex === 'number'
+          ? cached.startChapterIndex
+          : detectStartChapterIndex(cached.chapters, book.title),
+      };
+    }
   } catch (err) {
     if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
@@ -75,7 +88,15 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
     }
     if (!chapters.length && lastError) throw lastError;
   } else if (book.source === 'wikisource') {
-    chapters = (await fetchWikisourceChapters(book, signal)).map(c => ({ ...c, html: sanitizeBookHtml(c.html) }));
+    const fetched = (await fetchWikisourceChapters(book, signal)).map(c => ({ ...c, html: sanitizeBookHtml(c.html) }));
+    if (fetched.length === 1) {
+      const split = splitHtmlSectionByChapterHeadings(fetched[0].html, fetched[0].title);
+      chapters = split.length > 1
+        ? split.map((section, index) => chapterFromHtml(section.title, section.html, index))
+        : fetched;
+    } else {
+      chapters = fetched;
+    }
   } else if (book.source === 'arxiv') {
     if (!book.formats.pdf) throw new Error('缺少论文链接');
     pdf = await fetchBuffer(book.formats.pdf, { signal });
@@ -109,8 +130,8 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
     await atomicWrite(pdfPath, pdf);
     result.pdfPath = pdfPath;
   } else {
-    result.startChapterIndex = detectStartChapterIndex(chapters);
-    await atomicWrite(json, JSON.stringify(result));
+    result.startChapterIndex = detectStartChapterIndex(chapters, book.title);
+    await atomicWrite(json, JSON.stringify({ ...result, parserVersion: PARSER_VERSION }));
   }
   return result;
 }

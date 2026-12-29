@@ -236,6 +236,26 @@ describe('splitHtmlSectionByChapterHeadings', () => {
     expect(zhang.map(s => s.title)).toEqual(['第一章 起源', '第二章 轉折']);
   });
 
+  it('splits classical 一章/始計第一 headings and bare Roman chapter headings', () => {
+    const ddj = splitHtmlSectionByChapterHeadings(
+      sanitizeBookHtml('<h3>一章</h3><p>道可道，非常道。</p><h3>二章</h3><p>天下皆知美之為美。</p>'),
+      '道德經',
+    );
+    expect(ddj.map(s => s.title)).toEqual(['一章', '二章']);
+
+    const sunzi = splitHtmlSectionByChapterHeadings(
+      sanitizeBookHtml('<h2>始計第一</h2><p>兵者，國之大事。</p><h2>作戰第二</h2><p>凡用兵之法。</p>'),
+      '孫子兵法',
+    );
+    expect(sunzi.map(s => s.title)).toEqual(['始計第一', '作戰第二']);
+
+    const gatsby = splitHtmlSectionByChapterHeadings(
+      sanitizeBookHtml('<h2>I.</h2><p>In my younger years.</p><h2>II.</h2><p>About half way.</p>'),
+      'Gatsby',
+    );
+    expect(gatsby.map(s => s.title)).toEqual(['I.', 'II.']);
+  });
+
   it('passes sections with fewer than two matching chapter headings through unchanged', () => {
     const single = '<h2>CHAPTER I.</h2><p>Only one real chapter heading.</p>';
     expect(splitHtmlSectionByChapterHeadings(single, 'Fallback')).toEqual([{ title: 'Fallback', html: single }]);
@@ -289,6 +309,15 @@ describe('detectStartChapterIndex', () => {
       chapter('Chapter 1', '<p>' + EN_PROSE + '</p>', 0),
       chapter('Chapter 2', '<p>More prose here.</p>', 1),
     ])).toBe(0);
+  });
+
+  it('skips title page and empty ACT I divider to start at SCENE I', () => {
+    const chapters = [
+      chapter('Hamlet', '<p>' + EN_PROSE + '</p>', 0),
+      chapter('ACT I', '<p>ACT I</p>', 1),
+      chapter('SCENE I. Elsinore.', '<p>' + EN_PROSE + '</p>', 2),
+    ];
+    expect(detectStartChapterIndex(chapters, 'Hamlet')).toBe(2);
   });
 
   it('falls back to 0 when no chapter qualifies', () => {

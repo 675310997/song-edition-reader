@@ -369,6 +369,14 @@ describe('cleanWikisourceHtml', () => {
     expect(clean).toContain('<p>ok</p>');
     expect(clean).not.toContain('data:text/html');
   });
+
+  it('strips MediaWiki #toc / .toc inline navigation boxes', () => {
+    const raw = '<div id="toc" class="toc"><div class="toctitle"><h2>目錄</h2></div><ul><li>1 一章</li><li>2 二章</li></ul></div><p>道可道，非常道。</p>';
+    const clean = cleanWikisourceHtml(raw);
+    expect(clean).not.toContain('目錄');
+    expect(clean).not.toContain('id="toc"');
+    expect(clean).toContain('道可道，非常道。');
+  });
 });
 
 describe('parseArxivAtomXml', () => {

@@ -259,14 +259,8 @@ async function stepReaderZhVertical() {
     const text = el.textContent.trim();
     return text.length > 0 && /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
   })()`, 10_000, 'vertical RTL layout with Chinese text');
-  // Wait until the vertical columns actually lay out (scrollWidth spans many
-  // columns) so the screenshot shows real body text, not just the first column.
-  await waitFor(`(() => {
-    const el = document.querySelector('.folio-vertical-rtl');
-    return !!el && el.scrollWidth > el.clientWidth * 2;
-  })()`, 10_000, 'vertical columns laid out');
   // Bring the first body paragraph (道可道…) into view so the screenshot shows
-  // real vertical classical prose rather than only the leading hatnote column.
+  // clean vertical classical prose without depending on total page count.
   await evaluate(`(() => {
     const p = document.querySelector('.folio-vertical-rtl .folio-prose p');
     if (p) p.scrollIntoView({ block: 'nearest', inline: 'center' });
@@ -274,7 +268,9 @@ async function stepReaderZhVertical() {
   })()`);
   await sleep(1200);
   await screenshot('song-reader-zh-vertical.png');
-  return '道德經 (王弼本) opened, .folio-vertical-rtl renders Chinese text';
+  const hasToc = await evaluate(`!!document.querySelector('.folio-vertical-rtl #toc, .folio-vertical-rtl .toc')`);
+  if (hasToc) throw new Error('MediaWiki #toc box leaked into vertical reader');
+  return '道德經 (王弼本) opened cleanly without TOC box, .folio-vertical-rtl renders Chinese text';
 }
 
 // Step 5: Library shows the loaded books and the spine/cover view toggle.
