@@ -10,6 +10,10 @@ import {
   parsePlainTextToChapters,
   parseMarkdownToChapters,
   countWords,
+  htmlToPlainText,
+  chapterFromHtml,
+  splitHtmlSectionByChapterHeadings,
+  detectStartChapterIndex,
 } from '../src/main/content/htmlTextParser';
 import { importLocalBookFile } from '../src/main/content/localImporter';
 
@@ -179,6 +183,117 @@ describe('parseHtmlToChapters', () => {
     const plain = parseHtmlToChapters('<p>Just some text without headings.</p>', '自定义标题');
     expect(plain).toHaveLength(1);
     expect(plain[0].title).toBe('自定义标题');
+  });
+});
+
+describe('splitHtmlSectionByChapterHeadings', () => {
+  it('splits a multi-chapter Gutenberg HTML blob and trims leading <hr> rules', () => {
+    const raw = [
+      '<hr class="chap">',
+      '<h2>CHAPTER I.</h2>',
+      '<hr>',
+      '<p>Alpha chapter prose begins here.</p>',
+      '<hr class="chap">',
+      '<h2>CHAPTER II.</h2>',
+      '<hr>',
+      '<p>Beta chapter prose begins here.</p>',
+    ].join('\n');
+    const sections = splitHtmlSectionByChapterHeadings(sanitizeBookHtml(raw), 'Fallback');
+    expect(sections.map(s => s.title)).toEqual(['CHAPTER I.', 'CHAPTER II.']);
+    for (const section of sections) {
+      // Leading <hr> before the heading and immediately after it must be trimmed.
+      expect(section.html.startsWith('<h2>')).toBe(true);
+      expect(section.html).not.toContain('</h2><hr>');
+      expect(section.html).not.toMatch(/<hr>\s*<h2>/);
+    }
+    expect(htmlToPlainText(sections[0].html)).toContain('Alpha chapter prose');
+    expect(htmlToPlainText(sections[0].html)).not.toContain('Beta chapter prose');
+    expect(htmlToPlainText(sections[1].html)).toContain('Beta chapter prose');
+    expect(htmlToPlainText(sections[1].html)).not.toContain('Alpha chapter prose');
+  });
+
+  it('keeps substantial prelude prose as a fallback-titled leading section', () => {
+    const prelude = '<p>It is a truth universally acknowledged, that a single man in possession of a good fortune, '
+      + 'must be in want of a wife. However little known the feelings or views of such a man may be on his first '
+      + 'entering a neighbourhood, this truth is so well fixed in the minds of the surrounding families.</p>';
+    const raw = prelude + '<h2>CHAPTER I.</h2><p>Alpha.</p><h2>CHAPTER II.</h2><p>Beta.</p>';
+    const sections = splitHtmlSectionByChapterHeadings(sanitizeBookHtml(raw), 'Front Matter');
+    expect(sections.map(s => s.title)).toEqual(['Front Matter', 'CHAPTER I.', 'CHAPTER II.']);
+    expect(htmlToPlainText(sections[0].html)).toContain('truth universally acknowledged');
+  });
+
+  it('splits Chinese 第X回 and 第X章 headings', () => {
+    const hui = splitHtmlSectionByChapterHeadings(
+      sanitizeBookHtml('<h2>第一回 甄士隱夢幻識通靈</h2><p>此開卷第一回也。</p><h2>第二回 賈夫人仙逝揚州城</h2><p>雨村聽了。</p>'),
+      '正文',
+    );
+    expect(hui.map(s => s.title)).toEqual(['第一回 甄士隱夢幻識通靈', '第二回 賈夫人仙逝揚州城']);
+    expect(htmlToPlainText(hui[0].html)).toContain('此開卷第一回也。');
+    const zhang = splitHtmlSectionByChapterHeadings(
+      sanitizeBookHtml('<h2>第一章 起源</h2><p>故事從這裡開始。</p><h2>第二章 轉折</h2><p>風雲突變。</p>'),
+      '正文',
+    );
+    expect(zhang.map(s => s.title)).toEqual(['第一章 起源', '第二章 轉折']);
+  });
+
+  it('passes sections with fewer than two matching chapter headings through unchanged', () => {
+    const single = '<h2>CHAPTER I.</h2><p>Only one real chapter heading.</p>';
+    expect(splitHtmlSectionByChapterHeadings(single, 'Fallback')).toEqual([{ title: 'Fallback', html: single }]);
+    // Two headings but only one matches the chapter marker -> still a passthrough.
+    const nonMatching = '<h2>Introduction</h2><p>Intro.</p><h2>CHAPTER I.</h2><p>Body.</p>';
+    expect(splitHtmlSectionByChapterHeadings(nonMatching, 'Fallback')).toEqual([{ title: 'Fallback', html: nonMatching }]);
+    const proseOnly = '<p>No headings at all.</p>';
+    expect(splitHtmlSectionByChapterHeadings(proseOnly, 'Fallback')).toEqual([{ title: 'Fallback', html: proseOnly }]);
+  });
+});
+
+describe('detectStartChapterIndex', () => {
+  const EN_PROSE = 'It is a truth universally acknowledged, that a single man in possession of a good fortune, '
+    + 'must be in want of a wife. However little known the feelings or views of such a man may be on his first '
+    + 'entering a neighbourhood, this truth is so well fixed in the minds of the surrounding families, that he is '
+    + 'considered the rightful property of some one or other of their daughters.';
+  const ZH_PROSE = '子曰：「學而時習之，不亦說乎？有朋自遠方來，不亦樂乎？人不知而不慍，不亦君子乎？」'
+    + '曾子曰：「吾日三省吾身：為人謀而不忠乎？與朋友交而不信乎？傳不習乎？」';
+  // A TOC wall made almost entirely of links: anchor text is stripped before counting words.
+  const TOC_WALL = '<p>' + Array.from({ length: 12 }, (_, i) =>
+    `<a href="https://example.com/chapter-${i + 1}">Chapter ${i + 1}: A Very Long Chapter Title That Goes On</a>`,
+  ).join('<br>') + '</p>';
+  const chapter = (title: string, html: string, index: number) => chapterFromHtml(title, html, index);
+
+  it('skips front matter and link-heavy TOC walls to find the real Chapter I', () => {
+    const chapters = [
+      chapter('List of Illustrations', '<p>Illustration one. Illustration two.</p>', 0),
+      chapter('Preface', '<p>' + EN_PROSE + '</p>', 1),
+      chapter('Contents', TOC_WALL, 2),
+      chapter('Colophon', '<p>Printed by someone somewhere.</p>', 3),
+      chapter('Chapter I', TOC_WALL, 4),
+      chapter('Chapter I', '<p>' + EN_PROSE + '</p>', 5),
+      chapter('Chapter II', '<p>Second chapter prose.</p>', 6),
+    ];
+    expect(detectStartChapterIndex(chapters)).toBe(5);
+  });
+
+  it('skips Chinese front matter and returns the 第一回 index', () => {
+    const chapters = [
+      chapter('序言', '<p>' + ZH_PROSE + '</p>', 0),
+      chapter('目錄', TOC_WALL, 1),
+      chapter('第一回 甄士隱夢幻識通靈', '<p>' + ZH_PROSE + '</p>', 2),
+      chapter('第二回 賈夫人仙逝揚州城', '<p>雨村聽了。</p>', 3),
+    ];
+    expect(detectStartChapterIndex(chapters)).toBe(2);
+  });
+
+  it('returns 0 when the book opens straight on substantive prose or Chapter 1', () => {
+    expect(detectStartChapterIndex([chapter('開卷', '<p>' + ZH_PROSE + '</p>', 0)])).toBe(0);
+    expect(detectStartChapterIndex([
+      chapter('Chapter 1', '<p>' + EN_PROSE + '</p>', 0),
+      chapter('Chapter 2', '<p>More prose here.</p>', 1),
+    ])).toBe(0);
+  });
+
+  it('falls back to 0 when no chapter qualifies', () => {
+    expect(detectStartChapterIndex([chapter('Preface', '<p>Short.</p>', 0)])).toBe(0);
+    expect(detectStartChapterIndex([])).toBe(0);
   });
 });
 

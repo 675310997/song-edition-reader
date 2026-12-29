@@ -1,11 +1,15 @@
-# Lumina Folio · 寰宇书阁
+# Lumina Folio · 寰宇书阁（宋刻新印 Song Edition）
 
-全球免费、版权合规的桌面电子书阅读器。基于 Electron + React + TypeScript，聚合五大合法免费书源，支持应用内全文 READ、本地导入、摘录笔记与沉浸式阅读。
+全球免费、版权合规的桌面电子书阅读器。基于 Electron + React + TypeScript，聚合五大合法免费书源，支持应用内全文 READ、本地导入、摘录笔记与沉浸式阅读。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
 
-A free, copyright-compliant desktop book reader aggregating five legal open sources, with in-app full-text reading, local import, annotations and an immersive reader.
+A free, copyright-compliant desktop book reader aggregating five legal open sources, with in-app full-text reading, local import, annotations and an immersive reader. The current UI is **Scheme 3 · "Song Edition"**: xuan-paper tones, vermilion seals and wusilan rules, with offline-bundled Cormorant Garamond & Source Serif 4 fonts.
 
 ## 功能特性 / Features
 
+- **宋刻新印视觉**：宣纸 × 朱砂印章美学，乌丝栏界行；Cormorant Garamond 与 Source Serif 4 字体离线内置，无网络亦可排版。
+- **书脊墙（Book-Spine Wall）**：东方经典以布面书脊陈列，悬停/聚焦切换函套书志，点击书脊开卷阅读。
+- **竖排古籍（Vertical-RTL）**：中文典籍自右向左竖排阅读，滚动 / 分页 / 竖排三种排版一键切换。
+- **章节智能切分**：自动探测 Chapter 1 / 第一回 正文起点，跳过序言、目录与插图页；超长 EPUB 章节自动拆分。
 - **联邦搜索**：一次查询并行搜索 5 个书源，流式返回、按书名去重排序，可读公版优先。
 - **应用内阅读**：EPUB / HTML / TXT / Markdown 章节化渲染，PDF 画布阅读；正文经 XSS 消毒。
 - **本地导入**：拖拽或选择 `.epub` / `.pdf` / `.txt` / `.md`，自动提取 EPUB 元数据并入库。
@@ -65,7 +69,7 @@ npm.cmd run typecheck      # tsc --noEmit
 node tests/electron-smoke.mjs   # 真实 Electron 冒烟测试 + CDP 截图 live smoke + screenshots
 ```
 
-冒烟测试截图输出到 `test-artifacts/`（discover / search / reader）。
+冒烟测试驱动真实 Electron + CDP，输出 5 张截图到 `test-artifacts/`：`song-discover`（发现页 + 书脊墙）、`song-search`（联邦搜索）、`song-reader-en`（英文正文自动定位 Chapter 1）、`song-reader-zh-vertical`（道德經竖排古籍）、`song-bookshelf`（书阁）。全部步骤通过且 0 未捕获 JS 异常时退出码为 0。
 
 ## 一键启动 / One-click Launch
 
@@ -78,4 +82,4 @@ npm.cmd start              # 构建并启动 build + launch
 
 ## English Summary
 
-**Lumina Folio (寰宇书阁)** is an Electron + React + TypeScript desktop reader for free, copyright-compliant books. It federates search across Project Gutenberg, Wikisource, Internet Archive (unrestricted texts only), Open Library and arXiv, deduplicates and ranks results with readable public-domain/open-access entries first, and renders EPUB/HTML/TXT/Markdown as sanitized chapters plus PDF via canvas. Copyrighted titles without confirmed open access are catalog-only with legal external links. Features: local import (`.epub/.pdf/.txt/.md`), highlights & notes with Markdown export, reading progress/stats/streaks, 4 themes × 4 fonts, zen mode, TTS, bilingual zh/en UI. State persists atomically in the Electron `userData` dir. Run `npm.cmd test`, `npm.cmd run typecheck`, and `node tests/electron-smoke.mjs` (CDP-driven live smoke with screenshots in `test-artifacts/`); launch via `npm.cmd start` or `.\scripts\launch.ps1`.
+**Lumina Folio (寰宇书阁)** is an Electron + React + TypeScript desktop reader for free, copyright-compliant books, now wearing the **Song Edition (宋刻新印)** skin: xuan-paper & vermilion-seal aesthetic with offline-bundled Cormorant Garamond and Source Serif 4 fonts, an interactive **Book-Spine Wall (书脊墙)** for the Chinese classics, and an authentic **Vertical-RTL (竖排古籍)** reading mode. It federates search across Project Gutenberg, Wikisource, Internet Archive (unrestricted texts only), Open Library and arXiv, deduplicates and ranks results with readable public-domain/open-access entries first, and renders EPUB/HTML/TXT/Markdown as sanitized chapters plus PDF via canvas. The parser auto-detects the Chapter 1 / 第一回 body start (skipping prefaces, contents and illustration walls) and splits oversized EPUB chapters. Copyrighted titles without confirmed open access are catalog-only with legal external links. Features: local import (`.epub/.pdf/.txt/.md`), highlights & notes with Markdown export, reading progress/stats/streaks, 4 themes × 4 fonts, zen mode, TTS, bilingual zh/en UI. State persists atomically in the Electron `userData` dir. Run `npm.cmd test`, `npm.cmd run typecheck`, and `node tests/electron-smoke.mjs` (CDP-driven live smoke capturing 5 screenshots — song-discover / song-search / song-reader-en / song-reader-zh-vertical / song-bookshelf — in `test-artifacts/`); launch via `npm.cmd start` or `.\scripts\launch.ps1`.

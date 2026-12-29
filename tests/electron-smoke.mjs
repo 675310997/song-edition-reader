@@ -1,32 +1,43 @@
 #!/usr/bin/env node
 /**
- * Live Electron desktop smoke test for Lumina Folio.
+ * Live Electron desktop smoke test for Lumina Folio — 宋刻新印 Song Edition.
  *
  * Launches the REAL compiled app (dist-electron/main.cjs + dist/index.html) with
- * Chrome DevTools Protocol enabled, drives Discover -> Search -> Reader through
- * the UI, captures three screenshots into test-artifacts/ and fails on any
- * uncaught JS exception / IPC failure. Transient remote cover-image network
- * errors are tolerated.
+ * Chrome DevTools Protocol enabled and drives five UI journeys, capturing five
+ * real screenshots into test-artifacts/:
+ *   1. song-discover.png          Discover spotlight + Book-Spine Wall
+ *   2. song-search.png            Federated search for "Pride and Prejudice"
+ *   3. song-reader-en.png         English reader auto-started at Chapter 1
+ *   4. song-reader-zh-vertical.png 道德經 (王弼本) from the spine wall, Vertical-RTL
+ *   5. song-bookshelf.png         Library with the loaded books + view toggle
+ *
+ * Fails on any uncaught JS exception or severe CSP/console error. Transient
+ * remote cover-image network errors are tolerated. Only the spawned child
+ * (child.pid) is killed on cleanup — never a user's already-running Electron.
  *
  * Usage: node tests/electron-smoke.mjs   (Node >= 22: global fetch + WebSocket)
- * Exit 0 only when all 3 screenshots exist, all steps pass and 0 JS exceptions.
+ * Exit 0 only when all 5 steps + 5 screenshots pass with 0 JS exceptions.
  */
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const artifactsDir = path.join(repoRoot, 'test-artifacts');
-const CDP_PORT = 9333;
+const DEFAULT_CDP_PORT = 9333;
+let cdpPort = DEFAULT_CDP_PORT;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const summary = {
+  cdpPort: null,
   steps: [],
   errors: [],
   ignoredNetworkLogErrors: 0,
   screenshots: {},
+  totalDurationMs: 0,
   exitCode: 1,
 };
 
@@ -108,12 +119,33 @@ async function screenshot(name) {
   console.log(`[smoke] screenshot ${name} (${summary.screenshots[name].bytes} bytes)`);
 }
 
+// Prefer the canonical port 9333; if a live app already holds it, grab a free one.
+function canListen(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, '127.0.0.1');
+  });
+}
+async function pickCdpPort() {
+  if (await canListen(DEFAULT_CDP_PORT)) return DEFAULT_CDP_PORT;
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
 async function findPageTarget() {
   const start = Date.now();
   while (Date.now() - start < 45_000) {
     if (childExited) throw new Error('Electron exited before DevTools came up. stderr: ' + stderrTail);
     try {
-      const res = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`);
+      const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
       const targets = await res.json();
       const target = targets.find((t) => t.type === 'page' && /index\.html/.test(t.url));
       if (target) return target;
@@ -123,13 +155,153 @@ async function findPageTarget() {
   throw new Error('No index.html CDP target appeared within 45s. stderr: ' + stderrTail);
 }
 
+async function runStep(name, fn) {
+  const t = Date.now();
+  try {
+    const detail = await fn();
+    recordStep(name, true, Date.now() - t, detail);
+  } catch (err) {
+    recordStep(name, false, Date.now() - t, String(err?.message ?? err));
+    throw err;
+  }
+}
+
+// Step 1: Discover view with spotlight AND the Book-Spine Wall.
+async function stepDiscover() {
+  await waitFor(
+    `!!document.querySelector('[data-testid="discover-spotlight-read"]') && !!document.querySelector('[data-testid="book-spine-wall"]')`,
+    30_000, 'discover spotlight + book-spine wall',
+  );
+  await sleep(1500); // let bundled fonts and remote covers settle
+  await screenshot('song-discover.png');
+  return 'spotlight + book-spine wall rendered';
+}
+
+// Step 2: federated search for "Pride and Prejudice".
+async function stepSearch() {
+  await evaluate(`document.querySelector('[data-testid="nav-search"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="search-view-input"]')`, 10_000, 'search input');
+  await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="search-view-input"]');
+    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    set.call(el, 'Pride and Prejudice');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return el.value;
+  })()`);
+  await sleep(250); // let React re-render enable the submit button
+  await evaluate(`document.querySelector('[data-testid="search-submit-btn"]').click(); true`);
+  await waitFor(`document.querySelectorAll('[data-testid="book-card"]').length >= 1`, 25_000, 'search results');
+  await sleep(800);
+  await screenshot('song-search.png');
+  const count = await evaluate(`document.querySelectorAll('[data-testid="book-card"]').length`);
+  return `${count} federated result card(s)`;
+}
+
+// Step 3: open the spotlight book; reader must auto-start at Chapter 1 prose.
+async function stepReaderEn() {
+  await evaluate(`document.querySelector('[data-testid="nav-discover"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'spotlight again');
+  await evaluate(`document.querySelector('[data-testid="discover-spotlight-read"]').click(); true`);
+  try {
+    await waitFor(`(() => {
+      const reader = document.querySelector('[data-testid="reader-view"]');
+      const prose = document.querySelector('.folio-prose');
+      if (!reader || !prose) return false;
+      const text = prose.textContent.trim();
+      return /truth universally acknowledged/i.test(text) && !/^list of illustrations/i.test(text);
+    })()`, 35_000, 'English reader at Chapter 1 (front matter skipped)');
+  } catch (err) {
+    await screenshot('song-reader-en.png').catch(() => {});
+    throw err;
+  }
+  await sleep(800);
+  await screenshot('song-reader-en.png');
+  return 'Chapter 1 prose detected, not front matter';
+}
+
+// Step 4: open 道德經 (王弼本) from the spine wall (via its detail modal), then Vertical-RTL.
+// 道德經 is a single Wikisource page (no subpages), so it loads with one parse call and
+// avoids the API rate-limiting that batched multi-subpage books (e.g. 論語) can trigger.
+async function stepReaderZhVertical() {
+  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="book-spine-wall"]')`, 10_000, 'back on discover');
+  const spineClicked = await evaluate(`(() => {
+    const spine = document.querySelector('[data-testid="book-spine-wall"] button[aria-label="道德經 (王弼本)"]');
+    if (!spine) return false;
+    spine.click();
+    return true;
+  })()`);
+  if (!spineClicked) throw new Error('道德經 (王弼本) spine not found on the Book-Spine Wall');
+  // Clicking a spine opens the detail modal; click its read button (展卷阅读 / Open Book).
+  await waitFor(`(() => {
+    const modal = document.querySelector('[data-testid="book-detail-modal"]');
+    if (!modal) return false;
+    const btn = Array.from(modal.querySelectorAll('button')).find(b => /展卷阅读|Open Book/.test(b.textContent || ''));
+    if (!btn) return false;
+    btn.click();
+    return true;
+  })()`, 10_000, 'detail modal read button');
+  try {
+    await waitFor(`(() => {
+      const prose = document.querySelector('.folio-prose');
+      if (!prose) return false;
+      const text = prose.textContent.trim();
+      return text.length > 0 && /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
+    })()`, 35_000, 'Chinese reader prose');
+  } catch (err) {
+    await screenshot('song-reader-zh-vertical.png').catch(() => {});
+    throw err;
+  }
+  await evaluate(`document.querySelector('[data-testid="reader-layout-vertical"]').click(); true`);
+  await waitFor(`(() => {
+    const el = document.querySelector('.folio-vertical-rtl');
+    if (!el) return false;
+    const text = el.textContent.trim();
+    return text.length > 0 && /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
+  })()`, 10_000, 'vertical RTL layout with Chinese text');
+  // Wait until the vertical columns actually lay out (scrollWidth spans many
+  // columns) so the screenshot shows real body text, not just the first column.
+  await waitFor(`(() => {
+    const el = document.querySelector('.folio-vertical-rtl');
+    return !!el && el.scrollWidth > el.clientWidth * 2;
+  })()`, 10_000, 'vertical columns laid out');
+  // Bring the first body paragraph (道可道…) into view so the screenshot shows
+  // real vertical classical prose rather than only the leading hatnote column.
+  await evaluate(`(() => {
+    const p = document.querySelector('.folio-vertical-rtl .folio-prose p');
+    if (p) p.scrollIntoView({ block: 'nearest', inline: 'center' });
+    return true;
+  })()`);
+  await sleep(1200);
+  await screenshot('song-reader-zh-vertical.png');
+  return '道德經 (王弼本) opened, .folio-vertical-rtl renders Chinese text';
+}
+
+// Step 5: Library shows the loaded books and the spine/cover view toggle.
+async function stepBookshelf() {
+  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="nav-bookshelf"]')`, 10_000, 'nav bookshelf');
+  await evaluate(`document.querySelector('[data-testid="nav-bookshelf"]').click(); true`);
+  await waitFor(
+    `!!document.querySelector('[data-testid="bookshelf-view-toggle"]') && document.querySelectorAll('[data-testid="book-card"]').length >= 1`,
+    10_000, 'bookshelf view toggle + loaded books',
+  );
+  await sleep(800);
+  await screenshot('song-bookshelf.png');
+  const count = await evaluate(`document.querySelectorAll('[data-testid="book-card"]').length`);
+  return `${count} loaded book(s) on shelf, view toggle present`;
+}
+
 async function main() {
+  const started = Date.now();
   mkdirSync(artifactsDir, { recursive: true });
   for (const required of ['dist-electron/main.cjs', 'dist/index.html']) {
     if (!existsSync(path.join(repoRoot, required))) {
       throw new Error(`Missing ${required}; run "npm.cmd run build" first.`);
     }
   }
+  cdpPort = await pickCdpPort();
+  summary.cdpPort = cdpPort;
   tempUserDataDir = mkdtempSync(path.join(tmpdir(), 'folio-smoke-'));
 
   const winElectron = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
@@ -146,7 +318,7 @@ async function main() {
   delete childEnv.ELECTRON_RUN_AS_NODE;
   child = spawn(electronBin, [
     '.',
-    `--remote-debugging-port=${CDP_PORT}`,
+    `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${tempUserDataDir}`,
   ], {
     cwd: repoRoot,
@@ -178,57 +350,21 @@ async function main() {
   await send('Log.enable');
   await send('Page.enable');
 
-  // Step A: Discover view with spotlight.
-  let t = Date.now();
-  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 30_000, 'discover spotlight');
-  await sleep(1500); // let fonts and remote covers settle
-  await screenshot('discover.png');
-  recordStep('A discover', true, Date.now() - t);
-
-  // Step B: federated search for "Pride and Prejudice".
-  t = Date.now();
-  await evaluate(`document.querySelector('[data-testid="nav-search"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="search-view-input"]')`, 10_000, 'search input');
-  await evaluate(`(() => {
-    const el = document.querySelector('[data-testid="search-view-input"]');
-    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    set.call(el, 'Pride and Prejudice');
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    return el.value;
-  })()`);
-  await sleep(250); // let React re-render enable the submit button
-  await evaluate(`document.querySelector('[data-testid="search-submit-btn"]').click(); true`);
-  await waitFor(`document.querySelectorAll('[data-testid="book-card"]').length >= 1`, 25_000, 'search results');
-  await sleep(800);
-  await screenshot('search.png');
-  recordStep('B search', true, Date.now() - t);
-
-  // Step C: open the spotlight book in the reader.
-  t = Date.now();
-  await evaluate(`document.querySelector('[data-testid="nav-discover"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'spotlight again');
-  await evaluate(`document.querySelector('[data-testid="discover-spotlight-read"]').click(); true`);
-  try {
-    await waitFor(`(() => {
-      const reader = document.querySelector('[data-testid="reader-view"]');
-      const prose = document.querySelector('.folio-prose');
-      return !!(reader && prose && prose.textContent.trim().length > 0);
-    })()`, 35_000, 'reader content');
-    await sleep(800);
-    await screenshot('reader.png');
-    recordStep('C reader', true, Date.now() - t);
-  } catch (err) {
-    await screenshot('reader.png').catch(() => {});
-    recordStep('C reader', false, Date.now() - t, String(err?.message ?? err) + ' (network may be slow)');
-  }
+  await runStep('1 song-discover', stepDiscover);
+  await runStep('2 song-search', stepSearch);
+  await runStep('3 song-reader-en', stepReaderEn);
+  await runStep('4 song-reader-zh-vertical', stepReaderZhVertical);
+  await runStep('5 song-bookshelf', stepBookshelf);
+  summary.totalDurationMs = Date.now() - started;
 }
 
 async function cleanup() {
   try { ws?.close(); } catch { /* already closed */ }
+  // Kill ONLY the child we spawned (and its tree) — never a user's live Electron.
   if (child && child.exitCode === null && !child.killed) {
     if (process.platform === 'win32') {
       try {
-        execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
       } catch {
         try { child.kill(); } catch { /* already gone */ }
       }
@@ -256,9 +392,15 @@ try {
   await cleanup();
 }
 
-const requiredShots = ['discover.png', 'search.png', 'reader.png'];
+const requiredShots = [
+  'song-discover.png',
+  'song-search.png',
+  'song-reader-en.png',
+  'song-reader-zh-vertical.png',
+  'song-bookshelf.png',
+];
 const allShots = requiredShots.every((n) => (summary.screenshots[n]?.bytes ?? 0) > 0);
-const allSteps = summary.steps.length === 3 && summary.steps.every((s) => s.ok);
+const allSteps = summary.steps.length === 5 && summary.steps.every((s) => s.ok);
 summary.exitCode = allShots && allSteps && summary.errors.length === 0 ? 0 : 1;
 console.log(JSON.stringify(summary, null, 2));
 process.exit(summary.exitCode);
