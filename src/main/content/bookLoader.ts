@@ -7,7 +7,7 @@ import { fetchBuffer } from '../net/httpClient';
 import { resolveArchiveDownload } from '../providers/internetArchive';
 import { fetchWikisourceChapters } from '../providers/wikisource';
 import { parseEpubBuffer } from './epubParser';
-import { parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml } from './htmlTextParser';
+import { detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml } from './htmlTextParser';
 
 function inside(root: string, ...parts: string[]) {
   const dest = path.resolve(root, ...parts);
@@ -50,7 +50,8 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
   try {
     const cached: LoadedBookContent = JSON.parse((await checkedRead(booksDir, json)).toString());
     if (cached.bookId === book.id && cached.source === book.source && cached.chapters?.length)
-      return { ...cached, fromCache: true };
+      return { ...cached, fromCache: true, startChapterIndex: typeof cached.startChapterIndex === 'number'
+        ? cached.startChapterIndex : detectStartChapterIndex(cached.chapters) };
   } catch (err) {
     if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
@@ -107,7 +108,10 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
     if (!pdf.subarray(0, 1024).includes('%PDF-')) throw new Error('无效的 PDF 文件');
     await atomicWrite(pdfPath, pdf);
     result.pdfPath = pdfPath;
-  } else await atomicWrite(json, JSON.stringify(result));
+  } else {
+    result.startChapterIndex = detectStartChapterIndex(chapters);
+    await atomicWrite(json, JSON.stringify(result));
+  }
   return result;
 }
 export { loadBookContent as loadBook };

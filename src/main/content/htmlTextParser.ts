@@ -18,11 +18,13 @@ function stripWrappers(raw: string) {
     .replace(/\*{3}\s*END OF (?:THE|THIS) PROJECT GUTENBERG (?:EBOOK|ETEXT)[\s\S]*$/i, '');
 }
 export function sanitizeBookHtml(html: string): string {
-  const body = html.replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(head|script|style|iframe|object|form|button|svg|math|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+  const visible = html.replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(head|script|style|iframe|object|form|button|svg|math|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  // 先处理起止标记，避免嵌套的页脚标签只删掉结束标记、留下整段许可说明。
+  const body = stripWrappers(visible)
     .replace(/<(section|div|header|footer|pre|p)\b[^>]*\bid\s*=\s*["']?pg-(?:header|footer)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
   // 从白名单重建标签，不把原始属性拼回正文。
-  return stripWrappers(body).replace(/<\/?[a-z][^>]*>|<[^>]*>|</gi, tag => {
+  return body.replace(/<\/?[a-z][^>]*>|<[^>]*>|</gi, tag => {
     if (tag === '<') return '&lt;';
     const match = /^<(\/?)([a-z0-9]+)(?=[\s/>])/i.exec(tag);
     const name = match?.[2].toLowerCase();
@@ -34,7 +36,9 @@ export function sanitizeBookHtml(html: string): string {
       const url = decode(m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
       if (name === 'img') return url.length <= 2796300 && /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/]+=*$/i.test(url)
         ? '<img src="' + url + '">' : '';
-      return /^https?:\/\/[^\s\\]+$/i.test(url) ? '<a href="' + escape(url) + '">' : '<a>';
+      const anchor = /^https?:\/\/[^\s\\]+$/i.test(url) ? '<a href="' + escape(url) + '">' : '<a>';
+      // EPUB 的自闭合定位锚点不能把后面的正文变成链接。
+      return /\/\s*>$/.test(tag) ? anchor + '</a>' : anchor;
     }
     return '<' + name + '>';
   });
@@ -46,21 +50,78 @@ export function htmlToPlainText(html: string) {
 export function countWords(text: string) {
   return text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{N}]+(?:['’\-][\p{Script=Latin}\p{N}]+)*/gu)?.length ?? 0;
 }
+
+function proseWords(html: string): number {
+  return countWords(htmlToPlainText(html.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, ' ')));
+}
+
+function trimLeadingRules(html: string): string {
+  const rules = /^(?:\s*<hr\b[^>]*>)+\s*/i;
+  const clean = html.trim().replace(rules, '');
+  const heading = /^<h([1-3])\b[^>]*>[\s\S]*?<\/h\1>/i.exec(clean)?.[0];
+  return heading ? heading + clean.slice(heading.length).replace(rules, '') : clean;
+}
+
+export function chapterFromHtml(title: string, body: string, index: number): ChapterContent {
+  const html = trimLeadingRules(body);
+  const plainText = htmlToPlainText(html);
+  return { id: 'chapter-' + index, index, title, html, plainText, wordCount: countWords(plainText) };
+}
+
+const chapterMarker = /(?:^|\n)\s*(?:(?:chapter|letter|book|part|act|scene|canto|section)\s+(?:[ivxlcdm]+|\d+)\b|第[一二三四五六七八九十百千万零〇兩两0-9]+[章回卷节節篇]|卷[一二三四五六七八九十百0-9]+)[\s\S]*/i;
+
+export function splitHtmlSectionByChapterHeadings(
+  sanitizedHtml: string, fallbackTitle: string,
+): Array<{ title: string; html: string }> {
+  const headings: Array<{ title: string; offset: number }> = [];
+  for (const match of sanitizedHtml.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi)) {
+    // 插图说明可能与章名共用一个标题，章号也可能紧贴 CHAPTER。
+    const text = htmlToPlainText(match[2]).replace(/\b(chapter)(?=[ivxlcdm]+\b)/gi, '$1 ');
+    const title = chapterMarker.exec(text)?.[0].trim().replace(/\s+/g, ' ');
+    if (title) headings.push({ title, offset: match.index! });
+  }
+  if (headings.length < 2) return [{ title: fallbackTitle, html: sanitizedHtml }];
+
+  const sections = [];
+  const prelude = sanitizedHtml.slice(0, headings[0].offset);
+  if (proseWords(prelude) >= 25) sections.push({ title: fallbackTitle, html: trimLeadingRules(prelude) });
+  for (const [i, { title, offset }] of headings.entries()) {
+    const html = sanitizedHtml.slice(offset, headings[i + 1]?.offset);
+    sections.push({ title, html: trimLeadingRules(html) });
+  }
+  return sections;
+}
+
+const firstChapter = /^(?:chapter\s+(?:1|i|one)\b|第[一1][章回卷节節篇]|學而第一|(?:letter|book|part|act)\s+(?:1|i)\b)/i;
+const frontMatter = /^(?:cover|title\s*page|frontispiece|half[- ]?title|preface|foreword|introduction|contents|illustrations|copyright|dedication|acknowledgments?|note|transcriber['’]?s?\s+note|序|序言|自序|前言|凡例|目錄|目录|題辭|题辞|版權|版权|扉頁|扉页)[.。]?$/i;
+const frontMatterPhrase = /list of illustrations|table of contents|project gutenberg|colophon|transcriber['’]s note|title page/i;
+
+export function detectStartChapterIndex(chapters: ChapterContent[]): number {
+  for (let i = 0; i < Math.min(15, chapters.length); i++) {
+    const { title, html } = chapters[i];
+    if (!firstChapter.test(title.trim()) || frontMatterPhrase.test(title)) continue;
+    const words = proseWords(html);
+    if (words >= 30 && (words >= 40 || (html.match(/<a\b/gi)?.length ?? 0) < 3)) return i;
+  }
+  const index = chapters.findIndex(({ title, html }) =>
+    !frontMatter.test(title.trim()) && !frontMatterPhrase.test(title) && proseWords(html) >= 40);
+  return index < 0 ? 0 : index;
+}
+
 const heading = /^(?:(?:chapter|act)\s+(?:[ivxlcdm\d]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|第[一二三四五六七八九十百千万零〇两0-9]+[章回卷节篇])/i;
 export function parseHtmlToChapters(rawHtml: string, fallbackTitle = '正文'): ChapterContent[] {
   const clean = sanitizeBookHtml(rawHtml);
+  const sections = splitHtmlSectionByChapterHeadings(clean, fallbackTitle);
+  if (sections.length > 1) return sections.map(({ title, html }, index) => chapterFromHtml(title, html, index));
   const chapters: ChapterContent[] = [];
   let title = fallbackTitle;
   let parts: string[] = [];
   let words = 0;
   function flush() {
-    const html = parts.join('').trim();
+    const chapter = chapterFromHtml(title, parts.join(''), chapters.length);
     parts = [];
     words = 0;
-    const plainText = htmlToPlainText(html);
-    if (!plainText) return;
-    const index = chapters.length;
-    chapters.push({ id: 'chapter-' + index, index, title, html, plainText, wordCount: countWords(plainText) });
+    if (chapter.plainText) chapters.push(chapter);
   }
   for (const block of clean.split(/(?=<h[12]>|<p>)|(?<=<\/p>)/)) {
     const label = /^<h[12]>([\s\S]*?)<\/h[12]>/.exec(block)?.[1];

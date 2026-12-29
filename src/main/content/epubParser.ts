@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import type { ChapterContent } from '../../shared/types';
-import { countWords, htmlToPlainText, sanitizeBookHtml } from './htmlTextParser';
+import { chapterFromHtml, htmlToPlainText, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
 
 const parser = new XMLParser({ ignoreAttributes: false, removeNSPrefix: true, parseTagValue: false });
 const array = <T>(v: T | T[] | undefined): T[] => v == null ? [] : Array.isArray(v) ? v : [v];
@@ -58,7 +58,7 @@ export async function parseEpubBuffer(buffer: Buffer | Uint8Array): Promise<Chap
   if (file(ncx)) {
     try { visit(parser.parse(await read(ncx)).ncx.navMap.navPoint); } catch { /* 目录损坏时保留正文标题 */ }
   }
-  const chapters: ChapterContent[] = [];
+  const documents: Array<{ title: string; html: string; group?: string }> = [];
   for (const ref of array<any>(pkg.spine.itemref)) {
     const path = manifest.get(ref['@_idref']);
     if (!path || path === nav || !file(path)) continue;
@@ -79,12 +79,25 @@ export async function parseEpubBuffer(buffer: Buffer | Uint8Array): Promise<Chap
       if (bytes.length <= max) html += '<img src="data:image/' + type + ';base64,' + bytes.toString('base64') + '">';
     }
     html = sanitizeBookHtml(html + raw.slice(offset));
-    const plainText = htmlToPlainText(html);
-    if (!plainText) continue;
-    const index = chapters.length;
     const title = titles.get(path) || htmlToPlainText(html.match(/<h[1-4]>([\s\S]*?)<\/h[1-4]>/i)?.[1] ?? '') ||
-      htmlToPlainText(raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '') || '第 ' + (index + 1) + ' 章';
-    chapters.push({ id: 'chapter-' + index, index, title, html, plainText, wordCount: countWords(plainText) });
+      htmlToPlainText(raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '');
+    // Gutenberg 会在段落间按文件大小分页，同一章可能横跨两个相邻文件。
+    const group = /^(.+-h)-\d+\.html?\.html$/i.exec(path)?.[1];
+    documents.push({ title, html, group });
+  }
+  const chapters: ChapterContent[] = [];
+  for (let i = 0; i < documents.length;) {
+    const first = documents[i];
+    const parts = [first];
+    i++;
+    while (first.group && documents[i]?.group === first.group) parts.push(documents[i++]);
+    const sections = splitHtmlSectionByChapterHeadings(parts.map(part => part.html).join('\n'), first.title);
+    // 没有足够的章名时，保留原书的分文件方式和目录标题。
+    for (const section of sections.length > 1 ? sections : parts) {
+      const title = section.title || '第 ' + (chapters.length + 1) + ' 章';
+      const chapter = chapterFromHtml(title, section.html, chapters.length);
+      if (chapter.plainText) chapters.push(chapter);
+    }
   }
   return chapters;
 }
