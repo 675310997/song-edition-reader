@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-electron/
+release/
+.audit/
+*.log
+test-artifacts/
+.DS_Store
+Thumbs.db
