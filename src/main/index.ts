@@ -11,7 +11,7 @@ function createWindow() {
     frame: false, titleBarStyle: 'hidden', width: 1360, height: 880, minWidth: 960, minHeight: 640,
     backgroundColor: '#FAF8F3',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: false,
+      preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true,
     },
   });
   win.webContents.on('will-navigate', (event, url) => {

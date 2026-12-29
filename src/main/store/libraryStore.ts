@@ -27,9 +27,24 @@ function day(date: Date) {
 export function createLibraryStore(userDataDir: string) {
   mkdirSync(userDataDir, { recursive: true });
   const file = path.join(userDataDir, 'folio-state.json');
-  let state: State = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {
+  const emptyState = (): State => ({
     library: [], annotations: [], settings: { ...DEFAULT_READER_SETTINGS }, minutes: 0, dates: [],
-  };
+  });
+  let state: State = emptyState();
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+      state = {
+        library: Array.isArray(parsed.library) ? parsed.library : [],
+        annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
+        settings: { ...DEFAULT_READER_SETTINGS, ...(parsed.settings ?? {}) },
+        minutes: typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) ? parsed.minutes : 0,
+        dates: Array.isArray(parsed.dates) ? parsed.dates : [],
+      };
+    } catch {
+      state = emptyState();
+    }
+  }
   function commit(patch: Partial<State>) {
     const next = { ...state, ...patch };
     const temp = file + '.' + randomUUID() + '.tmp';

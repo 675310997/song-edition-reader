@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS as C, type FolioApi } from '../shared/ipc';
 import type { SearchStreamEvent } from '../shared/types';
 
@@ -25,6 +25,7 @@ const api: FolioApi = {
   settingsUpdate: patch => ipcRenderer.invoke(C.SETTINGS_UPDATE, patch),
   importLocalBooks: () => ipcRenderer.invoke(C.LOCAL_IMPORT_DIALOG),
   importLocalPaths: paths => ipcRenderer.invoke(C.LOCAL_IMPORT_PATHS, paths),
+  getPathForFile: file => webUtils.getPathForFile(file),
   openExternal: url => ipcRenderer.invoke(C.OPEN_EXTERNAL, url),
   windowControl: action => ipcRenderer.invoke(C.WINDOW_CONTROL, action),
   getStats: () => ipcRenderer.invoke(C.STATS_GET),

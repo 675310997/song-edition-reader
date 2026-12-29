@@ -426,18 +426,28 @@ function naturalCompare(a: string, b: string): number {
 }
 
 async function listSubpages(lang: string, title: string, signal?: AbortSignal): Promise<string[]> {
-  const url =
-    `https://${lang}.wikisource.org/w/api.php?action=query&list=prefixsearch` +
-    `&pssearch=${encodeURIComponent(`${title}/`)}&pslimit=40&format=json`;
-  const data = await fetchWikisourceJson<{
-    query?: { prefixsearch?: Array<{ title?: string; ns?: number }> };
-  }>(url, signal);
-  const titles = (data.query?.prefixsearch ?? [])
-    .filter((item) => (item.ns ?? 0) === 0 && typeof item.title === 'string')
-    .map((item) => item.title as string)
-    .filter((pageTitle) => isUsableSubpage(title, pageTitle));
-  titles.sort(naturalCompare);
-  return titles.slice(0, 25);
+  const collected: string[] = [];
+  let offset = 0;
+  for (let page = 0; page < 4; page += 1) {
+    const url =
+      `https://${lang}.wikisource.org/w/api.php?action=query&list=prefixsearch` +
+      `&pssearch=${encodeURIComponent(`${title}/`)}&pslimit=40&psoffset=${offset}&format=json`;
+    const data = await fetchWikisourceJson<{
+      continue?: { psoffset?: number };
+      query?: { prefixsearch?: Array<{ title?: string; ns?: number }> };
+    }>(url, signal);
+    const batch = (data.query?.prefixsearch ?? [])
+      .filter((item) => (item.ns ?? 0) === 0 && typeof item.title === 'string')
+      .map((item) => item.title as string)
+      .filter((pageTitle) => isUsableSubpage(title, pageTitle));
+    collected.push(...batch);
+    const nextOffset = data.continue?.psoffset;
+    if (typeof nextOffset !== 'number' || nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+  const unique = [...new Set(collected)];
+  unique.sort(naturalCompare);
+  return unique.slice(0, 40);
 }
 
 async function parsePage(

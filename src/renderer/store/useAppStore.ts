@@ -125,6 +125,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchId, setSearchId] = useState<string | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
+  const startingSearchRef = useRef(false);
+  const bufferedChunksRef = useRef<SearchStreamEvent[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchStatuses, setSearchStatuses] = useState<Record<BookSource, ProviderSearchStatus>>(() =>
@@ -239,12 +241,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [reloadCatalog]);
 
-  // Progressive search stream subscription with stale searchId guard
+  // Progressive search stream subscription with stale searchId guard and pre-ack buffering
   useEffect(() => {
-    const unsubscribe = api.onSearchChunk((event: SearchStreamEvent) => {
-      if (!activeSearchIdRef.current || event.searchId !== activeSearchIdRef.current) {
-        return;
-      }
+    const applyChunk = (event: SearchStreamEvent) => {
       setSearchStatuses((prev) => ({
         ...prev,
         [event.source]: event.status,
@@ -253,6 +252,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (event.done) {
         setIsSearching(false);
       }
+    };
+    const unsubscribe = api.onSearchChunk((event: SearchStreamEvent) => {
+      if (startingSearchRef.current) {
+        bufferedChunksRef.current.push(event);
+        return;
+      }
+      if (!activeSearchIdRef.current || event.searchId !== activeSearchIdRef.current) {
+        return;
+      }
+      applyChunk(event);
     });
     return () => {
       unsubscribe();
@@ -301,6 +310,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setHasSearched(true);
       setIsSearching(true);
       setSearchResults([]);
+      startingSearchRef.current = true;
+      bufferedChunksRef.current = [];
 
       const sources = nextFilters.source === 'all' ? ONLINE_SEARCH_SOURCES : [nextFilters.source];
       const nextStatuses = createEmptyStatuses('pending');
@@ -318,7 +329,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         activeSearchIdRef.current = res.searchId;
         setSearchId(res.searchId);
+        const queued = bufferedChunksRef.current.filter((evt) => evt.searchId === res.searchId);
+        bufferedChunksRef.current = [];
+        startingSearchRef.current = false;
+        for (const evt of queued) {
+          setSearchStatuses((prev) => ({
+            ...prev,
+            [evt.source]: evt.status,
+          }));
+          setSearchResults(evt.merged);
+          if (evt.done) {
+            setIsSearching(false);
+          }
+        }
       } catch (err) {
+        bufferedChunksRef.current = [];
+        startingSearchRef.current = false;
         setIsSearching(false);
         addToast(err instanceof Error ? err.message : String(err), 'error');
       }

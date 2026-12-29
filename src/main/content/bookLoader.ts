@@ -85,8 +85,14 @@ export async function loadBookContent(book: BookRecord, booksDir: string, signal
     if (fmt === 'pdf') pdf = bytes;
     else chapters = await parse(bytes, fmt, book.title);
   } else {
-    const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal);
-    if (!file) throw new Error('档案馆暂无公开可读文件');
+    const verifiedPublicDomain =
+      book.source === 'open_library' &&
+      book.copyright.tier === 'public_domain' &&
+      Boolean(book.iaIdentifier);
+    const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal, {
+      verifiedPublicDomain,
+    });
+    if (!file) throw new Error('档案馆暂无已验证公版或开放许可的可读文件');
     const bytes = await fetchBuffer(file.url, { signal });
     if (file.format === 'pdf') pdf = bytes;
     else chapters = await parse(bytes, file.format, book.title);

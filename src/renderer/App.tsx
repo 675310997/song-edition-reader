@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, Upload, X } from 'lucide-react';
 import { t } from '../shared/i18n';
+import { api } from './lib/api';
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -11,7 +12,7 @@ import { NotesView } from './components/NotesView';
 import { ReaderView } from './components/ReaderView';
 import { BookDetailModal } from './components/BookDetailModal';
 
-const SUPPORTED_EXT_RE = /\.(epub|pdf|txt|md|markdown)$/i;
+const SUPPORTED_EXT_RE = /\.(epub|pdf|txt|md)$/i;
 
 const AppShell: React.FC = () => {
   const {
@@ -82,7 +83,13 @@ const AppShell: React.FC = () => {
       const files = Array.from(e.dataTransfer?.files ?? []);
       const validPaths = files
         .filter((f) => SUPPORTED_EXT_RE.test(f.name))
-        .map((f) => (f as File & { path?: string }).path)
+        .map((f) => {
+          try {
+            return api.getPathForFile?.(f) || (f as File & { path?: string }).path || '';
+          } catch {
+            return (f as File & { path?: string }).path || '';
+          }
+        })
         .filter((p): p is string => Boolean(p));
 
       if (validPaths.length > 0) {

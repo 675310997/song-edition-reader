@@ -74,6 +74,7 @@ export interface FolioApi {
   settingsUpdate(patch: Partial<ReaderSettings>): Promise<ReaderSettings>;
   importLocalBooks(): Promise<LibraryEntry[]>;
   importLocalPaths(filePaths: string[]): Promise<LibraryEntry[]>;
+  getPathForFile?(file: File): string;
   openExternal(url: string): Promise<void>;
   windowControl(action: WindowControlAction): Promise<boolean>;
   getStats(): Promise<ReadingStats>;

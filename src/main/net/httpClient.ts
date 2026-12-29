@@ -53,8 +53,34 @@ export async function fetchText(url: string, opts: Options = {}) {
 export async function fetchJson<T>(url: string, opts: Options = {}): Promise<T> {
   return JSON.parse(await fetchText(url, opts));
 }
+const MAX_BUFFER_BYTES = 60 * 1024 * 1024;
+
 export async function fetchBuffer(url: string, opts: Options = {}) {
-  return Buffer.from(await (await request(url, opts, 35000)).arrayBuffer());
+  const response = await request(url, opts, 35000);
+  const contentLength = Number(response.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_BUFFER_BYTES) {
+    await response.body?.cancel();
+    throw new Error('文件超出 60 MB 下载上限');
+  }
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength > MAX_BUFFER_BYTES) throw new Error('文件超出 60 MB 下载上限');
+    return buf;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BUFFER_BYTES) {
+      await reader.cancel();
+      throw new Error('文件超出 60 MB 下载上限');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
 }
 export function prewarmConnections() {
   for (const url of [

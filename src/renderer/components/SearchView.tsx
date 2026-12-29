@@ -114,7 +114,7 @@ export const SearchView: React.FC = () => {
             <button
               type="submit"
               data-testid="search-submit-btn"
-              disabled={!searchQuery.trim() || isSearching}
+              disabled={!searchQuery.trim()}
               className="h-12 px-6 rounded-xl text-[14px] font-medium inline-flex items-center gap-2 shrink-0 transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
               style={{
                 backgroundColor: 'var(--folio-accent)',

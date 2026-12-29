@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createLibraryStore, hashBookId, formatAnnotationsMarkdown } from '../src/main/store/libraryStore';
@@ -193,5 +193,13 @@ describe('createLibraryStore', () => {
     const reloaded = createLibraryStore(tempDir);
     expect(reloaded.getSettings().fontSize).toBe(22);
     expect(reloaded.getSettings().theme).toBe('sepia');
+  });
+
+  it('falls back to empty default state when folio-state.json is corrupted', () => {
+    writeFileSync(path.join(tempDir, 'folio-state.json'), '{broken json', 'utf8');
+    const store = createLibraryStore(tempDir);
+    expect(store.listLibrary()).toEqual([]);
+    expect(store.listAnnotations()).toEqual([]);
+    expect(store.getSettings()).toEqual(DEFAULT_READER_SETTINGS);
   });
 });

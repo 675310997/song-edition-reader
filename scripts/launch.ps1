@@ -1,4 +1,4 @@
-# Lumina Folio (寰宇书阁) — one-click Windows launcher.
+﻿# Lumina Folio (寰宇书阁) — one-click Windows launcher.
 # Builds the app if the compiled bundles are missing, then starts Electron.
 $ErrorActionPreference = 'Stop'
 
@@ -24,5 +24,6 @@ if (-not (Test-Path $electronExe)) {
 }
 
 Write-Host '[launch] Starting Lumina Folio ...'
+Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 & "$repoRoot\node_modules\electron\dist\electron.exe" "$repoRoot"
 exit $LASTEXITCODE

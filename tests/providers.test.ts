@@ -177,7 +177,7 @@ describe('mapOpenLibraryDoc', () => {
 });
 
 describe('searchInternetArchive', () => {
-  it('queries only unrestricted texts and maps open_access records', async () => {
+  it('queries only unrestricted open-license texts and maps licensed records', async () => {
     const fetchMock = stubFetchJson({
       response: {
         docs: [{
@@ -189,6 +189,7 @@ describe('searchInternetArchive', () => {
           downloads: 500,
           description: '<p>Classic <b>novel</b></p>',
           subject: ['Fiction'],
+          licenseurl: 'http://creativecommons.org/publicdomain/mark/1.0/',
         }],
       },
     });
@@ -197,18 +198,36 @@ describe('searchInternetArchive', () => {
     const url = decodeURIComponent(String(fetchMock.mock.calls[0][0]));
     expect(url).toContain('NOT access-restricted-item:true');
     expect(url).toContain('mediatype:texts');
+    expect(url).toContain('licenseurl:*publicdomain*');
+    expect(url).not.toContain('sort[]=downloads+desc');
     expect(url).toContain('"Pride" AND "and" AND "Prejudice"');
     expect(books).toHaveLength(1);
     const [record] = books;
     expect(record.id).toBe('internet_archive:prideprejudice00aust');
     expect(record.iaIdentifier).toBe('prideprejudice00aust');
-    expect(record.copyright.tier).toBe('open_access');
+    expect(record.copyright.tier).toBe('public_domain');
     expect(record.copyright.readableInApp).toBe(true);
     expect(record.authors).toEqual(['Jane Austen']);
     expect(record.language).toBe('eng');
     expect(record.publishYear).toBe(1813);
     expect(record.description).toBe('Classic novel');
     expect(record.coverUrl).toBe('https://archive.org/services/img/prideprejudice00aust');
+  });
+
+  it('classifies unlicensed IA uploads as catalog_external and non-readable', async () => {
+    stubFetchJson({
+      response: {
+        docs: [{
+          identifier: 'modern-in-copyright-upload',
+          title: 'Modern Book',
+          creator: 'Contemporary Author',
+        }],
+      },
+    });
+    const [record] = await searchInternetArchive({ query: 'Modern Book' });
+    expect(record.copyright.tier).toBe('catalog_external');
+    expect(record.copyright.readableInApp).toBe(false);
+    expect(record.iaIdentifier).toBeUndefined();
   });
 
   it('returns [] without fetching when the query has no word characters', async () => {
@@ -220,9 +239,18 @@ describe('searchInternetArchive', () => {
 
 describe('resolveArchiveDownload', () => {
   const metadata = (files: Array<{ name: string; private?: string; format?: string }>, extra: Record<string, unknown> = {}) => ({
-    metadata: {},
+    metadata: { licenseurl: 'https://creativecommons.org/publicdomain/mark/1.0/' },
     files,
     ...extra,
+  });
+
+  it('returns null when metadata lacks open/public-domain license unless verifiedPublicDomain', async () => {
+    stubFetchJson({
+      metadata: {},
+      files: [{ name: 'book.epub', format: 'EPUB' }],
+    });
+    expect(await resolveArchiveDownload('unlicenseditem')).toBeNull();
+    expect((await resolveArchiveDownload('unlicenseditem', undefined, { verifiedPublicDomain: true }))?.fileName).toBe('book.epub');
   });
 
   it('prefers .epub over .txt/.html/.pdf and skips private files', async () => {

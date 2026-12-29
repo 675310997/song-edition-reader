@@ -84,9 +84,9 @@ const EASTERN_CLASSICS: BookRecord[] = [
     description: '儒家核心經典，記錄孔子言行與弟子問答。',
   }),
   wikisourceBook({
-    title: '道德經',
+    title: '道德經 (王弼本)',
     authors: ['老子'],
-    description: '道家根本典籍，闡述道、德與無為思想。',
+    description: '道家根本典籍王弼注本，完整收錄八十一章全文。',
   }),
   wikisourceBook({
     title: '孫子兵法',
@@ -94,15 +94,16 @@ const EASTERN_CLASSICS: BookRecord[] = [
     description: '古代兵學經典，論戰略、形勢與用間。',
   }),
   wikisourceBook({
-    title: '唐詩三百首',
-    authors: ['蘅塘退士'],
-    description: '清代流傳最廣的唐詩選本，匯集名家名篇。',
+    title: '紅樓夢',
+    authors: ['曹雪芹', '高鶚'],
+    year: 1791,
+    description: '中國古典長篇小說巔峰之作，百二十回完整章回。',
   }),
   wikisourceBook({
-    title: '三字經',
-    authors: ['王應麟'],
-    year: 1200,
-    description: '傳統蒙學讀物，以三字韻語概述文史常識。',
+    title: '古文觀止',
+    authors: ['吳楚材', '吳調侯'],
+    year: 1695,
+    description: '歷代散文名篇總集，上起先秦、下迄明代。',
   }),
   wikisourceBook({
     title: '世說新語',

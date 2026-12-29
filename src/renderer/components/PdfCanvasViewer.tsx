@@ -48,6 +48,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const initialPageRef = useRef<number>(initialPage);
+  const lastBookIdRef = useRef<string>(book.id);
+  if (lastBookIdRef.current !== book.id) {
+    lastBookIdRef.current = book.id;
+    initialPageRef.current = initialPage;
+  }
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
 
@@ -98,23 +104,28 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       copy.set(raw);
 
       let doc: pdfjsLib.PDFDocumentProxy;
+      const savedWorkerSrc = pdfjsLib.GlobalWorkerOptions.workerSrc;
       try {
         doc = await pdfjsLib.getDocument({ data: copy }).promise;
       } catch {
-        // Fallback: retry without external worker URL if blocked
+        // Fallback: retry without external worker URL for this load only
         const retryCopy = new Uint8Array(raw.byteLength);
         retryCopy.set(raw);
-        pdfjsLib.GlobalWorkerOptions.workerSrc = '';
-        doc = await pdfjsLib.getDocument({
-          data: retryCopy,
-          useWorkerFetch: false,
-          isEvalSupported: false,
-        }).promise;
+        try {
+          pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+          doc = await pdfjsLib.getDocument({
+            data: retryCopy,
+            useWorkerFetch: false,
+            isEvalSupported: false,
+          }).promise;
+        } finally {
+          pdfjsLib.GlobalWorkerOptions.workerSrc = savedWorkerSrc;
+        }
       }
 
       pdfDocRef.current = doc;
       setNumPages(doc.numPages);
-      const safePage = Math.min(doc.numPages, Math.max(1, initialPage));
+      const safePage = Math.min(doc.numPages, Math.max(1, initialPageRef.current));
       setPageNumber(safePage);
       setPageInput(String(safePage));
     } catch (err) {
@@ -122,7 +133,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [book.id, initialPage, settings.locale]);
+  }, [book.id, settings.locale]);
 
   useEffect(() => {
     void loadDocument();

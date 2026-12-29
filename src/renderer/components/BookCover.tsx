@@ -79,12 +79,14 @@ const TYPOGRAPHY_CLASSES: Record<
 
 export const BookCover: React.FC<BookCoverProps> = ({ book, size = 'md', className = '' }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
+    setImgLoaded(false);
   }, [book.coverUrl]);
 
-  const showImage = Boolean(book.coverUrl) && !imgFailed;
+  const attemptImage = Boolean(book.coverUrl) && !imgFailed;
   const sourceMeta = SOURCE_META[book.source];
   const primaryAuthor = book.authors[0] ?? '';
   const typo = TYPOGRAPHY_CLASSES[size];
@@ -98,8 +100,93 @@ export const BookCover: React.FC<BookCoverProps> = ({ book, size = 'md', classNa
         backgroundColor: accent,
       }}
     >
-      {showImage ? (
-        <>
+      {/* Always render cloth-bound typographic jacket underneath so slow/loading covers never look blank */}
+      <div
+        className={`relative w-full h-full folio-cloth-texture flex flex-col ${typo.outerPad}`}
+        style={{ backgroundColor: accent }}
+      >
+        {/* Embossed double frame */}
+        <div
+          className={`relative w-full h-full flex flex-col justify-between text-center rounded-[2px] ${typo.innerPad}`}
+          style={{
+            border: '1px solid rgba(247, 238, 218, 0.36)',
+            boxShadow: typo.showDoubleFrame
+              ? 'inset 0 0 0 3px transparent, inset 0 0 0 4px rgba(247, 238, 218, 0.20)'
+              : undefined,
+          }}
+        >
+          {/* Source monogram header */}
+          <div className="flex flex-col items-center gap-1">
+            <span
+              className={`font-folio-sans font-medium uppercase ${typo.monogram}`}
+              style={{ color: 'rgba(248, 240, 224, 0.72)' }}
+            >
+              {sourceMeta?.shortCode ?? 'LF'}
+            </span>
+            {typo.showOrnament && (
+              <div className="flex items-center justify-center gap-1.5 w-10">
+                <span
+                  className="h-px flex-1"
+                  style={{ backgroundColor: 'rgba(248, 240, 224, 0.34)' }}
+                />
+                <span
+                  className="w-1 h-1 rotate-45 inline-block"
+                  style={{ backgroundColor: 'rgba(248, 240, 224, 0.56)' }}
+                />
+                <span
+                  className="h-px flex-1"
+                  style={{ backgroundColor: 'rgba(248, 240, 224, 0.34)' }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Serif title block */}
+          <div className="flex-1 flex flex-col justify-center px-0.5 py-1.5 min-h-0">
+            <h4
+              className={`font-folio-serif font-semibold tracking-wide break-words ${typo.title} ${typo.titleClamp}`}
+              style={{
+                color: '#F7EFE1',
+                textShadow: '0 1px 2px rgba(0,0,0,0.28)',
+              }}
+            >
+              {book.title}
+            </h4>
+          </div>
+
+          {/* Author footer */}
+          {typo.showAuthor && (
+            <div className="flex flex-col items-center gap-1.5">
+              <span
+                className="w-8 h-px"
+                style={{ backgroundColor: 'rgba(248, 240, 224, 0.38)' }}
+              />
+              <span
+                className={`font-folio-serif line-clamp-1 px-1 ${typo.author}`}
+                style={{ color: 'rgba(246, 237, 220, 0.82)' }}
+              >
+                {primaryAuthor || sourceMeta?.nameEn || 'Lumina Folio'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Crisp spine highlight ridge */}
+        <div
+          className="pointer-events-none absolute top-0 bottom-0 left-[5%] w-px"
+          style={{ backgroundColor: 'rgba(0,0,0,0.24)' }}
+        />
+        <div
+          className="pointer-events-none absolute top-0 bottom-0 left-[calc(5%+1px)] w-px"
+          style={{ backgroundColor: 'rgba(255,255,255,0.12)' }}
+        />
+      </div>
+
+      {/* Crossfade remote cover art on top once loaded */}
+      {attemptImage && (
+        <div
+          className={`absolute inset-0 transition-opacity duration-300 ${imgLoaded ? 'opacity-100' : 'opacity-0'}`}
+        >
           <img
             src={book.coverUrl}
             alt={book.title}
@@ -110,11 +197,12 @@ export const BookCover: React.FC<BookCoverProps> = ({ book, size = 'md', classNa
               const target = e.currentTarget;
               if (target.naturalWidth < 24 || target.naturalHeight < 24) {
                 setImgFailed(true);
+              } else {
+                setImgLoaded(true);
               }
             }}
             className="w-full h-full object-cover block"
           />
-          {/* Subtle spine crease & lighting overlay so photographed covers feel tactile */}
           <div
             className="pointer-events-none absolute inset-0"
             style={{
@@ -127,87 +215,6 @@ export const BookCover: React.FC<BookCoverProps> = ({ book, size = 'md', classNa
             style={{
               boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.14)',
             }}
-          />
-        </>
-      ) : (
-        <div
-          className={`relative w-full h-full folio-cloth-texture flex flex-col ${typo.outerPad}`}
-          style={{ backgroundColor: accent }}
-        >
-          {/* Embossed double frame */}
-          <div
-            className={`relative w-full h-full flex flex-col justify-between text-center rounded-[2px] ${typo.innerPad}`}
-            style={{
-              border: '1px solid rgba(247, 238, 218, 0.36)',
-              boxShadow: typo.showDoubleFrame
-                ? 'inset 0 0 0 3px transparent, inset 0 0 0 4px rgba(247, 238, 218, 0.20)'
-                : undefined,
-            }}
-          >
-            {/* Source monogram header */}
-            <div className="flex flex-col items-center gap-1">
-              <span
-                className={`font-folio-sans font-medium uppercase ${typo.monogram}`}
-                style={{ color: 'rgba(248, 240, 224, 0.72)' }}
-              >
-                {sourceMeta?.shortCode ?? 'LF'}
-              </span>
-              {typo.showOrnament && (
-                <div className="flex items-center justify-center gap-1.5 w-10">
-                  <span
-                    className="h-px flex-1"
-                    style={{ backgroundColor: 'rgba(248, 240, 224, 0.34)' }}
-                  />
-                  <span
-                    className="w-1 h-1 rotate-45 inline-block"
-                    style={{ backgroundColor: 'rgba(248, 240, 224, 0.56)' }}
-                  />
-                  <span
-                    className="h-px flex-1"
-                    style={{ backgroundColor: 'rgba(248, 240, 224, 0.34)' }}
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Serif title block */}
-            <div className="flex-1 flex flex-col justify-center px-0.5 py-1.5 min-h-0">
-              <h4
-                className={`font-folio-serif font-semibold tracking-wide break-words ${typo.title} ${typo.titleClamp}`}
-                style={{
-                  color: '#F7EFE1',
-                  textShadow: '0 1px 2px rgba(0,0,0,0.28)',
-                }}
-              >
-                {book.title}
-              </h4>
-            </div>
-
-            {/* Author footer */}
-            {typo.showAuthor && (
-              <div className="flex flex-col items-center gap-1.5">
-                <span
-                  className="w-8 h-px"
-                  style={{ backgroundColor: 'rgba(248, 240, 224, 0.38)' }}
-                />
-                <span
-                  className={`font-folio-serif line-clamp-1 px-1 ${typo.author}`}
-                  style={{ color: 'rgba(246, 237, 220, 0.82)' }}
-                >
-                  {primaryAuthor || sourceMeta?.nameEn || 'Lumina Folio'}
-                </span>
-              </div>
-            )}
-          </div>
-
-          {/* Crisp spine highlight ridge */}
-          <div
-            className="pointer-events-none absolute top-0 bottom-0 left-[5%] w-px"
-            style={{ backgroundColor: 'rgba(0,0,0,0.24)' }}
-          />
-          <div
-            className="pointer-events-none absolute top-0 bottom-0 left-[calc(5%+1px)] w-px"
-            style={{ backgroundColor: 'rgba(255,255,255,0.12)' }}
           />
         </div>
       )}
