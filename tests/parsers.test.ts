@@ -1,0 +1,312 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import JSZip from 'jszip';
+import { parseEpubBuffer } from '../src/main/content/epubParser';
+import {
+  sanitizeBookHtml,
+  parseHtmlToChapters,
+  parsePlainTextToChapters,
+  parseMarkdownToChapters,
+  countWords,
+} from '../src/main/content/htmlTextParser';
+import { importLocalBookFile } from '../src/main/content/localImporter';
+
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+/** Builds a valid in-memory EPUB: container.xml, OPF manifest+spine, NCX titles,
+ *  two chapters (one with XSS payloads) and a relative image. */
+async function buildEpubBuffer(): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip');
+  zip.file('META-INF/container.xml', `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`);
+  // Manifest deliberately lists ch2 before ch1: spine order must win.
+  zip.file('OEBPS/content.opf', `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bid">urn:uuid:test-1234</dc:identifier>
+    <dc:title>Test EPUB Book</dc:title>
+    <dc:creator>Jane Tester</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:description>A generated test book.</dc:description>
+  </metadata>
+  <manifest>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="pic" href="images/pic.png" media-type="image/png"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`);
+  zip.file('OEBPS/toc.ncx', `<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="n1"><navLabel><text>Chapter One</text></navLabel><content src="ch1.xhtml"/></navPoint>
+    <navPoint id="n2"><navLabel><text>Chapter Two</text></navLabel><content src="ch2.xhtml"/></navPoint>
+  </navMap>
+</ncx>`);
+  zip.file('OEBPS/ch1.xhtml', `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter One</title></head>
+<body>
+<h1>Chapter One</h1>
+<p>Hello world, this is the first chapter.</p>
+<script>alert('xss')</script>
+<p onclick="evil()">Still safe text here.</p>
+<img src="images/pic.png" alt="pic"/>
+</body>
+</html>`);
+  zip.file('OEBPS/ch2.xhtml', `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter Two</title></head>
+<body>
+<h1>Chapter Two</h1>
+<p>Second chapter content arrives here.</p>
+</body>
+</html>`);
+  zip.file('OEBPS/images/pic.png', PNG_1PX);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+describe('parseEpubBuffer', () => {
+  it('parses spine order, NCX chapter titles, word counts and embeds images as data URIs', async () => {
+    const chapters = await parseEpubBuffer(await buildEpubBuffer());
+    expect(chapters).toHaveLength(2);
+    expect(chapters[0].title).toBe('Chapter One');
+    expect(chapters[1].title).toBe('Chapter Two');
+    expect(chapters.map(c => c.index)).toEqual([0, 1]);
+    expect(chapters[0].id).toBe('chapter-0');
+    expect(chapters[0].plainText).toContain('Hello world, this is the first chapter.');
+    expect(chapters[1].plainText).toContain('Second chapter content arrives here.');
+    for (const chapter of chapters) {
+      expect(chapter.wordCount).toBeGreaterThan(0);
+      expect(chapter.wordCount).toBe(countWords(chapter.plainText));
+    }
+    expect(chapters[0].html).toContain('src="data:image/png;base64,');
+    expect(chapters[0].html).toContain(PNG_1PX.toString('base64'));
+  });
+
+  it('removes <script> XSS payloads and onclick attributes from chapter HTML', async () => {
+    const [first] = await parseEpubBuffer(await buildEpubBuffer());
+    expect(first.html).not.toContain('<script');
+    expect(first.html).not.toContain('alert');
+    expect(first.html).not.toContain('onclick');
+    expect(first.html).not.toContain('evil()');
+    expect(first.plainText).not.toContain('alert');
+    expect(first.html).toContain('Still safe text here.');
+  });
+
+  it('rejects a zip without META-INF/container.xml', async () => {
+    const zip = new JSZip();
+    zip.file('hello.txt', 'not an epub');
+    await expect(parseEpubBuffer(await zip.generateAsync({ type: 'nodebuffer' })))
+      .rejects.toThrow('EPUB 缺少文件');
+  });
+});
+
+describe('sanitizeBookHtml', () => {
+  it('strips scripts, styles, iframes and event handlers', () => {
+    const clean = sanitizeBookHtml(
+      '<p onclick="x()">hi</p><script>bad()</script><style>a{}</style><iframe src="x"></iframe>',
+    );
+    expect(clean).toBe('<p>hi</p>');
+  });
+
+  it('neutralizes javascript: links but keeps https links and data-URI images', () => {
+    expect(sanitizeBookHtml('<a href="javascript:alert(1)">x</a>')).toBe('<a>x</a>');
+    expect(sanitizeBookHtml('<a href="https://example.com">x</a>')).toBe('<a href="https://example.com">x</a>');
+    const dataUri = 'data:image/png;base64,' + PNG_1PX.toString('base64');
+    expect(sanitizeBookHtml(`<img src="${dataUri}">`)).toBe(`<img src="${dataUri}">`);
+    expect(sanitizeBookHtml('<img src="https://example.com/a.png">')).toBe('');
+  });
+
+  it('removes Gutenberg #pg-header / #pg-footer blocks', () => {
+    const clean = sanitizeBookHtml(
+      '<div id="pg-header">Project Gutenberg header</div><p>Body</p><div id="pg-footer">footer</div>',
+    );
+    expect(clean).toBe('<p>Body</p>');
+  });
+
+  it('strips everything outside *** START/END OF THE PROJECT GUTENBERG EBOOK *** markers', () => {
+    const clean = sanitizeBookHtml(
+      'Title: Test\n*** START OF THE PROJECT GUTENBERG EBOOK TEST ***\n<p>Body</p>\n*** END OF THE PROJECT GUTENBERG EBOOK TEST ***\nFooter junk',
+    );
+    expect(clean.trim()).toBe('<p>Body</p>');
+    expect(clean).not.toContain('Footer junk');
+    expect(clean).not.toContain('Title: Test');
+  });
+});
+
+describe('parseHtmlToChapters', () => {
+  it('splits English chapters on h1/h2 headings', () => {
+    const chapters = parseHtmlToChapters(
+      '<h1>Chapter 1</h1><p>First chapter text.</p><h1>Chapter 2</h1><p>Second chapter text.</p>',
+    );
+    expect(chapters.map(c => c.title)).toEqual(['Chapter 1', 'Chapter 2']);
+    expect(chapters[0].plainText).toContain('First chapter text.');
+    expect(chapters[1].plainText).toContain('Second chapter text.');
+    expect(chapters[0].wordCount).toBeGreaterThan(0);
+  });
+
+  it('splits Chinese chapters on 第一回 / 第一章 paragraph headings', () => {
+    const chapters = parseHtmlToChapters(
+      '<p>第一回 甄士隱夢幻識通靈</p><p>此開卷第一回也。</p><p>第二回 賈夫人仙逝揚州城</p><p>雨村聽了。</p>',
+    );
+    expect(chapters.map(c => c.title)).toEqual(['第一回 甄士隱夢幻識通靈', '第二回 賈夫人仙逝揚州城']);
+    const single = parseHtmlToChapters('<p>第一章 起源</p><p>故事從這裡開始。</p>');
+    expect(single).toHaveLength(1);
+    expect(single[0].title).toBe('第一章 起源');
+  });
+
+  it('strips XSS from chapter output and uses the fallback title', () => {
+    const chapters = parseHtmlToChapters(
+      '<h1>Chapter 1</h1><p onclick="evil()">Text</p><script>alert(1)</script>',
+    );
+    expect(chapters[0].html).not.toContain('<script');
+    expect(chapters[0].html).not.toContain('onclick');
+    const plain = parseHtmlToChapters('<p>Just some text without headings.</p>', '自定义标题');
+    expect(plain).toHaveLength(1);
+    expect(plain[0].title).toBe('自定义标题');
+  });
+});
+
+describe('parsePlainTextToChapters', () => {
+  it('strips Gutenberg header/footer and splits English Chapter N lines', () => {
+    const text = [
+      'Title: Test Book',
+      '*** START OF THE PROJECT GUTENBERG EBOOK TEST BOOK ***',
+      'Chapter 1',
+      'First chapter line.',
+      'Chapter 2',
+      'Second chapter line.',
+      '*** END OF THE PROJECT GUTENBERG EBOOK TEST BOOK ***',
+      'Footer junk',
+    ].join('\n');
+    const chapters = parsePlainTextToChapters(text);
+    expect(chapters.map(c => c.title)).toEqual(['Chapter 1', 'Chapter 2']);
+    expect(chapters[0].plainText).toContain('First chapter line.');
+    const all = chapters.map(c => c.plainText).join('\n');
+    expect(all).not.toContain('Footer junk');
+    expect(all).not.toContain('Title: Test Book');
+  });
+
+  it('splits Chinese 第X回 lines', () => {
+    const chapters = parsePlainTextToChapters('第一回 標題\n正文內容。\n第二回 標題二\n更多內容。');
+    expect(chapters.map(c => c.title)).toEqual(['第一回 標題', '第二回 標題二']);
+    expect(chapters[0].plainText).toContain('正文內容。');
+  });
+});
+
+describe('parseMarkdownToChapters', () => {
+  const md = [
+    '# Book Title',
+    '',
+    'Intro paragraph with **bold** and *em*.',
+    '',
+    '## Section One',
+    '',
+    '- item one',
+    '- item two',
+    '',
+    '1. first',
+    '2. second',
+    '',
+    '> A quote line',
+    '',
+    '[Link](https://example.com)',
+    '',
+    '<script>alert(1)</script>',
+  ].join('\n');
+
+  it('splits chapters on headings and renders lists, quotes, links and emphasis', () => {
+    const chapters = parseMarkdownToChapters(md);
+    expect(chapters.map(c => c.title)).toEqual(['Book Title', 'Section One']);
+    expect(chapters[0].html).toContain('<strong>bold</strong>');
+    expect(chapters[0].html).toContain('<em>em</em>');
+    expect(chapters[1].html).toContain('<ul><li>item one</li><li>item two</li></ul>');
+    expect(chapters[1].html).toContain('<ol><li>first</li><li>second</li></ol>');
+    expect(chapters[1].html).toContain('<blockquote>A quote line</blockquote>');
+    expect(chapters[1].html).toContain('<a href="https://example.com">Link</a>');
+  });
+
+  it('escapes raw HTML so script payloads never become live tags', () => {
+    const chapters = parseMarkdownToChapters(md);
+    for (const chapter of chapters) {
+      expect(chapter.html).not.toContain('<script');
+      expect(chapter.html).not.toContain('onclick');
+    }
+    expect(chapters[1].html).toContain('&lt;script&gt;');
+    expect(chapters[1].plainText).toContain('<script>alert(1)</script>');
+  });
+});
+
+describe('importLocalBookFile', () => {
+  let tempDir: string;
+  let booksDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(path.join(tmpdir(), 'folio-import-'));
+    booksDir = path.join(tempDir, 'books');
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('imports a .txt file, copying it inside booksDir', async () => {
+    const src = path.join(tempDir, 'My_Book.txt');
+    writeFileSync(src, 'Chapter 1\nHello from a text book.', 'utf8');
+    const record = await importLocalBookFile(src, booksDir);
+    expect(record.id).toMatch(/^local:[0-9a-f]{16}$/);
+    expect(record.source).toBe('local');
+    expect(record.title).toBe('My Book');
+    expect(record.copyright.tier).toBe('local_user');
+    expect(record.copyright.readableInApp).toBe(true);
+    expect(record.formats.txt).toBe(record.localPath);
+    expect(record.localPath).toBeDefined();
+    expect(path.resolve(record.localPath!).startsWith(path.resolve(booksDir))).toBe(true);
+    expect(existsSync(record.localPath!)).toBe(true);
+    expect(readFileSync(record.localPath!, 'utf8')).toBe('Chapter 1\nHello from a text book.');
+  });
+
+  it('imports a .md file with md format', async () => {
+    const src = path.join(tempDir, 'notes.md');
+    writeFileSync(src, '# Heading\n\nSome markdown.', 'utf8');
+    const record = await importLocalBookFile(src, booksDir);
+    expect(record.title).toBe('notes');
+    expect(record.formats.md).toBe(record.localPath);
+    expect(existsSync(record.localPath!)).toBe(true);
+  });
+
+  it('imports a generated .epub and extracts OPF metadata', async () => {
+    const src = path.join(tempDir, 'generated.epub');
+    writeFileSync(src, await buildEpubBuffer());
+    const record = await importLocalBookFile(src, booksDir);
+    expect(record.title).toBe('Test EPUB Book');
+    expect(record.authors).toEqual(['Jane Tester']);
+    expect(record.language).toBe('en');
+    expect(record.description).toBe('A generated test book.');
+    expect(record.formats.epub).toBe(record.localPath);
+    expect(existsSync(record.localPath!)).toBe(true);
+  });
+
+  it('rejects unsupported extensions and missing files', async () => {
+    const exe = path.join(tempDir, 'evil.exe');
+    writeFileSync(exe, 'MZ');
+    await expect(importLocalBookFile(exe, booksDir)).rejects.toThrow(/Unsupported book format/);
+    await expect(importLocalBookFile(path.join(tempDir, 'missing.txt'), booksDir))
+      .rejects.toThrow(/does not exist/);
+  });
+});
