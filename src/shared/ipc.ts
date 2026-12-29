@@ -1,9 +1,12 @@
 import type {
   BookAnnotation,
+  BookLoadProgressEvent,
   BookRecord,
+  CacheStats,
   CuratedCatalogResponse,
   LibraryEntry,
   LoadedBookContent,
+  OpdsTestResult,
   ReaderSettings,
   ReadingProgress,
   ReadingStats,
@@ -17,7 +20,12 @@ export const IPC_CHANNELS = {
   SEARCH_CHUNK: 'folio:search:chunk',
   CATALOG_GET: 'folio:catalog:get',
   BOOK_LOAD: 'folio:book:load',
+  BOOK_LOAD_PROGRESS: 'folio:book:loadProgress',
   BOOK_READ_PDF: 'folio:book:readPdf',
+  CACHE_STATS: 'folio:cache:stats',
+  CACHE_CLEAR: 'folio:cache:clear',
+  CACHE_CLEANUP: 'folio:cache:cleanup',
+  OPDS_TEST: 'folio:opds:test',
   LIBRARY_LIST: 'folio:library:list',
   LIBRARY_ADD: 'folio:library:add',
   LIBRARY_REMOVE: 'folio:library:remove',
@@ -61,7 +69,12 @@ export interface FolioApi {
   onSearchChunk(cb: (event: SearchStreamEvent) => void): () => void;
   getCuratedCatalog(): Promise<CuratedCatalogResponse>;
   loadBook(book: BookRecord): Promise<LoadedBookContent>;
+  onBookLoadProgress(cb: (event: BookLoadProgressEvent) => void): () => void;
   readPdfBytes(bookId: string): Promise<Uint8Array>;
+  cacheGetStats(): Promise<CacheStats>;
+  cacheClear(): Promise<CacheStats>;
+  cacheRunCleanup(): Promise<CacheStats>;
+  opdsTestFeed(url: string): Promise<OpdsTestResult>;
   libraryList(): Promise<LibraryEntry[]>;
   libraryAdd(book: BookRecord, downloadNow?: boolean): Promise<LibraryEntry>;
   libraryRemove(bookId: string): Promise<void>;

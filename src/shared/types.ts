@@ -1,9 +1,24 @@
+export type BookSourceCategory = 'classics' | 'chinese' | 'academic' | 'custom_opds';
+
 export type BookSource =
   | 'gutenberg'
+  | 'standard_ebooks'
+  | 'manybooks'
+  | 'feedbooks'
+  | 'loc'
   | 'wikisource'
+  | 'ctext'
+  | 'shuge'
   | 'internet_archive'
   | 'open_library'
   | 'arxiv'
+  | 'doab'
+  | 'oapen'
+  | 'open_textbook_library'
+  | 'openstax'
+  | 'pressbooks'
+  | 'google_books'
+  | 'opds'
   | 'local';
 
 export type LicenseTier =
@@ -56,6 +71,47 @@ export interface BookRecord {
   wikisourceLang?: string;
   wikisourceTitle?: string;
   localPath?: string;
+  ctextUrn?: string;
+  opdsFeedId?: string;
+}
+
+export interface CustomOpdsFeed {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface CacheSettings {
+  ttlDays: number;
+  maxSizeMb: number;
+  memoryOnly: boolean;
+}
+
+export interface CacheStats {
+  totalBytes: number;
+  bookCount: number;
+  evictedCount: number;
+  lastCleanupAt?: string;
+  memoryOnly: boolean;
+}
+
+export interface OpdsTestResult {
+  ok: boolean;
+  version?: '1.2' | '2.0';
+  title?: string;
+  bookCount?: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export type BookLoadStage = 'checking_cache' | 'downloading' | 'parsing' | 'ready' | 'error';
+
+export interface BookLoadProgressEvent {
+  bookId: string;
+  stage: BookLoadStage;
+  message: string;
+  percent?: number;
 }
 
 export type SearchLanguageFilter = 'all' | 'zh' | 'en' | 'ja' | 'fr' | 'de' | 'es' | 'ru';
@@ -66,6 +122,9 @@ export interface SearchQuery {
   language?: SearchLanguageFilter;
   freeFullTextOnly?: boolean;
   limitPerSource?: number;
+  timeoutMs?: number;
+  customOpdsFeeds?: CustomOpdsFeed[];
+  googleBooksApiKey?: string;
 }
 
 export type ProviderSearchState = 'pending' | 'loading' | 'done' | 'error';
@@ -163,6 +222,10 @@ export interface ReaderSettings {
   layout: ReaderLayout;
   locale: AppLocale;
   ttsRate: number;
+  enabledSources?: BookSource[];
+  customOpdsFeeds?: CustomOpdsFeed[];
+  googleBooksApiKey?: string;
+  cache?: CacheSettings;
 }
 
 export type ReaderLoadState =
