@@ -2,22 +2,21 @@
 
 :root,
 :root[data-theme="paper"] {
-  --folio-bg: #FAF8F3;
-  --folio-surface: #FFFFFF;
-  --folio-elevated: #F3EFE6;
-  --folio-hover: #ECE6DA;
-  --folio-ink: #1F1D1A;
-  --folio-ink-soft: #433E37;
-  --folio-muted: #6B655B;
-  --folio-faint: #9A9386;
-  --folio-border: #E6E0D4;
-  --folio-border-strong: #D6CEBE;
-  --folio-accent: #8B4513;
-  --folio-accent-hover: #70360E;
-  --folio-accent-soft: #F4E8DE;
-  --folio-accent-ink: #FFFFFF;
-  --folio-reader-bg: #FCFBF7;
-  --folio-reader-ink: #221F1A;
+  --folio-bg: #F3EEE3;
+  --folio-surface: #FAF7F0;
+  --folio-elevated: #EAE3D4;
+  --folio-hover: #E7DFCF;
+  --folio-ink: #1B1A17;
+  --folio-ink-soft: #434039;
+  --folio-muted: #7A746A;
+  --folio-faint: #A59E92;
+  --folio-border: #E2DACB;
+  --folio-border-strong: #CFC4B1;
+  --folio-accent: #B5322A;
+  --folio-accent-hover: #98271F;
+  --folio-accent-soft: rgba(181,50,42,0.09);
+  --folio-accent-ink: #FAF7F0;
+  --folio-secondary: #3E5A5B;
   --folio-shadow-sm: 0 1px 2px rgba(31, 29, 26, 0.05), 0 1px 1px rgba(31, 29, 26, 0.03);
   --folio-shadow-md: 0 6px 20px rgba(31, 29, 26, 0.07), 0 2px 6px rgba(31, 29, 26, 0.04);
   --folio-shadow-lg: 0 18px 46px rgba(31, 29, 26, 0.12), 0 4px 14px rgba(31, 29, 26, 0.06);
@@ -26,7 +25,6 @@
   --folio-backdrop: rgba(25, 22, 18, 0.42);
   --folio-scrollbar: #D4CCC0;
   --folio-scrollbar-hover: #B8AE9E;
-  --folio-hero-glow: rgba(139, 69, 19, 0.07);
   --folio-hl-amber: #F8DF95;
   --folio-hl-amber-border: #C9971F;
   --folio-hl-sage: #CFE5D2;
@@ -47,22 +45,21 @@
 }
 
 :root[data-theme="sepia"] {
-  --folio-bg: #F2E7D3;
-  --folio-surface: #F9F2E4;
+  --folio-bg: #EEE3CE;
+  --folio-surface: #F6EFE0;
   --folio-elevated: #E8D9BF;
   --folio-hover: #DFCDA9;
-  --folio-ink: #33271B;
+  --folio-ink: #2B2118;
   --folio-ink-soft: #4F3E2D;
   --folio-muted: #6F5C47;
   --folio-faint: #94806A;
   --folio-border: #DBCBA9;
   --folio-border-strong: #C9B58F;
-  --folio-accent: #7D4E24;
-  --folio-accent-hover: #643C19;
+  --folio-accent: #9E3A26;
+  --folio-accent-hover: #832F1D;
   --folio-accent-soft: #EBD8BF;
   --folio-accent-ink: #FFFBF4;
-  --folio-reader-bg: #F6ECDA;
-  --folio-reader-ink: #33271B;
+  --folio-secondary: #47584D;
   --folio-shadow-sm: 0 1px 2px rgba(51, 39, 27, 0.06), 0 1px 1px rgba(51, 39, 27, 0.04);
   --folio-shadow-md: 0 6px 20px rgba(51, 39, 27, 0.09), 0 2px 6px rgba(51, 39, 27, 0.05);
   --folio-shadow-lg: 0 18px 46px rgba(51, 39, 27, 0.15), 0 4px 14px rgba(51, 39, 27, 0.08);
@@ -71,7 +68,6 @@
   --folio-backdrop: rgba(40, 29, 18, 0.45);
   --folio-scrollbar: #C9B694;
   --folio-scrollbar-hover: #AF9973;
-  --folio-hero-glow: rgba(125, 78, 36, 0.09);
   --folio-hl-amber: #EFC96C;
   --folio-hl-amber-border: #A87616;
   --folio-hl-sage: #C1D9B8;
@@ -92,22 +88,21 @@
 }
 
 :root[data-theme="sage"] {
-  --folio-bg: #ECF1EB;
-  --folio-surface: #F5F8F4;
+  --folio-bg: #E7EFEA;
+  --folio-surface: #F3F7F4;
   --folio-elevated: #DFE7DD;
   --folio-hover: #D2DDD0;
-  --folio-ink: #1E2B24;
+  --folio-ink: #1A2721;
   --folio-ink-soft: #36493E;
   --folio-muted: #566B5F;
   --folio-faint: #7E9186;
   --folio-border: #D0DBD0;
   --folio-border-strong: #BAC9B9;
-  --folio-accent: #2D6A4F;
+  --folio-accent: #2D5E4C;
   --folio-accent-hover: #21513B;
   --folio-accent-soft: #DAE8DF;
   --folio-accent-ink: #F5FBF7;
-  --folio-reader-bg: #F1F5F0;
-  --folio-reader-ink: #1E2B24;
+  --folio-secondary: #375952;
   --folio-shadow-sm: 0 1px 2px rgba(30, 43, 36, 0.05), 0 1px 1px rgba(30, 43, 36, 0.03);
   --folio-shadow-md: 0 6px 20px rgba(30, 43, 36, 0.08), 0 2px 6px rgba(30, 43, 36, 0.04);
   --folio-shadow-lg: 0 18px 46px rgba(30, 43, 36, 0.14), 0 4px 14px rgba(30, 43, 36, 0.06);
@@ -116,7 +111,6 @@
   --folio-backdrop: rgba(20, 31, 25, 0.42);
   --folio-scrollbar: #BAC8BA;
   --folio-scrollbar-hover: #9EB09E;
-  --folio-hero-glow: rgba(45, 106, 79, 0.08);
   --folio-hl-amber: #F0DD96;
   --folio-hl-amber-border: #B38A1B;
   --folio-hl-sage: #BCE0C4;
@@ -137,22 +131,21 @@
 }
 
 :root[data-theme="midnight"] {
-  --folio-bg: #141518;
-  --folio-surface: #1D1F24;
+  --folio-bg: #121316;
+  --folio-surface: #191B20;
   --folio-elevated: #252830;
   --folio-hover: #2E323B;
-  --folio-ink: #E4E0D8;
+  --folio-ink: #E5DFD3;
   --folio-ink-soft: #C7C1B7;
-  --folio-muted: #989288;
-  --folio-faint: #6D6860;
+  --folio-muted: #8F8A80;
+  --folio-faint: #827D74;
   --folio-border: #2E3139;
   --folio-border-strong: #3E424D;
-  --folio-accent: #D4A373;
-  --folio-accent-hover: #E0B489;
-  --folio-accent-soft: #31281E;
-  --folio-accent-ink: #171410;
-  --folio-reader-bg: #16171B;
-  --folio-reader-ink: #DDD8CE;
+  --folio-accent: #D26B5A;
+  --folio-accent-hover: #E58777;
+  --folio-accent-soft: #382524;
+  --folio-accent-ink: #121316;
+  --folio-secondary: #A5C4BC;
   --folio-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32), 0 1px 1px rgba(0, 0, 0, 0.24);
   --folio-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.30);
   --folio-shadow-lg: 0 22px 54px rgba(0, 0, 0, 0.58), 0 6px 18px rgba(0, 0, 0, 0.36);
@@ -161,7 +154,6 @@
   --folio-backdrop: rgba(8, 9, 12, 0.68);
   --folio-scrollbar: #363942;
   --folio-scrollbar-hover: #4A4E59;
-  --folio-hero-glow: rgba(212, 163, 115, 0.09);
   --folio-hl-amber: rgba(212, 163, 66, 0.30);
   --folio-hl-amber-border: #D4A342;
   --folio-hl-sage: rgba(87, 163, 117, 0.28);
@@ -182,6 +174,24 @@
 }
 
 @layer base {
+  :root {
+    --font-display: 'Cormorant Garamond', 'Source Han Serif SC Heavy', 'Noto Serif SC', 'STSong', Georgia, serif;
+    --font-serif: 'Source Serif 4', Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'STSong', serif;
+    --font-kai: 'Source Serif 4', 'LXGW WenKai', 'STKaiti', 'KaiTi', 'Noto Serif SC', serif;
+    --font-sans: 'Segoe UI Variable Text', 'Noto Sans SC', 'Microsoft YaHei UI', sans-serif;
+    --font-mono: 'Cascadia Code', 'Consolas', monospace;
+    --folio-reader-bg: var(--folio-bg);
+    --folio-reader-ink: var(--folio-ink);
+  }
+
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.4; }
+  option { background: var(--folio-surface); color: var(--folio-ink); }
+  h1, h2, h3, .font-display {
+    font-feature-settings: "kern" 1, "liga" 1, "onum" 1;
+    text-wrap: balance;
+  }
+
   html,
   body,
   #root {
@@ -191,7 +201,7 @@
     overflow: hidden;
     background-color: var(--folio-bg);
     color: var(--folio-ink);
-    font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     transition: background-color 220ms ease, color 220ms ease;
@@ -219,26 +229,16 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid var(--folio-accent);
+    outline: 1px solid var(--folio-accent);
     outline-offset: 2px;
   }
 }
 
-.font-folio-serif {
-  font-family: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, "Times New Roman", serif;
-}
-
-.font-folio-sans {
-  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
-}
-
-.font-folio-kai {
-  font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", "Source Han Serif SC", Georgia, serif;
-}
-
-.font-folio-mono {
-  font-family: "Cascadia Mono", "JetBrains Mono", "Consolas", "Microsoft YaHei UI", monospace;
-}
+.font-display { font-family: var(--font-display); }
+.font-folio-serif { font-family: var(--font-serif); }
+.font-folio-sans { font-family: var(--font-sans); }
+.font-folio-kai { font-family: var(--font-kai); }
+.font-folio-mono { font-family: var(--font-mono); }
 
 /* Electron frameless window drag regions */
 .app-drag {
@@ -280,72 +280,286 @@
   scrollbar-width: none;
 }
 
-/* Tactile book jacket texture */
-.folio-cloth-texture {
+/* 印记、版框和通用控件 */
+.folio-page {
+  height: 100%;
+  overflow-y: auto;
+  padding: 28px clamp(28px, 4vw, 64px) 56px;
+}
+.folio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+  gap: 36px 30px;
+}
+.folio-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #B5322A;
+  color: #FAF6EC;
+  font: 600 12px/1.15 var(--font-kai);
+  white-space: nowrap;
+  border-radius: 2px 3px 2px 1px;
+  outline: 1px solid #faf6ecac;
+  outline-offset: -3px;
+}
+.folio-wusilan {
+  border-top: 1px solid var(--folio-border);
+  border-bottom: 1px solid var(--folio-border);
+  height: 5px;
+}
+.folio-primary, .folio-tab, .folio-tool, .folio-window button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  transition: background-color 160ms, color 160ms;
+}
+.folio-primary {
+  min-height: 38px;
+  padding: 0 22px;
+  font: 600 15px var(--font-serif);
+  border-radius: 2px;
+  background: var(--folio-accent);
+  color: var(--folio-accent-ink);
+}
+.folio-primary:hover { background: var(--folio-accent-hover); }
+.folio-link {
+  font-size: 13px;
+  color: var(--folio-ink-soft);
+  text-decoration: underline var(--folio-border-strong);
+  text-underline-offset: 5px;
+}
+.folio-link:hover { color: var(--folio-accent); text-decoration-color: currentColor; }
+.folio-tab {
+  padding: 6px;
+  color: var(--folio-muted);
+  border-bottom: 1px solid transparent;
+}
+.folio-tab:hover { color: var(--folio-ink); }
+.folio-tab[aria-pressed="true"] { color: var(--folio-accent); border-color: currentColor; }
+.folio-tool { min-width: 32px; height: 30px; padding: 0 7px; color: var(--folio-ink-soft); }
+.folio-window button { width: 42px; color: var(--folio-ink-soft); }
+.folio-window button:hover, .folio-tool:hover { background: var(--folio-hover); }
+.folio-window button:last-child:hover { background: #C42B1C; color: white; }
+.folio-tool[aria-pressed="true"], .folio-tool[aria-expanded="true"] { color: var(--folio-accent); }
+.folio-popover {
+  z-index: 50;
+  padding: 16px;
+  background: var(--folio-surface);
+  color: var(--folio-ink);
+  border: 1px solid var(--folio-border-strong);
+  box-shadow: var(--folio-shadow-md);
+  border-radius: 3px;
+}
+.folio-swatch {
+  padding: 9px 0;
+  border: 1px solid var(--folio-border-strong);
+  font: 12px var(--font-serif);
+}
+.folio-swatch[aria-pressed="true"] { outline: 1px solid var(--folio-accent); outline-offset: 2px; }
+progress::-webkit-progress-bar { background: var(--folio-border); }
+progress::-webkit-progress-value { background: var(--folio-accent); }
+
+/* 书衣采用经纬纹，题签和四眼线装按书面宽度等比缩放 */
+.folio-cloth {
+  position: relative;
+  color: #FAF6EC;
   background-image:
-    linear-gradient(90deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 3.5%, rgba(0, 0, 0, 0.18) 6%, rgba(255, 255, 255, 0.04) 9%, transparent 16%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, transparent 40%, rgba(0, 0, 0, 0.16) 100%),
-    repeating-linear-gradient(
-      0deg,
-      rgba(255, 255, 255, 0.018) 0px,
-      rgba(255, 255, 255, 0.018) 1px,
-      transparent 1px,
-      transparent 3px
-    ),
-    repeating-linear-gradient(
-      90deg,
-      rgba(0, 0, 0, 0.022) 0px,
-      rgba(0, 0, 0, 0.022) 1px,
-      transparent 1px,
-      transparent 3px
-    );
+    linear-gradient(110deg, #ffffff0a, transparent 45%, #0002),
+    repeating-linear-gradient(0deg, #fff1 0, transparent 1px 3px),
+    repeating-linear-gradient(90deg, #0001 0, transparent 1px 3px);
+}
+.folio-cover {
+  container-type: inline-size;
+  display: block;
+  aspect-ratio: 2 / 3;
+  flex-shrink: 0;
+  overflow: hidden;
+  user-select: none;
+  border-radius: 2px;
+  box-shadow: var(--folio-book-shadow);
+}
+.folio-binding {
+  position: absolute;
+  inset: 0 0 0 91%;
+  border-left: 1px solid #f4e6c5df;
+  box-shadow: -2px 0 3px #17120b44;
+}
+.folio-binding i {
+  position: absolute;
+  left: -1px;
+  width: calc(100% + 1px);
+  height: 1px;
+  background: #FAF6EC;
+  box-shadow: 0 1px 1px #0003;
+}
+.folio-binding i::before {
+  content: "";
+  display: block;
+  width: 2.4cqw;
+  height: 2.4cqw;
+  background: #FAF6EC;
+  border-radius: 50%;
+  transform: translate(-50%, -40%);
+  box-shadow: 0 0 0 1px #27241b70;
+}
+.folio-cover-slip, .folio-spine-slip {
+  display: flex;
+  align-items: center;
+  background: #FAF6EC;
+  color: #24221e;
+  writing-mode: vertical-rl;
+  font: 600 18px/1.15 var(--font-serif);
+  outline: 1px solid #444033ab;
+  outline-offset: -3px;
+  box-shadow: 1px 2px 4px #0002;
+}
+.folio-cover-slip {
+  position: absolute;
+  left: 12%;
+  top: 8%;
+  width: 25%;
+  height: 66%;
+  padding: 6cqw 0;
+  letter-spacing: 0.1em;
+}
+.folio-edition {
+  position: absolute;
+  top: 10%;
+  left: 40%;
+  max-height: 65%;
+  overflow: hidden;
+  writing-mode: vertical-rl;
+  font: 8cqw var(--font-kai);
+}
+.folio-cover-slip i, .folio-spine-slip i {
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  margin-top: auto;
+  border-radius: 50%;
+  background: #B5322A;
+}
+.folio-latin-cover {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 8% 9% 8% 13%;
+  font: 15px/1.1 var(--font-serif);
+  overflow-wrap: anywhere;
+  background: linear-gradient(90deg, #0003, #fff1 3%, #0003 6%, transparent 9%);
 }
 
-.folio-paper-surface {
-  background-image: radial-gradient(ellipse at 18% 0%, var(--folio-hero-glow), transparent 62%);
+/* 预览与横向滚动容器并列，确保操作按钮始终可见 */
+.folio-wall {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 32%);
+  align-items: center;
+  gap: clamp(24px, 4vw, 56px);
+}
+.folio-shelf {
+  display: flex;
+  justify-content: safe center;
+  align-items: flex-end;
+  gap: clamp(5px, 1.3vw, 22px);
+  padding: 30px 12px 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.folio-spine {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: center;
+  padding-top: 29px;
+  border-radius: 4px 4px 2px 2px;
+  box-shadow: inset 3px 0 4px #fff2, inset -4px 0 5px #0003, 2px 2px 4px #24170325;
+  transition: transform 240ms ease, box-shadow 240ms ease;
+}
+.folio-spine::before, .folio-spine::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: 4px;
+  border-block: 1px solid #f3dfad88;
+  box-shadow: 0 1px #15130655;
+}
+.folio-spine::before { top: 12px; }
+.folio-spine::after { bottom: 14px; }
+.folio-spine:hover, .folio-spine:focus-visible {
+  transform: translateY(-16px);
+  box-shadow: inset 3px 0 4px #fff2, inset -4px 0 5px #0003, 3px 9px 12px #2417034d;
+}
+.folio-spine-slip {
+  width: 32px;
+  height: 74%;
+  padding: 12px 0;
+  letter-spacing: 0.09em;
+}
+.folio-ledge {
+  height: 6px;
+  background: linear-gradient(var(--folio-border-strong), var(--folio-elevated) 60%, var(--folio-border-strong));
+  box-shadow: 0 4px 6px #4e35141a;
+}
+.folio-archive {
+  min-width: 0;
+  padding: 24px 26px;
+  background: var(--folio-surface);
+  border-block: 1px solid var(--folio-border-strong);
+  box-shadow: var(--folio-shadow-sm);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  .folio-wall { grid-template-columns: 1fr; }
 }
 
-/* Editorial prose styles inside ReaderView */
+/* 章节题头与正文 */
+.folio-chapter {
+  break-after: avoid;
+  margin-bottom: 1.6em;
+  padding-bottom: 1em;
+  border-bottom: 1px solid var(--folio-border-strong);
+}
+.folio-chapter h1 { margin-top: 8px; font-size: 40px; line-height: 1.15; }
+.folio-paginated .folio-chapter h1 { font-size: 24px; }
+
 .folio-prose {
   color: var(--folio-reader-ink);
   font-size: var(--reader-font-size, 18px);
   line-height: var(--reader-line-height, 1.85);
-  overflow-wrap: break-word;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   text-rendering: optimizeLegibility;
+  text-wrap: pretty;
 }
-
 .folio-prose p {
-  margin-top: 0;
-  margin-bottom: var(--reader-para-spacing, 16px);
+  margin: 0 0 var(--reader-para-spacing, 16px);
   text-align: justify;
-  text-justify: inter-ideograph;
 }
-
-.folio-prose h1,
-.folio-prose h2,
-.folio-prose h3,
-.folio-prose h4,
-.folio-prose h5,
-.folio-prose h6 {
-  font-family: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
-  color: var(--folio-ink);
+.folio-prose-latin > p:first-of-type::first-letter {
+  float: left;
+  font-family: var(--font-display);
+  font-size: 3.4em;
+  line-height: 0.84;
+  padding: 0.06em 0.14em 0 0;
+  color: var(--folio-accent);
+  font-weight: 600;
+}
+.folio-prose :is(h1,h2,h3,h4,h5,h6) {
+  font-family: var(--font-display);
   font-weight: 600;
   line-height: 1.38;
-  margin-top: 1.8em;
-  margin-bottom: 0.7em;
-  letter-spacing: -0.01em;
+  margin-block: 1.6em 0.7em;
 }
-
-.folio-prose h1 {
-  font-size: 1.65em;
-  padding-bottom: 0.35em;
-  border-bottom: 1px solid var(--folio-border);
+.folio-prose :is(h1,h2) {
+  font-size: 1.4em;
+  padding-block-end: 0.35em;
+  border-block-end: 1px solid var(--folio-border);
 }
-
-.folio-prose h2 {
-  font-size: 1.38em;
-}
+.folio-prose > :is(h1,h2):first-child { border: none; margin-block-start: 0; }
 
 .folio-prose h3 {
   font-size: 1.18em;
@@ -442,14 +656,14 @@
   border-radius: 8px;
   padding: 1em 1.2em;
   overflow-x: auto;
-  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 0.86em;
   line-height: 1.6;
   margin: 1.4em 0;
 }
 
 .folio-prose code {
-  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 0.88em;
   background-color: var(--folio-elevated);
   padding: 0.12em 0.35em;
@@ -489,7 +703,46 @@
   padding: 0.05em 0.12em;
 }
 
-/* CSS multi-column paginated reading */
+/* 从右向左展卷。将栏线画在段内，段落留白不会令后续栏线偏移。 */
+.folio-vertical-rtl {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  width: 100%;
+  height: calc(100vh - 148px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  font-size: var(--reader-font-size);
+  line-break: strict;
+}
+.folio-vertical-rtl .folio-chapter {
+  color: var(--folio-accent);
+  border-bottom: 0;
+  border-left: 1px solid var(--folio-border-strong);
+  padding: 0 0 0 1.15em;
+  margin: 0 0 0 1.15em;
+}
+.folio-vertical-rtl .folio-chapter h1 {
+  font-family: var(--font-kai);
+  margin: 0 0.5em 0 0;
+  font-size: 1.5em;
+  line-height: 1.6;
+}
+.folio-vertical-rtl .folio-prose {
+  line-height: var(--reader-column, 2.2em);
+  text-spacing-trim: trim-start;
+}
+.folio-vertical-rtl .folio-prose p {
+  margin: 0;
+  margin-left: calc(1.15em + var(--reader-para-spacing, 16px) - 16px);
+  background: repeating-linear-gradient(to left, rgba(122,116,106,0.12) 0 1px, transparent 1px var(--reader-column, 2.2em));
+}
+.folio-vertical-rtl .folio-prose img { max-height: 95%; max-width: 70vw; object-fit: contain; }
+.folio-vertical-rtl .folio-prose hr { width: 1px; height: 42%; margin: auto 1em; }
+.folio-vertical-rtl .folio-prose :is(pre, table) { writing-mode: horizontal-tb; max-height: 100%; overflow: auto; }
+
+/* 横向分栏翻页 */
+
 .folio-paginated-viewport {
   overflow: hidden;
   position: relative;
@@ -499,12 +752,10 @@
   height: 100%;
   column-gap: var(--folio-page-gap, 56px);
   column-fill: auto;
-  column-rule: 1px solid var(--folio-border);
   will-change: transform;
   transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.folio-paginated p,
 .folio-paginated li,
 .folio-paginated blockquote {
   break-inside: avoid-column;
@@ -588,3 +839,8 @@
 .hl-border-sage { border-left-color: var(--folio-hl-sage-border); }
 .hl-border-rose { border-left-color: var(--folio-hl-rose-border); }
 .hl-border-sky { border-left-color: var(--folio-hl-sky-border); }
+
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}

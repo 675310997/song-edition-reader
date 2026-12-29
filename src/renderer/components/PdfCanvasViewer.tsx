@@ -79,7 +79,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     ro.observe(el);
     setContainerWidth(el.clientWidth || 860);
     return () => ro.disconnect();
-  }, []);
+  }, [isLoading, error]);
 
   const loadDocument = useCallback(async () => {
     setIsLoading(true);
@@ -218,7 +218,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
   // Persist reading progress when page changes
   useEffect(() => {
-    if (numPages <= 0) return;
+    if (isLoading || error || numPages <= 0) return;
     setPageInput(String(pageNumber));
     const percent = Math.round((pageNumber / numPages) * 100);
     onPageChange?.(pageNumber, numPages);
@@ -231,7 +231,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       percent,
       updatedAt: new Date().toISOString(),
     });
-  }, [pageNumber, numPages, book.id, saveProgress, onPageChange]);
+  }, [pageNumber, numPages, book.id, saveProgress, onPageChange, isLoading, error]);
 
   const goToPage = useCallback(
     (next: number) => {
@@ -275,7 +275,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     return (
       <div className="h-full flex flex-col items-center justify-center gap-3 text-[var(--folio-muted)]">
         <Loader2 size={24} className="animate-spin text-[var(--folio-accent)]" />
-        <span className="text-[13.5px]">
+        <span className="text-[13px]">
           {settings.locale === 'zh' ? '正在渲染 PDF 文档…' : 'Rendering PDF document…'}
         </span>
       </div>
@@ -286,20 +286,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     return (
       <div className="h-full flex items-center justify-center p-8">
         <div
-          className="max-w-md text-center p-8 rounded-2xl"
+          className="max-w-md text-center p-8 rounded-sm"
           style={{
             backgroundColor: 'var(--folio-surface)',
             border: '1px solid var(--folio-border)',
           }}
         >
-          <h3 className="font-folio-serif text-[19px] font-semibold text-[var(--folio-ink)]">
+          <h3 className="font-folio-serif text-[18px] font-semibold text-[var(--folio-ink)]">
             {settings.locale === 'zh' ? 'PDF 渲染失败' : 'Unable to render PDF'}
           </h3>
           <p className="text-[13px] text-[var(--folio-muted)] mt-2 break-words">{error}</p>
           <button
             type="button"
             onClick={() => void loadDocument()}
-            className="mt-5 h-9 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer"
+            className="mt-5 h-9 px-4 rounded-sm text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer"
             style={{
               backgroundColor: 'var(--folio-accent)',
               color: 'var(--folio-accent-ink)',
@@ -314,13 +314,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   }
 
   return (
-    <div className="h-full flex flex-col min-h-0">
+    <div className="relative h-full flex flex-col min-h-0">
       {/* PDF controls bar */}
       <div
-        className="h-11 shrink-0 flex items-center justify-center gap-4 px-4"
+        className="absolute z-10 bottom-3 left-1/2 -translate-x-1/2 h-9 flex items-center gap-3 px-3 shadow-sm"
         style={{
           backgroundColor: 'var(--folio-surface)',
-          borderBottom: '1px solid var(--folio-border)',
+          border: '1px solid var(--folio-border)',
         }}
       >
         {/* Page navigation */}
@@ -330,7 +330,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             disabled={pageNumber <= 1}
             onClick={() => goToPage(pageNumber - 1)}
             aria-label={settings.locale === 'zh' ? '上一页' : 'Previous page'}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+            className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
           >
             <ChevronLeft size={16} />
           </button>
@@ -345,7 +345,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 setPageInput(String(pageNumber));
               }
             }}
-            className="flex items-center gap-1.5 text-[12.5px]"
+            className="flex items-center gap-1.5 text-[12px]"
           >
             <input
               type="text"
@@ -361,7 +361,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 }
               }}
               aria-label={settings.locale === 'zh' ? '页码' : 'Page number'}
-              className="w-12 h-7 text-center rounded-md tabular-nums text-[12.5px]"
+              className="w-12 h-7 text-center rounded-sm tabular-nums text-[12px]"
               style={{
                 backgroundColor: 'var(--folio-elevated)',
                 color: 'var(--folio-ink)',
@@ -376,7 +376,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             disabled={pageNumber >= numPages}
             onClick={() => goToPage(pageNumber + 1)}
             aria-label={settings.locale === 'zh' ? '下一页' : 'Next page'}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+            className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
           >
             <ChevronRight size={16} />
           </button>
@@ -390,7 +390,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             type="button"
             onClick={() => stepZoom(-1)}
             aria-label={settings.locale === 'zh' ? '缩小' : 'Zoom out'}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+            className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
           >
             <ZoomOut size={15} />
           </button>
@@ -401,7 +401,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               setZoom(val === 'fit' ? 'fit' : (Number(val) as ZoomMode));
             }}
             aria-label={settings.locale === 'zh' ? '缩放比例' : 'Zoom level'}
-            className="h-7 px-2 rounded-md text-[12px] cursor-pointer"
+            className="h-7 px-2 rounded-sm text-[12px] cursor-pointer"
             style={{
               backgroundColor: 'var(--folio-elevated)',
               color: 'var(--folio-ink)',
@@ -422,7 +422,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             type="button"
             onClick={() => stepZoom(1)}
             aria-label={settings.locale === 'zh' ? '放大' : 'Zoom in'}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+            className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
           >
             <ZoomIn size={15} />
           </button>
@@ -430,7 +430,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             type="button"
             onClick={() => setZoom('fit')}
             title={settings.locale === 'zh' ? '适应宽度' : 'Fit Width'}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-muted)]"
+            className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-muted)]"
           >
             <Maximize2 size={13} />
           </button>
@@ -442,11 +442,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       {/* Canvas scroll surface */}
       <div
         ref={containerRef}
-        className="flex-1 overflow-auto flex justify-center items-start p-7"
+        className="flex-1 overflow-auto flex items-start p-7 pb-16"
         style={{ backgroundColor: 'var(--folio-elevated)' }}
       >
         <div
-          className="rounded-[4px] overflow-hidden bg-white transition-all"
+          className="shrink-0 mx-auto overflow-hidden bg-white"
           style={{
             boxShadow: 'var(--folio-shadow-lg)',
             border: '1px solid var(--folio-border)',

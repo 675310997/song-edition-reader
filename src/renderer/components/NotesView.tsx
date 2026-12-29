@@ -84,10 +84,11 @@ export const NotesView: React.FC = () => {
       void openBook(fromLib, note.chapterIndex);
       return;
     }
-    // Check curated catalog
+    // 摘录可能来自轮换推荐中未收藏的书。
     if (catalog) {
-      if (catalog.spotlightBook.id === note.bookId) {
-        void openBook(catalog.spotlightBook, note.chapterIndex);
+      const featured = [catalog.spotlightBook, ...(catalog.spotlightBooks ?? [])].find(book => book.id === note.bookId);
+      if (featured) {
+        void openBook(featured, note.chapterIndex);
         return;
       }
       for (const shelf of catalog.shelves) {
@@ -117,12 +118,12 @@ export const NotesView: React.FC = () => {
   };
 
   return (
-    <div className="h-full overflow-y-auto px-8 py-7 animate-folio-fade-up">
-      <div className="max-w-5xl mx-auto flex flex-col gap-6 pb-10">
+    <div className="folio-page">
+      <div className="max-w-6xl mx-auto flex flex-col gap-6 pb-10">
         {/* Header */}
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <h1 className="font-folio-serif text-[26px] font-semibold tracking-tight text-[var(--folio-ink)]">
+            <h1 className="font-display text-[40px] font-semibold text-[var(--folio-ink)]">
               {t(settings.locale, 'navNotes')}
             </h1>
             <p className="text-[13px] text-[var(--folio-muted)] mt-1">
@@ -136,7 +137,7 @@ export const NotesView: React.FC = () => {
             type="button"
             disabled={annotations.length === 0}
             onClick={() => void exportMarkdown(bookFilter === 'all' ? undefined : bookFilter)}
-            className="h-9 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer transition-all disabled:opacity-45 disabled:cursor-not-allowed"
+            className="h-9 px-4 rounded-sm text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer transition-all disabled:opacity-45 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--folio-accent)',
               color: 'var(--folio-accent-ink)',
@@ -156,7 +157,7 @@ export const NotesView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setColorFilter('all')}
-                className="h-8 px-3 rounded-lg text-[12px] font-medium cursor-pointer transition-colors"
+                className="h-8 px-3 rounded-sm text-[12px] font-medium cursor-pointer transition-colors"
                 style={{
                   backgroundColor:
                     colorFilter === 'all' ? 'var(--folio-ink)' : 'var(--folio-surface)',
@@ -174,7 +175,7 @@ export const NotesView: React.FC = () => {
                     key={color}
                     type="button"
                     onClick={() => setColorFilter(color)}
-                    className="h-8 px-2.5 rounded-lg text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="h-8 px-2.5 rounded-sm text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                     style={{
                       backgroundColor: active ? 'var(--folio-elevated)' : 'var(--folio-surface)',
                       color: active ? 'var(--folio-ink)' : 'var(--folio-muted)',
@@ -191,7 +192,7 @@ export const NotesView: React.FC = () => {
                 <select
                   value={bookFilter}
                   onChange={(e) => setBookFilter(e.target.value)}
-                  className="h-8 px-2.5 rounded-lg text-[12px] max-w-[200px] cursor-pointer"
+                  className="h-8 px-2.5 rounded-sm text-[12px] max-w-[200px] cursor-pointer"
                   style={{
                     backgroundColor: 'var(--folio-surface)',
                     color: 'var(--folio-ink-soft)',
@@ -222,7 +223,7 @@ export const NotesView: React.FC = () => {
                 placeholder={
                   settings.locale === 'zh' ? '检索摘录或批注…' : 'Search highlights…'
                 }
-                className="w-full h-8 pl-8 pr-3 rounded-lg text-[12.5px]"
+                className="w-full h-8 pl-8 pr-3 rounded-sm text-[12px]"
                 style={{
                   backgroundColor: 'var(--folio-surface)',
                   color: 'var(--folio-ink)',
@@ -235,31 +236,17 @@ export const NotesView: React.FC = () => {
 
         {/* Empty state */}
         {annotations.length === 0 ? (
-          <div
-            className="rounded-2xl p-12 flex flex-col items-center text-center folio-paper-surface"
-            style={{
-              backgroundColor: 'var(--folio-surface)',
-              border: '1px solid var(--folio-border)',
-            }}
-          >
-            <div
-              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-4"
-              style={{
-                backgroundColor: 'var(--folio-elevated)',
-                color: 'var(--folio-accent)',
-              }}
-            >
-              <BookmarkCheck size={22} strokeWidth={1.7} />
-            </div>
-            <h2 className="font-folio-serif text-[21px] font-semibold text-[var(--folio-ink)]">
+          <div className="py-24 flex flex-col items-center text-center">
+            <BookmarkCheck size={24} strokeWidth={1.5} className="mb-4 text-[var(--folio-accent)]" />
+            <h2 className="font-folio-serif text-[24px] font-semibold text-[var(--folio-ink)]">
               {t(settings.locale, 'noNotesTitle')}
             </h2>
-            <p className="text-[13.5px] text-[var(--folio-muted)] max-w-md leading-[1.7] mt-2">
+            <p className="text-[13px] text-[var(--folio-muted)] max-w-md leading-[1.7] mt-2">
               {t(settings.locale, 'noNotesDesc')}
             </p>
           </div>
         ) : grouped.length === 0 ? (
-          <div className="py-16 text-center text-[13.5px] text-[var(--folio-muted)]">
+          <div className="py-16 text-center text-[13px] text-[var(--folio-muted)]">
             {settings.locale === 'zh'
               ? '没有符合筛选条件的摘录。'
               : 'No highlights match your current filters.'}
@@ -277,12 +264,12 @@ export const NotesView: React.FC = () => {
                       {group.bookTitle}
                     </h2>
                     {group.bookAuthor && (
-                      <span className="text-[12.5px] text-[var(--folio-muted)] truncate">
+                      <span className="text-[12px] text-[var(--folio-muted)] truncate">
                         {group.bookAuthor}
                       </span>
                     )}
                   </div>
-                  <span className="text-[11.5px] text-[var(--folio-faint)] tabular-nums shrink-0">
+                  <span className="text-[12px] text-[var(--folio-faint)] tabular-nums shrink-0">
                     {group.items.length}
                   </span>
                 </div>
@@ -291,14 +278,7 @@ export const NotesView: React.FC = () => {
                   {group.items.map((note) => (
                     <article
                       key={note.id}
-                      className={`rounded-xl p-4 pl-5 border-l-[4px] transition-colors hl-border-${note.color}`}
-                      style={{
-                        backgroundColor: 'var(--folio-surface)',
-                        borderTop: '1px solid var(--folio-border)',
-                        borderRight: '1px solid var(--folio-border)',
-                        borderBottom: '1px solid var(--folio-border)',
-                        boxShadow: 'var(--folio-shadow-sm)',
-                      }}
+                      className={`py-3 pl-5 border-l-2 hl-border-${note.color}`}
                     >
                       <blockquote className="font-folio-serif text-[15px] leading-[1.82] text-[var(--folio-ink)]">
                         {note.quote}
@@ -306,7 +286,7 @@ export const NotesView: React.FC = () => {
 
                       {note.note && (
                         <div
-                          className="mt-3 px-3.5 py-2.5 rounded-lg text-[13px] leading-[1.65] text-[var(--folio-ink-soft)]"
+                          className="mt-3 px-3.5 py-2.5 rounded-sm text-[13px] leading-[1.65] text-[var(--folio-ink-soft)]"
                           style={{
                             backgroundColor: 'var(--folio-elevated)',
                           }}
@@ -315,8 +295,8 @@ export const NotesView: React.FC = () => {
                         </div>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 mt-3 pt-2.5" style={{ borderTop: '1px dashed var(--folio-border)' }}>
-                        <div className="flex items-center gap-2 text-[11.5px] text-[var(--folio-muted)] min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mt-3 pt-2.5" style={{ borderTop: '1px solid var(--folio-border)' }}>
+                        <div className="flex items-center gap-2 text-[12px] text-[var(--folio-muted)] min-w-0">
                           <span className={`w-2 h-2 rounded-full shrink-0 hl-dot-${note.color}`} />
                           <span className="truncate">{note.chapterTitle}</span>
                           <span className="text-[var(--folio-faint)]">·</span>
@@ -329,7 +309,7 @@ export const NotesView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => handleJump(note)}
-                            className="h-7 px-2 rounded text-[11.5px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-accent)]"
+                            className="h-7 px-2 rounded text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-accent)]"
                           >
                             <ExternalLink size={12} />
                             {settings.locale === 'zh' ? '跳转章节' : 'Open'}
@@ -340,7 +320,7 @@ export const NotesView: React.FC = () => {
                             title={t(settings.locale, 'copyQuote')}
                             className="w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-muted)] hover:text-[var(--folio-ink)]"
                           >
-                            <Copy size={12.5} />
+                            <Copy size={13} />
                           </button>
                           <button
                             type="button"
@@ -348,7 +328,7 @@ export const NotesView: React.FC = () => {
                             title={t(settings.locale, 'delete')}
                             className="w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--folio-danger-soft)] text-[var(--folio-muted)] hover:text-[var(--folio-danger)]"
                           >
-                            <Trash2 size={12.5} />
+                            <Trash2 size={13} />
                           </button>
                         </div>
                       </div>

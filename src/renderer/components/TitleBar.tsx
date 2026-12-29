@@ -1,234 +1,117 @@
-import React, { useEffect, useState } from 'react';
-import { Minus, Search, Square, Copy, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Copy, Minus, Palette, Search, Square, X } from 'lucide-react';
 import { t } from '../../shared/i18n';
-import type { ReaderTheme } from '../../shared/types';
 import { api } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 
-interface TitleBarProps {
-  searchInputRef: React.RefObject<HTMLInputElement | null>;
+const themes = [
+  ['paper', '宣纸', 'Paper', '#F3EEE3', '#1B1A17'],
+  ['sepia', '古笺', 'Sepia', '#EEE3CE', '#2B2118'],
+  ['sage', '竹韵', 'Sage', '#E7EFEA', '#1A2721'],
+  ['midnight', '松烟', 'Midnight', '#121316', '#E5DFD3'],
+] as const;
+
+export function ThemePicker() {
+  const { settings, updateSettings } = useAppStore();
+  return (
+    <div className="grid grid-cols-4 gap-2">
+      {themes.map(([theme, zh, en, background, color]) => (
+        <button key={theme} onClick={() => void updateSettings({ theme })}
+          aria-pressed={settings.theme === theme} className="folio-swatch" style={{ background, color }}>
+          {settings.locale === 'zh' ? zh : en}
+        </button>
+      ))}
+    </div>
+  );
 }
 
-const THEME_SWATCHES: Array<{ id: ReaderTheme; bg: string; ring: string; labelZh: string; labelEn: string }> = [
-  { id: 'paper', bg: '#FAF8F3', ring: '#8B4513', labelZh: '宣纸白', labelEn: 'Paper' },
-  { id: 'sepia', bg: '#EEDDBB', ring: '#7D4E24', labelZh: '古籍黄', labelEn: 'Sepia' },
-  { id: 'sage', bg: '#DCE6DA', ring: '#2D6A4F', labelZh: '竹青绿', labelEn: 'Sage' },
-  { id: 'midnight', bg: '#1D1F24', ring: '#D4A373', labelZh: '墨韵黑', labelEn: 'Midnight' },
-];
-
-export const TitleBar: React.FC<TitleBarProps> = ({ searchInputRef }) => {
-  const {
-    settings,
-    updateSettings,
-    searchQuery,
-    setSearchQuery,
-    startSearch,
-    setView,
-  } = useAppStore();
-
-  const [isMaximized, setIsMaximized] = useState(false);
-
+export function WindowControls() {
+  const { settings } = useAppStore();
+  const zh = settings.locale === 'zh';
+  const [maximized, setMaximized] = useState(false);
   useEffect(() => {
-    void api
-      .windowControl('isMaximized')
-      .then((max) => setIsMaximized(Boolean(max)))
-      .catch(() => {});
+    const sync = () => void api.windowControl('isMaximized').then(setMaximized).catch(() => {});
+    sync();
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
   }, []);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    void startSearch(searchQuery);
-  };
-
-  const handleWindowAction = async (action: 'minimize' | 'maximize' | 'close') => {
-    try {
-      const res = await api.windowControl(action);
-      if (action === 'maximize') {
-        setIsMaximized(Boolean(res));
-      }
-    } catch {
-      // ignore in browser preview
-    }
-  };
-
   return (
-    <header
-      className="h-12 shrink-0 flex items-center justify-between px-3 select-none app-drag relative z-40"
-      style={{
-        backgroundColor: 'var(--folio-surface)',
-        borderBottom: '1px solid var(--folio-border)',
-      }}
-    >
-      {/* Brand mark */}
-      <button
-        type="button"
-        onClick={() => setView('discover')}
-        className="app-no-drag flex items-center gap-2.5 pl-1 pr-2 py-1 rounded-md transition-colors hover:bg-[var(--folio-elevated)] cursor-pointer"
-        title={`${t(settings.locale, 'appName')} · ${t(settings.locale, 'appSubtitle')}`}
-      >
-        <div
-          className="w-7 h-7 rounded-[6px] flex items-center justify-center shrink-0"
-          style={{
-            backgroundColor: 'var(--folio-accent)',
-            color: 'var(--folio-accent-ink)',
-            boxShadow: 'var(--folio-shadow-sm)',
-          }}
-        >
-          {/* Minimal archival open-folio emblem */}
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M4 5.5C4 4.67 4.67 4 5.5 4H10a2 2 0 0 1 2 2v13.5a2 2 0 0 0-2-2H5.5A1.5 1.5 0 0 1 4 16V5.5z" />
-            <path d="M20 5.5C20 4.67 19.33 4 18.5 4H14a2 2 0 0 0-2 2v13.5a2 2 0 0 1 2-2h4.5a1.5 1.5 0 0 0 1.5-1.5V5.5z" />
-          </svg>
-        </div>
-        <div className="flex items-baseline gap-1.5 leading-none">
-          <span className="font-folio-serif font-semibold text-[14.5px] tracking-wide text-[var(--folio-ink)]">
-            {t(settings.locale, 'appName')}
-          </span>
-          <span className="hidden xl:inline text-[10.5px] tracking-[0.12em] uppercase text-[var(--folio-faint)]">
-            {t(settings.locale, 'appSubtitle')}
-          </span>
-        </div>
+    <div className="app-no-drag flex h-full shrink-0 ml-3 folio-window">
+      <button aria-label={zh ? '最小化' : 'Minimize'} onClick={() => void api.windowControl('minimize')}><Minus size={15} /></button>
+      <button aria-label={maximized ? (zh ? '还原窗口' : 'Restore') : (zh ? '最大化' : 'Maximize')}
+        onClick={() => void api.windowControl('maximize').then(setMaximized)}>
+        {maximized ? <Copy size={12} /> : <Square size={12} />}
       </button>
+      <button aria-label={t(settings.locale, 'close')} onClick={() => void api.windowControl('close')}><X size={15} /></button>
+    </div>
+  );
+}
 
-      {/* Center quick search */}
-      <form
-        onSubmit={handleSubmit}
-        className="app-no-drag flex-1 max-w-md mx-4 relative"
-        role="search"
-      >
-        <Search
-          size={14}
-          className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-          style={{ color: 'var(--folio-faint)' }}
-        />
-        <input
-          ref={searchInputRef}
-          data-testid="titlebar-search-input"
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={t(settings.locale, 'searchPlaceholder')}
-          className="w-full h-8 pl-8 pr-14 rounded-lg text-[12.5px] transition-all"
-          style={{
-            backgroundColor: 'var(--folio-elevated)',
-            color: 'var(--folio-ink)',
-            border: '1px solid var(--folio-border)',
-          }}
-        />
-        <kbd
-          className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none"
-          style={{
-            backgroundColor: 'var(--folio-surface)',
-            color: 'var(--folio-muted)',
-            border: '1px solid var(--folio-border)',
-          }}
-        >
-          Ctrl+K
-        </kbd>
-      </form>
+export function usePopover() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (e: Event) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [open]);
+  return { ref, open, setOpen };
+}
 
-      {/* Right controls: themes, locale, window buttons */}
-      <div className="app-no-drag flex items-center gap-2">
-        {/* 4-dot theme switcher */}
-        <div
-          className="flex items-center gap-1.5 px-2 py-1 rounded-full"
-          style={{
-            backgroundColor: 'var(--folio-elevated)',
-            border: '1px solid var(--folio-border)',
-          }}
-          role="group"
-          aria-label={settings.locale === 'zh' ? '主题切换' : 'Theme switcher'}
-        >
-          {THEME_SWATCHES.map((swatch) => {
-            const active = settings.theme === swatch.id;
-            return (
-              <button
-                key={swatch.id}
-                type="button"
-                onClick={() => void updateSettings({ theme: swatch.id })}
-                title={settings.locale === 'zh' ? swatch.labelZh : swatch.labelEn}
-                aria-label={settings.locale === 'zh' ? swatch.labelZh : swatch.labelEn}
-                aria-pressed={active}
-                className="w-3.5 h-3.5 rounded-full transition-transform cursor-pointer hover:scale-110"
-                style={{
-                  backgroundColor: swatch.bg,
-                  border: active
-                    ? `2px solid ${swatch.ring}`
-                    : '1px solid var(--folio-border-strong)',
-                  boxShadow: active ? `0 0 0 1.5px var(--folio-surface)` : undefined,
-                }}
-              />
-            );
-          })}
+export function TitleBar({ searchInputRef }: { searchInputRef: React.RefObject<HTMLInputElement | null> }) {
+  const { settings, updateSettings, searchQuery, setSearchQuery, startSearch, view, setView } = useAppStore();
+  const { ref, open, setOpen } = usePopover();
+  const zh = settings.locale === 'zh';
+  return (
+    <header className="app-drag h-9 flex shrink-0 items-center justify-between relative z-40 border-b border-[var(--folio-border)]">
+      <button className="app-no-drag flex items-center gap-3 ml-5 font-folio-serif text-[15px] font-semibold"
+        onClick={() => setView('discover')}>
+        <span aria-hidden className="folio-seal size-6"><span className="scale-x-75">寰宇</span></span>
+        {t(settings.locale, 'appName')}
+      </button>
+      {view !== 'search' && (
+        <form role="search" onSubmit={e => { e.preventDefault(); void startSearch(searchQuery); }}
+          className="app-no-drag absolute left-1/2 -translate-x-1/2 w-[36%] max-w-96 flex items-center gap-2 text-[12px] h-6 px-2 bg-[var(--folio-elevated)] text-[var(--folio-muted)] rounded-xs focus-within:shadow-[inset_0_-1px_var(--folio-accent)]">
+          <Search size={13} />
+          <input ref={searchInputRef} data-testid="titlebar-search-input" value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)} aria-label={t(settings.locale, 'navSearch')}
+            placeholder={zh ? '书名、作者或关键词' : 'Title, author or keyword'}
+            className="min-w-0 flex-1 outline-none text-[var(--folio-ink)] placeholder:text-[var(--folio-muted)]" />
+          <kbd className="font-folio-sans">Ctrl+K</kbd>
+        </form>
+      )}
+      <div className="h-full app-no-drag flex items-center">
+        <div ref={ref} className="relative">
+          <button className="folio-tool" onClick={() => setOpen(!open)} aria-expanded={open}>
+            <Palette size={14} />{t(settings.locale, 'appearance')}
+          </button>
+          {open && (
+            <div className="folio-popover absolute top-9 right-0 w-72">
+              <ThemePicker />
+              <div className="mt-4 flex items-center justify-between text-[13px]">
+                <span>{zh ? '界面语言' : 'Language'}</span>
+                <button className="folio-tool" onClick={() => void updateSettings({ locale: zh ? 'en' : 'zh' })}>
+                  <span className={zh ? 'text-[var(--folio-accent)]' : ''}>中</span> /
+                  <span className={!zh ? 'text-[var(--folio-accent)]' : ''}>EN</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-
-        {/* Locale toggle */}
-        <button
-          type="button"
-          onClick={() => void updateSettings({ locale: settings.locale === 'zh' ? 'en' : 'zh' })}
-          className="h-7 px-2 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer hover:bg-[var(--folio-hover)]"
-          style={{
-            backgroundColor: 'var(--folio-elevated)',
-            color: 'var(--folio-ink-soft)',
-            border: '1px solid var(--folio-border)',
-          }}
-          title={settings.locale === 'zh' ? 'Switch to English' : '切换为中文'}
-        >
-          {settings.locale === 'zh' ? '中 / EN' : 'EN / 中'}
-        </button>
-
-        {/* Divider */}
-        <div
-          className="w-px h-4 mx-0.5"
-          style={{ backgroundColor: 'var(--folio-border)' }}
-        />
-
-        {/* Windows window controls */}
-        <div className="flex items-center -mr-1">
-          <button
-            type="button"
-            onClick={() => void handleWindowAction('minimize')}
-            aria-label={settings.locale === 'zh' ? '最小化' : 'Minimize'}
-            className="w-9 h-8 flex items-center justify-center rounded transition-colors cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-muted)] hover:text-[var(--folio-ink)]"
-          >
-            <Minus size={14} strokeWidth={1.7} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleWindowAction('maximize')}
-            aria-label={
-              isMaximized
-                ? settings.locale === 'zh'
-                  ? '还原窗口'
-                  : 'Restore'
-                : settings.locale === 'zh'
-                  ? '最大化'
-                  : 'Maximize'
-            }
-            className="w-9 h-8 flex items-center justify-center rounded transition-colors cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-muted)] hover:text-[var(--folio-ink)]"
-          >
-            {isMaximized ? <Copy size={11} strokeWidth={1.7} /> : <Square size={11} strokeWidth={1.7} />}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleWindowAction('close')}
-            aria-label={settings.locale === 'zh' ? '关闭' : 'Close'}
-            className="w-9 h-8 flex items-center justify-center rounded transition-colors cursor-pointer hover:bg-[#C42B1C] text-[var(--folio-muted)] hover:text-white"
-          >
-            <X size={14} strokeWidth={1.7} />
-          </button>
-        </div>
+        <WindowControls />
       </div>
     </header>
   );
-};
+}

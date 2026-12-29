@@ -11,7 +11,6 @@ import type {
   BookAnnotation,
   BookRecord,
   BookSource,
-  CuratedCatalogResponse,
   HighlightColor,
   LibraryEntry,
   LicenseTier,
@@ -22,148 +21,6 @@ import type {
   SearchQuery,
   SearchStreamEvent,
 } from '../../shared/types';
-
-function createMockCatalog(): CuratedCatalogResponse {
-  const spotlightBook: BookRecord = {
-    id: 'wikisource:zh:紅樓夢',
-    source: 'wikisource',
-    sourceId: '紅樓夢',
-    title: '红楼梦',
-    subtitle: '石头记 · 程甲本百二十回',
-    authors: ['曹雪芹', '高鹗'],
-    language: 'zh',
-    publishYear: 1791,
-    description:
-      '中国古典长篇小说巅峰之作，以贾、史、王、薛四大家族之兴衰为背景，刻画大观园中儿女情长与世态炎凉。词藻典雅，结构宏大，被誉为中国封建社会的百科全书。',
-    subjects: ['古典文学', '中国名著', '世情小说'],
-    coverAccent: '#7A3E2D',
-    formats: { wikisource: 'https://zh.wikisource.org/wiki/紅樓夢' },
-    copyright: {
-      tier: 'public_domain',
-      label: '公版全文',
-      licenseName: 'Public Domain (CC0)',
-      readableInApp: true,
-      attributionUrl: 'https://zh.wikisource.org/wiki/紅樓夢',
-      notice: '本书属于全球公共领域经典文献，预览模式展示节选示例。',
-    },
-    wikisourceLang: 'zh',
-    wikisourceTitle: '紅樓夢',
-  };
-
-  const classics: BookRecord[] = [
-    spotlightBook,
-    {
-      id: 'wikisource:zh:論語',
-      source: 'wikisource',
-      sourceId: '論語',
-      title: '论语',
-      authors: ['孔子及弟子'],
-      language: 'zh',
-      publishYear: -475,
-      description: '记录孔子及其弟子言行的语录体经典，儒家思想之核心源泉。',
-      subjects: ['经部', '哲学', '儒家'],
-      coverAccent: '#2E5346',
-      formats: { wikisource: 'https://zh.wikisource.org/wiki/論語' },
-      copyright: {
-        tier: 'public_domain',
-        label: '公版全文',
-        licenseName: 'Public Domain',
-        readableInApp: true,
-        attributionUrl: 'https://zh.wikisource.org/wiki/論語',
-        notice: '公共领域传世典籍，来源于维基文库。',
-      },
-    },
-    {
-      id: 'gutenberg:1342',
-      source: 'gutenberg',
-      sourceId: '1342',
-      title: 'Pride and Prejudice',
-      authors: ['Jane Austen'],
-      language: 'en',
-      publishYear: 1813,
-      description:
-        'A sparkling comedy of manners following Elizabeth Bennet and Mr. Darcy across Regency England.',
-      subjects: ['Classic Fiction', 'Romance', 'Regency'],
-      coverAccent: '#5A3E52',
-      downloads: 68500,
-      formats: { html: 'https://www.gutenberg.org/ebooks/1342' },
-      copyright: {
-        tier: 'public_domain',
-        label: 'Public Domain',
-        licenseName: 'Project Gutenberg License (PD)',
-        readableInApp: true,
-        attributionUrl: 'https://www.gutenberg.org/ebooks/1342',
-        notice: 'Free public-domain ebook from Project Gutenberg.',
-      },
-    },
-    {
-      id: 'gutenberg:2680',
-      source: 'gutenberg',
-      sourceId: '2680',
-      title: 'Meditations',
-      subtitle: '沉思录',
-      authors: ['Marcus Aurelius'],
-      language: 'en',
-      publishYear: 180,
-      description: 'Private philosophical reflections of the Roman emperor on Stoic virtue, duty, and equanimity.',
-      subjects: ['Philosophy', 'Stoicism', 'Classics'],
-      coverAccent: '#2E4560',
-      downloads: 34200,
-      formats: { html: 'https://www.gutenberg.org/ebooks/2680' },
-      copyright: {
-        tier: 'public_domain',
-        label: 'Public Domain',
-        licenseName: 'Project Gutenberg License (PD)',
-        readableInApp: true,
-        attributionUrl: 'https://www.gutenberg.org/ebooks/2680',
-        notice: 'Free public-domain classic from Project Gutenberg.',
-      },
-    },
-    {
-      id: 'arxiv:1706.03762',
-      source: 'arxiv',
-      sourceId: '1706.03762',
-      title: 'Attention Is All You Need',
-      authors: ['Ashish Vaswani', 'Noam Shazeer', 'Niki Parmar'],
-      language: 'en',
-      publishYear: 2017,
-      description: 'The landmark paper introducing the Transformer architecture based solely on attention mechanisms.',
-      subjects: ['Computer Science', 'Machine Learning'],
-      coverAccent: '#6E4F2A',
-      formats: { pdf: 'https://arxiv.org/pdf/1706.03762' },
-      copyright: {
-        tier: 'open_access',
-        label: 'Open Access',
-        licenseName: 'arXiv Open Access',
-        readableInApp: true,
-        attributionUrl: 'https://arxiv.org/abs/1706.03762',
-        notice: 'Open-access scholarly preprint courtesy of arXiv.',
-      },
-    },
-  ];
-
-  return {
-    spotlightBook,
-    shelves: [
-      {
-        id: 'mock-classics',
-        titleZh: '传世典藏 · 中西名著',
-        titleEn: 'Timeless World Classics',
-        subtitleZh: '跨越千年的公共领域精选文本，即刻免费畅读',
-        subtitleEn: 'Curated public-domain masterworks across East and West',
-        books: classics,
-      },
-      {
-        id: 'mock-open-science',
-        titleZh: '思想与科学 · 开放获取',
-        titleEn: 'Philosophy & Open Science',
-        subtitleZh: '斯多葛哲学与改变世界的前沿开放论文',
-        subtitleEn: 'Foundational philosophy and open-access research monographs',
-        books: classics.slice(2).concat(classics.slice(0, 2)),
-      },
-    ],
-  };
-}
 
 function createMockBookContent(book: BookRecord): LoadedBookContent {
   const isZh = book.language.startsWith('zh');
@@ -214,7 +71,8 @@ function createMockBookContent(book: BookRecord): LoadedBookContent {
 
 function createMockFolioApi(): FolioApi {
   let settings: ReaderSettings = { ...DEFAULT_READER_SETTINGS };
-  const catalog = createMockCatalog();
+  // 只有独立浏览器预览需要加载纯数据书目，桌面端仍通过主进程取书。
+  const catalog = import('../../main/data/curatedCatalog').then(module => module.getCuratedCatalog());
   const library: LibraryEntry[] = [];
   const annotations: BookAnnotation[] = [];
   const listeners = new Set<(event: SearchStreamEvent) => void>();
@@ -225,7 +83,7 @@ function createMockFolioApi(): FolioApi {
       searchSeq += 1;
       const searchId = `mock-search-${searchSeq}`;
       const q = query.query.trim().toLowerCase();
-      const pool = catalog.shelves[0].books;
+      const pool = (await catalog).shelves.flatMap(shelf => shelf.books);
       const matches = q
         ? pool.filter(
             (b) =>

@@ -89,8 +89,6 @@ export interface AppContextValue {
   toasts: ToastItem[];
   addToast: (message: string, tone?: ToastTone) => void;
   dismissToast: (id: string) => void;
-  isSidebarCollapsed: boolean;
-  toggleSidebar: () => void;
 }
 
 const DEFAULT_FILTERS: SearchFilters = {
@@ -154,7 +152,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeBookLoadSeqRef = useRef(0);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
 
   useEffect(() => {
     searchFiltersRef.current = searchFilters;
@@ -409,11 +406,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const content = await api.loadBook(book);
         if (activeBookLoadSeqRef.current !== loadSeq) return;
+        // 打开书籍可能新增馆藏，先同步进度再挂载阅读器，避免首帧落到目录。
+        const list = await api.libraryList().catch(() => null);
+        if (activeBookLoadSeqRef.current !== loadSeq) return;
+        if (list) setLibrary(list);
         setReaderState({ kind: 'ready', book, content });
-        void api
-          .libraryList()
-          .then((list) => setLibrary(list))
-          .catch(() => {});
         void refreshStats();
       } catch (err) {
         if (activeBookLoadSeqRef.current !== loadSeq) return;
@@ -638,10 +635,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [addToast],
   );
 
-  const toggleSidebar = useCallback(() => {
-    setIsSidebarCollapsed((prev) => !prev);
-  }, []);
-
   const value = useMemo<AppContextValue>(
     () => ({
       view,
@@ -690,8 +683,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       toasts,
       addToast,
       dismissToast,
-      isSidebarCollapsed,
-      toggleSidebar,
     }),
     [
       addToast,
@@ -711,7 +702,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isCatalogLoading,
       isLibraryLoading,
       isSearching,
-      isSidebarCollapsed,
       library,
       libraryMap,
       openBook,
@@ -738,7 +728,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       stats,
       toasts,
       toggleShelf,
-      toggleSidebar,
       updateSettings,
       view,
     ],

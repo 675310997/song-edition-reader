@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -14,21 +14,19 @@ import {
   Play,
   RotateCcw,
   Search,
-  ShieldCheck,
   Square,
   Trash2,
-  Type,
   Volume2,
   X,
   MessageSquarePlus,
 } from 'lucide-react';
-import { SOURCE_META } from '../../shared/constants';
+import { ThemePicker, WindowControls } from './TitleBar';
 import { t } from '../../shared/i18n';
 import type {
   BookAnnotation,
   HighlightColor,
   ReaderFont,
-  ReaderTheme,
+  ReaderLoadState,
 } from '../../shared/types';
 import {
   copyTextToClipboard,
@@ -36,7 +34,10 @@ import {
 } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { BookCover } from './BookCover';
-import { PdfCanvasViewer } from './PdfCanvasViewer';
+const PdfCanvasViewer = React.lazy(async () => {
+  const module = await import('./PdfCanvasViewer');
+  return { default: module.PdfCanvasViewer };
+});
 
 type DrawerTab = 'toc' | 'search' | 'notes';
 
@@ -60,55 +61,98 @@ interface SearchHit {
 const HIGHLIGHT_COLORS: HighlightColor[] = ['amber', 'sage', 'rose', 'sky'];
 
 const FONT_OPTIONS: Array<{ id: ReaderFont; labelZh: string; labelEn: string; cls: string }> = [
-  { id: 'serif', labelZh: '衬线宋体', labelEn: 'Serif', cls: 'font-folio-serif' },
-  { id: 'sans', labelZh: '现代黑体', labelEn: 'Sans', cls: 'font-folio-sans' },
-  { id: 'kai', labelZh: '温润楷体', labelEn: 'Kai', cls: 'font-folio-kai' },
-  { id: 'mono', labelZh: '等宽代码', labelEn: 'Mono', cls: 'font-folio-mono' },
-];
-
-const THEME_OPTIONS: Array<{ id: ReaderTheme; bg: string; ink: string; accent: string; labelZh: string; labelEn: string }> = [
-  { id: 'paper', bg: '#FAF8F3', ink: '#1F1D1A', accent: '#8B4513', labelZh: '宣纸', labelEn: 'Paper' },
-  { id: 'sepia', bg: '#F2E7D3', ink: '#33271B', accent: '#7D4E24', labelZh: '古籍', labelEn: 'Sepia' },
-  { id: 'sage', bg: '#ECF1EB', ink: '#1E2B24', accent: '#2D6A4F', labelZh: '竹青', labelEn: 'Sage' },
-  { id: 'midnight', bg: '#141518', ink: '#E4E0D8', accent: '#D4A373', labelZh: '墨韵', labelEn: 'Midnight' },
+  { id: 'serif', labelZh: '宋体/衬线', labelEn: 'Serif', cls: 'font-folio-serif' },
+  { id: 'sans', labelZh: '无衬线', labelEn: 'Sans', cls: 'font-folio-sans' },
+  { id: 'kai', labelZh: '楷体', labelEn: 'Kai', cls: 'font-folio-kai' },
+  { id: 'mono', labelZh: '等宽', labelEn: 'Mono', cls: 'font-folio-mono' },
 ];
 
 const TTS_RATES = [0.8, 1.0, 1.25, 1.5, 1.75];
 
-function fontClassFor(font: ReaderFont): string {
-  switch (font) {
-    case 'sans':
-      return 'font-folio-sans';
-    case 'kai':
-      return 'font-folio-kai';
-    case 'mono':
-      return 'font-folio-mono';
-    case 'serif':
-    default:
-      return 'font-folio-serif';
-  }
+// 比较时忽略标点和空白，原始标题与正文仍保留原样。
+function headingKey(text: string) {
+  return text.toLowerCase().replace(/[\p{P}\s]/gu, '');
 }
 
-export const ReaderView: React.FC = () => {
-  const {
-    readerState,
-    readerTargetChapter,
-    clearReaderTargetChapter,
-    closeReader,
-    retryOpenBook,
-    settings,
-    updateSettings,
-    libraryMap,
-    toggleShelf,
-    annotations,
-    saveAnnotation,
-    deleteAnnotation,
-    saveProgress,
-    openExternal,
-    addToast,
-  } = useAppStore();
+function chapterBody(html: string, title: string, bookTitle: string) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const titles = [headingKey(title), headingKey(bookTitle)];
+  const illustrations: HTMLImageElement[] = [];
+  let first = template.content.firstElementChild;
+  while (first && (first.matches('hr') ||
+    (first.matches('h1,h2,h3') && titles.includes(headingKey(first.textContent ?? ''))))) {
+    illustrations.push(...first.querySelectorAll('img'));
+    first.remove();
+    first = template.content.firstElementChild;
+  }
+  template.content.prepend(...illustrations);
+  return template.innerHTML;
+}
 
-  const [chapterIndex, setChapterIndex] = useState(0);
+export function ReaderView() {
+  const { readerState, settings: { locale }, closeReader, retryOpenBook, openExternal } = useAppStore();
+  if (readerState.kind === 'idle') return null;
+  if (readerState.kind === 'ready') return <OpenVolume key={readerState.book.id} readerState={readerState} />;
+  const { book } = readerState;
+  return (
+    <div className="h-full flex flex-col" data-testid="reader-view">
+      <header className="app-drag h-10 pl-2 flex items-center justify-between border-b border-[var(--folio-border)]">
+        <button data-testid="reader-back-btn" className="app-no-drag folio-tool" onClick={closeReader}>
+          <ArrowLeft size={16} />{t(locale, 'back')}
+        </button>
+        <WindowControls />
+      </header>
+      <section className="m-auto flex flex-col items-center gap-5 text-center max-w-lg">
+        <BookCover book={book} size="lg" />
+        <h1 className="font-display text-[24px]">{book.title}</h1>
+        {readerState.kind === 'loading' ? (
+          <>
+            <p className="text-[13px] text-[var(--folio-muted)]">{readerState.stage}</p>
+            <div className="folio-skeleton w-56 h-1" />
+          </>
+        ) : (
+          <>
+            <p className="text-[15px] text-pretty break-words">{readerState.kind === 'error' ? readerState.message : t(locale, 'externalOnlyDesc')}</p>
+            <div className="flex gap-5">
+              {readerState.kind === 'error' && (
+                <button className="folio-primary" onClick={() => void retryOpenBook()}><RotateCcw size={14} />{t(locale, 'retry')}</button>
+              )}
+              {book.copyright.attributionUrl && (
+                <button className="folio-tool" onClick={() => void openExternal(book.copyright.attributionUrl)}>
+                  <ExternalLink size={14} />{t(locale, 'openOfficial')}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { kind: 'ready' }> }) {
+  const {
+    readerTargetChapter, clearReaderTargetChapter, closeReader, settings, updateSettings,
+    libraryMap, toggleShelf, annotations, saveAnnotation, deleteAnnotation, saveProgress, addToast,
+  } = useAppStore();
+  const { book: activeBook, content: loadedContent } = readerState;
+  const { locale, layout } = settings;
+  const zh = locale === 'zh';
+  const isPdf = loadedContent.format === 'pdf';
+  const saved = libraryMap.get(activeBook.id)?.progress;
+  const resume = saved && (saved.percent !== 0 || saved.chapterIndex !== 0) && readerTargetChapter === null;
+  const totalChapters = loadedContent.chapters.length;
+  const [chapterIndex, setChapterIndex] = useState(() => {
+    const start = readerTargetChapter ?? (resume ? saved.chapterIndex : loadedContent.startChapterIndex ?? 0);
+    return Math.max(0, Math.min(start, totalChapters - 1));
+  });
+  const activeChapter = loadedContent.chapters[chapterIndex];
+  const body = useMemo(() => activeChapter
+    ? chapterBody(activeChapter.html, activeChapter.title, activeBook.title) : '', [activeChapter, activeBook.title]);
+  const isSaved = Boolean(saved);
+  useEffect(() => { clearReaderTargetChapter(); }, [clearReaderTargetChapter]);
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('toc');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -119,22 +163,24 @@ export const ReaderView: React.FC = () => {
   const [inBookQuery, setInBookQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Scroll & pagination tracking
+  // 三种排版共享章内比例，翻页仅将其映射到最接近的一屏。
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const proseRef = useRef<HTMLDivElement>(null);
   const paginatedViewportRef = useRef<HTMLDivElement>(null);
   const paginatedContentRef = useRef<HTMLDivElement>(null);
-  const [scrollFraction, setScrollFraction] = useState(0);
-  const [pageIndex, setPageIndex] = useState(0);
+  const [scrollFraction, setScrollFraction] = useState(resume ? saved.scrollFraction : 0);
+  const fractionRef = useRef(scrollFraction);
   const [pageCount, setPageCount] = useState(1);
-  const [pageStepPx, setPageStepPx] = useState(720);
-  const [spreadColWidth, setSpreadColWidth] = useState<number>(360);
-
-  // PDF progress echo
-  const [pdfPageState, setPdfPageState] = useState<{ page: number; total: number }>({
-    page: 1,
-    total: 0,
-  });
+  const [pageStepPx, setPageStepPx] = useState(0);
+  const pageIndex = Math.round(scrollFraction * (pageCount - 1));
+  const [pdfPercent, setPdfPercent] = useState(0);
+  const onPdfPage = useCallback((page: number, total: number) => {
+    setPdfPercent(Math.round(100 * page / total));
+  }, []);
+  const setFraction = useCallback((fraction: number) => {
+    fractionRef.current = Math.max(0, Math.min(1, fraction));
+    setScrollFraction(fractionRef.current);
+  }, []);
 
   // Selection floating toolbar
   const [selectionBar, setSelectionBar] = useState<SelectionToolbarState | null>(null);
@@ -144,60 +190,12 @@ export const ReaderView: React.FC = () => {
   const [ttsState, setTtsState] = useState<'idle' | 'playing' | 'paused'>('idle');
   const [ttsMenuOpen, setTtsMenuOpen] = useState(false);
 
-  // Reading timer (minutesReadDelta)
-  const openedAtRef = useRef<number>(Date.now());
-  const lastMinuteSyncRef = useRef<number>(Date.now());
-
-  const activeBook = readerState.kind === 'idle' ? null : readerState.book;
-  const loadedContent = readerState.kind === 'ready' ? readerState.content : null;
-  const activeChapter =
-    loadedContent && loadedContent.format === 'chapters'
-      ? loadedContent.chapters[Math.min(chapterIndex, Math.max(0, loadedContent.chapters.length - 1))]
-      : null;
-
-  const isSaved = activeBook ? libraryMap.has(activeBook.id) : false;
+  const lastMinuteSyncRef = useRef(Date.now());
 
   const bookAnnotations = useMemo(() => {
     if (!activeBook) return [];
     return annotations.filter((a) => a.bookId === activeBook.id);
   }, [annotations, activeBook]);
-
-  // Initialize chapter from targetChapter or saved progress
-  useEffect(() => {
-    if (!loadedContent || !activeBook) return;
-    openedAtRef.current = Date.now();
-    lastMinuteSyncRef.current = Date.now();
-
-    if (loadedContent.format === 'chapters') {
-      const savedEntry = libraryMap.get(activeBook.id);
-      const initial =
-        readerTargetChapter !== null
-          ? readerTargetChapter
-          : savedEntry?.progress.chapterIndex ?? 0;
-      const clamped = Math.min(Math.max(0, initial), Math.max(0, loadedContent.chapters.length - 1));
-      setChapterIndex(clamped);
-      setPageIndex(0);
-      setScrollFraction(savedEntry && readerTargetChapter === null ? savedEntry.progress.scrollFraction : 0);
-      if (readerTargetChapter !== null) {
-        clearReaderTargetChapter();
-      }
-      requestAnimationFrame(() => {
-        scrollContainerRef.current?.scrollTo({ top: 0 });
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadedContent?.bookId]);
-
-  // Jump to chapter if readerTargetChapter arrives while already reading same book
-  useEffect(() => {
-    if (!loadedContent || loadedContent.format !== 'chapters' || readerTargetChapter === null) return;
-    const clamped = Math.min(Math.max(0, readerTargetChapter), Math.max(0, loadedContent.chapters.length - 1));
-    setChapterIndex(clamped);
-    setPageIndex(0);
-    setScrollFraction(0);
-    clearReaderTargetChapter();
-    scrollContainerRef.current?.scrollTo({ top: 0 });
-  }, [readerTargetChapter, loadedContent, clearReaderTargetChapter]);
 
   // Cancel TTS on chapter change or unmount
   const stopTts = useCallback(() => {
@@ -220,87 +218,49 @@ export const ReaderView: React.FC = () => {
     };
   }, []);
 
-  // Recalculate pagination column metrics
-  const measurePagination = useCallback(() => {
-    if (settings.layout !== 'paginated') return;
-    const viewport = paginatedViewportRef.current;
-    const content = paginatedContentRef.current;
-    if (!viewport || !content) return;
-
-    const gap = 56;
-    const w = viewport.clientWidth;
-    if (w <= 0) return;
-
-    const cols = w >= 760 ? 2 : 1;
-    const colW = Math.max(240, Math.floor((w - gap * (cols - 1)) / cols));
-    setSpreadColWidth(colW);
-
-    const step = w + gap;
-    setPageStepPx(step);
-
-    // Measure after applying column width on next frame
-    requestAnimationFrame(() => {
-      const currentContent = paginatedContentRef.current;
-      if (!currentContent) return;
-      const totalScrollWidth = currentContent.scrollWidth;
-      const estimated = Math.max(1, Math.ceil((totalScrollWidth - 6) / step));
-      setPageCount(estimated);
-      setPageIndex((curr) => Math.min(curr, estimated - 1));
-    });
-  }, [settings.layout]);
-
-  useEffect(() => {
-    if (settings.layout !== 'paginated') return;
-    const raf = requestAnimationFrame(() => measurePagination());
-    const timer = window.setTimeout(measurePagination, 180);
-    window.addEventListener('resize', measurePagination);
-    return () => {
-      cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
-      window.removeEventListener('resize', measurePagination);
+  useLayoutEffect(() => {
+    const viewport = paginatedViewportRef.current ?? scrollContainerRef.current;
+    if (!viewport || isPdf) return;
+    const vertical = layout === 'vertical';
+    const measure = () => {
+      const pages = paginatedContentRef.current;
+      if (pages) {
+        const width = viewport.clientWidth;
+        if (!width) return;
+        pages.style.columnCount = width >= 760 ? '2' : '1';
+        const step = width + parseFloat(getComputedStyle(pages).columnGap);
+        setPageStepPx(step);
+        setPageCount(Math.max(1, Math.ceil((pages.scrollWidth - 1) / step)));
+      } else if (vertical) {
+        viewport.scrollLeft = -(viewport.scrollWidth - viewport.clientWidth) * fractionRef.current;
+      } else {
+        viewport.scrollTop = (viewport.scrollHeight - viewport.clientHeight) * fractionRef.current;
+      }
     };
-  }, [
-    settings.layout,
-    settings.fontSize,
-    settings.lineHeight,
-    settings.font,
-    settings.paragraphSpacing,
-    settings.maxWidth,
-    chapterIndex,
-    drawerOpen,
-    zenMode,
-    activeChapter?.id,
-    measurePagination,
-  ]);
+    // 原生非被动监听才能阻止滚轮同时滚动外层窗口。
+    const wheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        viewport.scrollLeft -= e.deltaY;
+      }
+    };
+    if (vertical) viewport.addEventListener('wheel', wheel, { passive: false });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    if (proseRef.current) observer.observe(proseRef.current);
+    viewport.addEventListener('load', measure, true);
+    document.fonts.addEventListener('loadingdone', measure);
+    return () => {
+      observer.disconnect();
+      viewport.removeEventListener('wheel', wheel);
+      viewport.removeEventListener('load', measure, true);
+      document.fonts.removeEventListener('loadingdone', measure);
+    };
+  }, [layout, chapterIndex, settings.font, settings.fontSize, settings.lineHeight, settings.maxWidth, settings.paragraphSpacing, isPdf]);
 
-  // Compute overall progress percentage & remaining reading time
-  const totalChapters = loadedContent?.chapters.length ?? 0;
-  const currentPercent = useMemo(() => {
-    if (!loadedContent) return 0;
-    if (loadedContent.format === 'pdf') {
-      return pdfPageState.total > 0
-        ? Math.round((pdfPageState.page / pdfPageState.total) * 100)
-        : 0;
-    }
-    if (totalChapters === 0) return 0;
-    const withinChapter =
-      settings.layout === 'paginated'
-        ? pageCount > 1
-          ? (pageIndex + 1) / pageCount
-          : 1
-        : scrollFraction;
-    const overall = (chapterIndex + withinChapter) / totalChapters;
-    return Math.min(100, Math.max(0, Math.round(overall * 100)));
-  }, [
-    loadedContent,
-    pdfPageState,
-    totalChapters,
-    chapterIndex,
-    settings.layout,
-    pageIndex,
-    pageCount,
-    scrollFraction,
-  ]);
+  const currentPercent = isPdf ? pdfPercent : Math.min(100,
+    Math.round(100 * (chapterIndex + scrollFraction) / Math.max(1, totalChapters)));
 
   const remainingMinutes = useMemo(() => {
     if (!loadedContent || loadedContent.format !== 'chapters') return 0;
@@ -310,83 +270,47 @@ export const ReaderView: React.FC = () => {
     return Math.max(1, Math.ceil(remainingWords / wordsPerMin));
   }, [loadedContent, currentPercent]);
 
-  // Debounced progress saving for chapters mode
+  // 快速退出也要保存最后一次滚动；只在位置变动时延迟写入。
+  const pendingSave = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!activeBook || !loadedContent || loadedContent.format !== 'chapters') return;
-    const timer = window.setTimeout(() => {
+    if (isPdf || !activeChapter) return;
+    const flush = () => {
+      pendingSave.current = null;
       const now = Date.now();
-      const elapsedMin = Math.floor((now - lastMinuteSyncRef.current) / 60000);
-      if (elapsedMin > 0) {
-        lastMinuteSyncRef.current = now;
-      }
-      const fraction =
-        settings.layout === 'paginated'
-          ? pageCount > 1
-            ? pageIndex / (pageCount - 1)
-            : 0
-          : scrollFraction;
+      const minutes = Math.floor((now - lastMinuteSyncRef.current) / 60000);
+      lastMinuteSyncRef.current += minutes * 60000;
       void saveProgress({
-        bookId: activeBook.id,
-        chapterIndex,
-        scrollFraction: fraction,
-        percent: currentPercent,
-        minutesReadDelta: elapsedMin > 0 ? elapsedMin : undefined,
-        updatedAt: new Date().toISOString(),
+        bookId: activeBook.id, chapterIndex, scrollFraction, percent: currentPercent,
+        minutesReadDelta: minutes || undefined, updatedAt: new Date(now).toISOString(),
       });
-    }, 650);
+    };
+    pendingSave.current = flush;
+    const timer = window.setTimeout(flush, 650);
     return () => window.clearTimeout(timer);
-  }, [
-    activeBook,
-    loadedContent,
-    chapterIndex,
-    scrollFraction,
-    pageIndex,
-    pageCount,
-    currentPercent,
-    settings.layout,
-    saveProgress,
-  ]);
+  }, [activeBook.id, activeChapter, chapterIndex, currentPercent, scrollFraction, isPdf, saveProgress]);
+  useEffect(() => () => pendingSave.current?.(), []);
 
-  // Scroll listener
-  const handleScroll = useCallback(() => {
+  const handleScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const max = el.scrollHeight - el.clientHeight;
-    if (max <= 0) {
-      setScrollFraction(1);
-    } else {
-      setScrollFraction(Math.min(1, Math.max(0, el.scrollTop / max)));
-    }
-  }, []);
+    const vertical = layout === 'vertical';
+    const distance = vertical ? -el.scrollLeft : el.scrollTop;
+    const max = vertical ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
+    if (max > 0 && Math.abs(distance - max * fractionRef.current) > 0.5) setFraction(distance / max);
+  };
 
-  // Chapter navigation
   const goToChapter = useCallback((idx: number) => {
-    if (!loadedContent || loadedContent.format !== 'chapters') return;
-    const clamped = Math.min(Math.max(0, idx), loadedContent.chapters.length - 1);
-    setChapterIndex(clamped);
-    setPageIndex(0);
-    setScrollFraction(0);
-    scrollContainerRef.current?.scrollTo({ top: 0 });
-  }, [loadedContent]);
+    if (idx < 0 || idx >= totalChapters) return;
+    setFraction(0);
+    setChapterIndex(idx);
+    scrollContainerRef.current?.scrollTo({ top: 0, left: 0 });
+  }, [totalChapters, setFraction]);
 
-  const stepPage = useCallback(
-    (dir: -1 | 1) => {
-      if (dir > 0) {
-        if (pageIndex < pageCount - 1) {
-          setPageIndex((p) => p + 1);
-        } else if (chapterIndex < totalChapters - 1) {
-          goToChapter(chapterIndex + 1);
-        }
-      } else {
-        if (pageIndex > 0) {
-          setPageIndex((p) => p - 1);
-        } else if (chapterIndex > 0) {
-          goToChapter(chapterIndex - 1);
-        }
-      }
-    },
-    [pageIndex, pageCount, chapterIndex, totalChapters, goToChapter],
-  );
+  const stepPage = useCallback((dir: -1 | 1) => {
+    const next = pageIndex + dir;
+    if (next >= 0 && next < pageCount) setFraction(next / Math.max(1, pageCount - 1));
+    else goToChapter(chapterIndex + dir);
+  }, [pageIndex, pageCount, chapterIndex, goToChapter, setFraction]);
 
   // Reader keyboard shortcuts
   useEffect(() => {
@@ -398,7 +322,7 @@ export const ReaderView: React.FC = () => {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT');
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      if (!isPdf && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setDrawerTab('toc');
         setDrawerOpen((open) => (drawerTab === 'toc' ? !open : true));
@@ -417,6 +341,7 @@ export const ReaderView: React.FC = () => {
 
       if (e.key === 'F11') {
         e.preventDefault();
+        setZenToolbarVisible(false);
         setZenMode((z) => !z);
         setSettingsOpen(false);
         setTtsMenuOpen(false);
@@ -447,6 +372,13 @@ export const ReaderView: React.FC = () => {
         return;
       }
 
+      if (!inInput && settings.layout === 'vertical' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const el = scrollContainerRef.current;
+        if (el) {
+          e.preventDefault();
+          el.scrollBy({ left: (e.key === 'ArrowLeft' ? -1 : 1) * el.clientWidth * 0.8, behavior: 'smooth' });
+        }
+      }
       if (!inInput && loadedContent?.format === 'chapters' && settings.layout === 'paginated') {
         if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
           e.preventDefault();
@@ -634,903 +566,194 @@ export const ReaderView: React.FC = () => {
     synth.speak(utter);
   };
 
-  // Render branches for non-ready states
-  if (readerState.kind === 'idle') {
-    return null;
-  }
-
-  if (readerState.kind === 'loading') {
-    return (
-      <div
-        data-testid="reader-view"
-        className="h-full flex flex-col"
-        style={{ backgroundColor: 'var(--folio-reader-bg)' }}
-      >
-        <div
-          className="h-12 shrink-0 flex items-center px-4"
-          style={{ borderBottom: '1px solid var(--folio-border)' }}
-        >
-          <button
-            type="button"
-            data-testid="reader-back-btn"
-            onClick={closeReader}
-            className="h-8 px-2.5 rounded-md text-[13px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
-          >
-            <ArrowLeft size={15} />
-            {t(settings.locale, 'back')}
-          </button>
-        </div>
-        <div className="flex-1 overflow-y-auto flex justify-center px-8 py-14">
-          <div className="w-full max-w-[700px] flex flex-col gap-6">
-            <div className="flex items-center gap-4 mb-4">
-              <BookCover book={readerState.book} size="sm" />
-              <div>
-                <h2 className="font-folio-serif text-[22px] font-semibold text-[var(--folio-ink)]">
-                  {readerState.book.title}
-                </h2>
-                <p className="text-[13px] text-[var(--folio-muted)] mt-1">
-                  {readerState.stage}
-                </p>
-              </div>
-            </div>
-            <div className="h-6 w-2/5 rounded folio-skeleton" />
-            <div className="h-4 w-full rounded folio-skeleton" />
-            <div className="h-4 w-[96%] rounded folio-skeleton" />
-            <div className="h-4 w-[92%] rounded folio-skeleton" />
-            <div className="h-4 w-[84%] rounded folio-skeleton" />
-            <div className="h-4 w-full rounded folio-skeleton mt-4" />
-            <div className="h-4 w-[95%] rounded folio-skeleton" />
-            <div className="h-4 w-[88%] rounded folio-skeleton" />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (readerState.kind === 'external_only') {
-    const meta = SOURCE_META[readerState.book.source];
-    return (
-      <div
-        data-testid="reader-view"
-        className="h-full flex flex-col"
-        style={{ backgroundColor: 'var(--folio-bg)' }}
-      >
-        <div
-          className="h-12 shrink-0 flex items-center px-4"
-          style={{ borderBottom: '1px solid var(--folio-border)' }}
-        >
-          <button
-            type="button"
-            data-testid="reader-back-btn"
-            onClick={closeReader}
-            className="h-8 px-2.5 rounded-md text-[13px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
-          >
-            <ArrowLeft size={15} />
-            {t(settings.locale, 'back')}
-          </button>
-        </div>
-
-        <div className="flex-1 flex items-center justify-center p-8">
-          <div
-            className="max-w-xl w-full rounded-2xl p-8 flex flex-col items-center text-center"
-            style={{
-              backgroundColor: 'var(--folio-surface)',
-              border: '1px solid var(--folio-border)',
-              boxShadow: 'var(--folio-shadow-md)',
-            }}
-          >
-            <BookCover book={readerState.book} size="lg" className="mb-6" />
-            <span
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium mb-3"
-              style={{
-                backgroundColor: 'var(--folio-warn-soft)',
-                color: 'var(--folio-warn)',
-              }}
-            >
-              <ShieldCheck size={13} />
-              {t(settings.locale, 'externalOnlyTitle')}
-            </span>
-            <h2 className="font-folio-serif text-[24px] font-semibold text-[var(--folio-ink)]">
-              {readerState.book.title}
-            </h2>
-            <p className="text-[13px] text-[var(--folio-muted)] mt-1">
-              {readerState.book.authors.join(' · ')} ·{' '}
-              {settings.locale === 'zh' ? meta?.nameZh : meta?.nameEn}
-            </p>
-            <p className="text-[13.5px] leading-[1.75] text-[var(--folio-ink-soft)] mt-4">
-              {t(settings.locale, 'externalOnlyDesc')}
-            </p>
-            <div className="flex items-center gap-3 mt-6">
-              <button
-                type="button"
-                onClick={() => void openExternal(readerState.book.copyright.attributionUrl)}
-                className="h-10 px-5 rounded-lg text-[13.5px] font-medium inline-flex items-center gap-2 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--folio-accent)',
-                  color: 'var(--folio-accent-ink)',
-                }}
-              >
-                <ExternalLink size={15} />
-                {t(settings.locale, 'openOfficial')}
-              </button>
-              <button
-                type="button"
-                onClick={closeReader}
-                className="h-10 px-4 rounded-lg text-[13.5px] font-medium cursor-pointer hover:bg-[var(--folio-hover)]"
-                style={{
-                  backgroundColor: 'var(--folio-elevated)',
-                  color: 'var(--folio-ink)',
-                  border: '1px solid var(--folio-border)',
-                }}
-              >
-                {t(settings.locale, 'back')}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (readerState.kind === 'error') {
-    return (
-      <div
-        data-testid="reader-view"
-        className="h-full flex flex-col"
-        style={{ backgroundColor: 'var(--folio-bg)' }}
-      >
-        <div
-          className="h-12 shrink-0 flex items-center px-4"
-          style={{ borderBottom: '1px solid var(--folio-border)' }}
-        >
-          <button
-            type="button"
-            data-testid="reader-back-btn"
-            onClick={closeReader}
-            className="h-8 px-2.5 rounded-md text-[13px] inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
-          >
-            <ArrowLeft size={15} />
-            {t(settings.locale, 'back')}
-          </button>
-        </div>
-        <div className="flex-1 flex items-center justify-center p-8">
-          <div
-            className="max-w-md w-full rounded-2xl p-8 text-center"
-            style={{
-              backgroundColor: 'var(--folio-surface)',
-              border: '1px solid var(--folio-border)',
-              boxShadow: 'var(--folio-shadow-md)',
-            }}
-          >
-            <h2 className="font-folio-serif text-[21px] font-semibold text-[var(--folio-ink)]">
-              {settings.locale === 'zh' ? '无法载入书籍内容' : 'Could not load book'}
-            </h2>
-            <p className="text-[13px] text-[var(--folio-muted)] mt-2 leading-[1.65] break-words">
-              {readerState.message}
-            </p>
-            <div className="flex justify-center gap-3 mt-6">
-              <button
-                type="button"
-                onClick={() => void retryOpenBook()}
-                className="h-9 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--folio-accent)',
-                  color: 'var(--folio-accent-ink)',
-                }}
-              >
-                <RotateCcw size={14} />
-                {t(settings.locale, 'retry')}
-              </button>
-              {readerState.book.copyright.attributionUrl && (
-                <button
-                  type="button"
-                  onClick={() => void openExternal(readerState.book.copyright.attributionUrl)}
-                  className="h-9 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:bg-[var(--folio-hover)]"
-                  style={{
-                    backgroundColor: 'var(--folio-elevated)',
-                    color: 'var(--folio-ink)',
-                    border: '1px solid var(--folio-border)',
-                  }}
-                >
-                  <ExternalLink size={14} />
-                  {t(settings.locale, 'openOfficial')}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // Ready state
-  const isPdf = loadedContent!.format === 'pdf';
-  const showChrome = !zenMode || zenToolbarVisible;
-  const savedPdfPage = activeBook ? libraryMap.get(activeBook.id)?.progress.pdfPage ?? 1 : 1;
+  const showChrome = !zenMode || zenToolbarVisible || settingsOpen || ttsMenuOpen;
+  const vertical = layout === 'vertical';
+  const cjk = /^(zh|ja|ko)/i.test(loadedContent.language || activeBook.language);
+  const chapterName = activeChapter && headingKey(activeChapter.title) !== headingKey(activeBook.title)
+    ? activeChapter.title : '';
+  const controlsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const dismiss = (event: PointerEvent) => {
+      if (controlsRef.current?.contains(event.target as Node)) return;
+      setSettingsOpen(false);
+      setTtsMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, []);
+  const chapter = activeChapter && (
+    <>
+      <header className="folio-chapter">
+        <p className="text-[12px] text-[var(--folio-muted)] tabular-nums">
+          {t(locale, 'chapterProgress')} {chapterIndex + 1} / {totalChapters}
+        </p>
+        {chapterName && <h1 className="font-display font-semibold">{chapterName}</h1>}
+      </header>
+      <div ref={proseRef} lang={loadedContent.language || activeBook.language}
+        className={`folio-prose ${FONT_OPTIONS.find(f => f.id === settings.font)?.cls} ${!cjk && !vertical ? 'folio-prose-latin' : ''}`}
+        dangerouslySetInnerHTML={{ __html: body }} />
+    </>
+  );
+  const typography = {
+    '--reader-font-size': `${settings.fontSize}px`,
+    '--reader-line-height': settings.lineHeight,
+    '--reader-para-spacing': `${settings.paragraphSpacing}px`,
+    '--reader-column': `${(settings.lineHeight + 0.35).toFixed(2)}em`,
+  } as React.CSSProperties;
+  const backTo = useRef<'scroll' | 'paginated'>('scroll');
+  if (!vertical) backTo.current = layout;
 
   return (
-    <div
-      data-testid="reader-view"
-      className="h-full flex flex-col relative overflow-hidden"
-      style={{ backgroundColor: 'var(--folio-reader-bg)' }}
-    >
-      {/* Top hover trigger strip when Zen Mode hides toolbar */}
-      {zenMode && (
-        <div
-          className="absolute top-0 left-0 right-0 h-5 z-30"
-          onMouseEnter={() => setZenToolbarVisible(true)}
-        />
-      )}
-
-      {/* Top Reader Toolbar */}
-      <div
-        onMouseLeave={() => {
-          if (zenMode && !settingsOpen && !ttsMenuOpen) {
-            setZenToolbarVisible(false);
-          }
-        }}
-        className={`h-12 shrink-0 flex items-center justify-between px-4 transition-all duration-200 z-30 ${
-          zenMode ? 'absolute top-0 left-0 right-0' : 'relative'
-        } ${showChrome ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-full pointer-events-none'}`}
-        style={{
-          backgroundColor: 'var(--folio-surface)',
-          borderBottom: '1px solid var(--folio-border)',
-          boxShadow: zenMode ? 'var(--folio-shadow-md)' : undefined,
-        }}
-      >
-        {/* Left: Back + Title / Chapter */}
-        <div className="flex items-center gap-3 min-w-0 flex-1">
-          <button
-            type="button"
-            data-testid="reader-back-btn"
-            onClick={closeReader}
-            className="h-8 px-2.5 rounded-md text-[13px] font-medium inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
-          >
-            <ArrowLeft size={15} />
-            <span className="hidden sm:inline">{t(settings.locale, 'back')}</span>
-          </button>
-
-          <div className="w-px h-4 shrink-0" style={{ backgroundColor: 'var(--folio-border)' }} />
-
-          <div className="flex items-baseline gap-2 min-w-0">
-            <span className="font-folio-serif font-semibold text-[14px] text-[var(--folio-ink)] truncate">
-              {activeBook!.title}
-            </span>
-            {activeChapter && (
-              <span
-                data-testid="reader-chapter-title"
-                className="hidden md:inline text-[12px] text-[var(--folio-muted)] truncate"
-              >
-                {activeChapter.title}
-              </span>
-            )}
-            {isPdf && (
-              <span
-                data-testid="reader-chapter-title"
-                className="hidden md:inline text-[12px] text-[var(--folio-muted)] truncate"
-              >
-                PDF · {pdfPageState.page} / {pdfPageState.total || '—'}
-              </span>
-            )}
-          </div>
+    <div data-testid="reader-view" className="h-full flex flex-col relative overflow-hidden bg-[var(--folio-reader-bg)]">
+      {zenMode && !showChrome && <div className="absolute inset-x-0 top-0 h-5 z-20" onMouseEnter={() => setZenToolbarVisible(true)} />}
+      <header
+        onMouseLeave={() => setZenToolbarVisible(false)}
+        onFocus={() => setZenToolbarVisible(true)}
+        className={`app-drag h-10 pl-2 flex items-center shrink-0 border-b border-[var(--folio-border)] bg-[var(--folio-bg)] z-30 transition-transform duration-200 ${
+          zenMode ? 'absolute inset-x-0 top-0' : 'relative'
+        } ${showChrome ? '' : '-translate-y-full pointer-events-none'}`}>
+        <button className="app-no-drag folio-tool" data-testid="reader-back-btn" onClick={closeReader}>
+          <ArrowLeft size={16} />{t(locale, 'back')}
+        </button>
+        <div className="flex-1 flex min-w-0 gap-3 items-baseline px-4">
+          <span className="font-folio-serif font-semibold truncate text-[15px]">{activeBook.title}</span>
+          <span data-testid="reader-chapter-title" className="truncate text-[12px] text-[var(--folio-muted)]">
+            {isPdf ? 'PDF' : chapterName}
+          </span>
         </div>
-
-        {/* Right: Controls */}
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="app-no-drag flex items-center gap-1" ref={controlsRef}>
           {!isPdf && (
             <>
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerTab('toc');
-                  setDrawerOpen((o) => (drawerTab === 'toc' ? !o : true));
-                }}
-                title={`${t(settings.locale, 'toc')} (Ctrl+B)`}
-                className="h-8 px-2 rounded-md text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-                style={{
-                  backgroundColor:
-                    drawerOpen && drawerTab === 'toc' ? 'var(--folio-accent-soft)' : 'transparent',
-                  color:
-                    drawerOpen && drawerTab === 'toc'
-                      ? 'var(--folio-accent)'
-                      : 'var(--folio-ink-soft)',
-                }}
-              >
-                <List size={15} />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerTab('search');
-                  setDrawerOpen((o) => (drawerTab === 'search' ? !o : true));
-                  window.setTimeout(() => searchInputRef.current?.focus(), 60);
-                }}
-                title={`${t(settings.locale, 'inBookSearch')} (Ctrl+F)`}
-                className="h-8 px-2 rounded-md text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-                style={{
-                  backgroundColor:
-                    drawerOpen && drawerTab === 'search' ? 'var(--folio-accent-soft)' : 'transparent',
-                  color:
-                    drawerOpen && drawerTab === 'search'
-                      ? 'var(--folio-accent)'
-                      : 'var(--folio-ink-soft)',
-                }}
-              >
-                <Search size={15} />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerTab('notes');
-                  setDrawerOpen((o) => (drawerTab === 'notes' ? !o : true));
-                }}
-                title={t(settings.locale, 'navNotes')}
-                className="h-8 px-2 rounded-md text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-                style={{
-                  backgroundColor:
-                    drawerOpen && drawerTab === 'notes' ? 'var(--folio-accent-soft)' : 'transparent',
-                  color:
-                    drawerOpen && drawerTab === 'notes'
-                      ? 'var(--folio-accent)'
-                      : 'var(--folio-ink-soft)',
-                }}
-              >
-                <MessageSquarePlus size={15} />
-                {bookAnnotations.length > 0 && (
-                  <span className="text-[10.5px] tabular-nums">{bookAnnotations.length}</span>
-                )}
-              </button>
-
-              <div className="w-px h-4 mx-1" style={{ backgroundColor: 'var(--folio-border)' }} />
-
-              {/* Read Aloud TTS */}
-              <div className="relative">
-                <button
-                  type="button"
+              {([
+                ['toc', List, t(locale, 'toc') + ' (Ctrl+B)'],
+                ['search', Search, (zh ? '寻词' : 'Find') + ' (Ctrl+F)'],
+                ['notes', MessageSquarePlus, zh ? '批注' : 'Notes'],
+              ] as const).map(([tab, Icon, label]) => (
+                <button key={tab} className="folio-tool" aria-label={label} title={label}
+                  aria-pressed={drawerOpen && drawerTab === tab}
                   onClick={() => {
-                    if (ttsState === 'idle') {
-                      setTtsMenuOpen((o) => !o);
-                    } else {
-                      toggleTts();
-                    }
-                  }}
-                  title={t(settings.locale, 'readAloud')}
-                  className="h-8 px-2 rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-                  style={{
-                    backgroundColor:
-                      ttsState !== 'idle' ? 'var(--folio-accent-soft)' : 'transparent',
-                    color: ttsState !== 'idle' ? 'var(--folio-accent)' : 'var(--folio-ink-soft)',
-                  }}
-                >
-                  {ttsState === 'playing' ? (
-                    <Pause size={14} />
-                  ) : ttsState === 'paused' ? (
-                    <Play size={14} />
-                  ) : (
-                    <Volume2 size={15} />
-                  )}
+                    setSettingsOpen(false);
+                    setTtsMenuOpen(false);
+                    setDrawerTab(tab);
+                    setDrawerOpen(drawerTab !== tab || !drawerOpen);
+                    if (tab === 'search') requestAnimationFrame(() => searchInputRef.current?.focus());
+                  }}><Icon size={16} /></button>
+              ))}
+              <div className="relative">
+                <button className="folio-tool" title={t(locale, 'readAloud')} aria-expanded={ttsMenuOpen}
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    if (ttsState === 'idle') setTtsMenuOpen(!ttsMenuOpen);
+                    else toggleTts();
+                  }}>
+                  {ttsState === 'playing' ? <Pause size={16} /> : ttsState === 'paused' ? <Play size={16} /> : <Volume2 size={16} />}
                 </button>
-
                 {ttsMenuOpen && (
-                  <div
-                    className="absolute right-0 top-10 w-56 rounded-xl p-3 z-50 animate-folio-modal-in"
-                    style={{
-                      backgroundColor: 'var(--folio-surface)',
-                      border: '1px solid var(--folio-border)',
-                      boxShadow: 'var(--folio-shadow-lg)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between mb-2.5">
-                      <span className="text-[12.5px] font-semibold text-[var(--folio-ink)]">
-                        {t(settings.locale, 'readAloud')}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setTtsMenuOpen(false)}
-                        className="text-[var(--folio-faint)] hover:text-[var(--folio-ink)] cursor-pointer"
-                      >
-                        <X size={13} />
-                      </button>
+                  <div className="absolute right-0 top-10 folio-popover w-60">
+                    <p className="text-[13px]">{zh ? '朗读速度' : 'Speech rate'}</p>
+                    <div className="flex my-3">
+                      {TTS_RATES.map(rate => <button key={rate} className="folio-tab" aria-pressed={rate === settings.ttsRate}
+                        onClick={() => void updateSettings({ ttsRate: rate })}>{rate}×</button>)}
                     </div>
-
-                    <div className="flex items-center gap-2 mb-3">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          toggleTts();
-                          setTtsMenuOpen(false);
-                        }}
-                        className="flex-1 h-8 rounded-lg text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                        style={{
-                          backgroundColor: 'var(--folio-accent)',
-                          color: 'var(--folio-accent-ink)',
-                        }}
-                      >
-                        <Play size={12} />
-                        {ttsState === 'playing'
-                          ? settings.locale === 'zh'
-                            ? '暂停'
-                            : 'Pause'
-                          : settings.locale === 'zh'
-                            ? '朗读本章'
-                            : 'Read Chapter'}
-                      </button>
-                      {ttsState !== 'idle' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            stopTts();
-                            setTtsMenuOpen(false);
-                          }}
-                          className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer hover:bg-[var(--folio-hover)]"
-                          style={{
-                            backgroundColor: 'var(--folio-elevated)',
-                            color: 'var(--folio-ink)',
-                          }}
-                        >
-                          <Square size={12} />
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="text-[11px] text-[var(--folio-muted)] mb-1.5">
-                      {settings.locale === 'zh' ? '语速' : 'Speed'}
-                    </div>
-                    <div className="flex gap-1">
-                      {TTS_RATES.map((rate) => {
-                        const active = Math.abs(settings.ttsRate - rate) < 0.01;
-                        return (
-                          <button
-                            key={rate}
-                            type="button"
-                            onClick={() => void updateSettings({ ttsRate: rate })}
-                            className="flex-1 h-7 rounded text-[11px] font-medium cursor-pointer tabular-nums"
-                            style={{
-                              backgroundColor: active
-                                ? 'var(--folio-accent-soft)'
-                                : 'var(--folio-elevated)',
-                              color: active ? 'var(--folio-accent)' : 'var(--folio-muted)',
-                            }}
-                          >
-                            {rate}x
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <button className="folio-primary w-full" onClick={() => { toggleTts(); setTtsMenuOpen(false); }}>
+                      <Play size={14} />{zh ? '朗读本章' : 'Read chapter'}
+                    </button>
                   </div>
                 )}
               </div>
-
-              {ttsState !== 'idle' && (
-                <button
-                  type="button"
-                  onClick={stopTts}
-                  title={settings.locale === 'zh' ? '停止朗读' : 'Stop'}
-                  className="h-8 px-1.5 rounded-md inline-flex items-center cursor-pointer text-[var(--folio-danger)] hover:bg-[var(--folio-danger-soft)]"
-                >
-                  <Square size={12} />
-                </button>
-              )}
-
-              {/* Typography popover */}
+              {ttsState !== 'idle' && <button className="folio-tool" title={zh ? '停止朗读' : 'Stop'} onClick={stopTts}><Square size={13} /></button>}
+              <button className="folio-tool" aria-pressed={vertical} data-testid="reader-layout-vertical"
+                onClick={() => void updateSettings({ layout: vertical ? backTo.current : 'vertical' })}>
+                {vertical ? (zh ? '横排' : 'Horizontal') : (zh ? '竖排' : 'Vertical')}
+              </button>
               <div className="relative">
-                <button
-                  type="button"
-                  data-testid="reader-settings-btn"
-                  onClick={() => {
-                    setSettingsOpen((o) => !o);
-                    setTtsMenuOpen(false);
-                  }}
-                  title={t(settings.locale, 'typography')}
-                  className="h-8 px-2.5 rounded-md text-[12.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-                  style={{
-                    backgroundColor: settingsOpen ? 'var(--folio-accent-soft)' : 'transparent',
-                    color: settingsOpen ? 'var(--folio-accent)' : 'var(--folio-ink-soft)',
-                  }}
-                >
-                  <Type size={15} />
-                  <span className="font-folio-serif text-[13px]">Aa</span>
+                <button data-testid="reader-settings-btn" title={t(locale, 'typography')} className="folio-tool"
+                  aria-expanded={settingsOpen} onClick={() => { setTtsMenuOpen(false); setSettingsOpen(!settingsOpen); }}>
+                  <span className="font-folio-serif text-[15px]">Aa</span>
                 </button>
-
                 {settingsOpen && (
-                  <div
-                    className="absolute right-0 top-10 w-[312px] rounded-2xl p-4 z-50 animate-folio-modal-in flex flex-col gap-4"
-                    style={{
-                      backgroundColor: 'var(--folio-surface)',
-                      border: '1px solid var(--folio-border)',
-                      boxShadow: 'var(--folio-shadow-lg)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-semibold text-[var(--folio-ink)]">
-                        {t(settings.locale, 'typography')}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setSettingsOpen(false)}
-                        className="text-[var(--folio-faint)] hover:text-[var(--folio-ink)] cursor-pointer"
-                      >
-                        <X size={14} />
-                      </button>
+                  <div className="folio-popover absolute right-0 top-10 w-[320px] space-y-4 overflow-auto max-h-[calc(100vh-64px)]">
+                    <div className="flex items-center justify-between text-[13px]">
+                      {t(locale, 'typography')}
+                      <button aria-label={t(locale, 'close')} onClick={() => setSettingsOpen(false)}><X size={15} /></button>
                     </div>
-
-                    {/* Theme picker */}
-                    <div>
-                      <span className="block text-[11px] font-medium text-[var(--folio-muted)] mb-2">
-                        {settings.locale === 'zh' ? '纸张主题' : 'Theme'}
-                      </span>
-                      <div className="grid grid-cols-4 gap-2">
-                        {THEME_OPTIONS.map((th) => {
-                          const active = settings.theme === th.id;
-                          return (
-                            <button
-                              key={th.id}
-                              type="button"
-                              onClick={() => void updateSettings({ theme: th.id })}
-                              className="h-10 rounded-lg flex flex-col items-center justify-center text-[11px] font-medium cursor-pointer transition-transform hover:scale-[1.03]"
-                              style={{
-                                backgroundColor: th.bg,
-                                color: th.ink,
-                                border: active
-                                  ? `2px solid ${th.accent}`
-                                  : '1px solid var(--folio-border-strong)',
-                              }}
-                            >
-                              {settings.locale === 'zh' ? th.labelZh : th.labelEn}
-                            </button>
-                          );
-                        })}
-                      </div>
+                    <ThemePicker />
+                    <div className="grid grid-cols-3">
+                      {(['scroll', 'paginated', 'vertical'] as const).map(mode => (
+                        <button key={mode} className="folio-tab" aria-pressed={layout === mode}
+                          onClick={() => void updateSettings({ layout: mode })}>{t(locale, `${mode}Mode`)}</button>
+                      ))}
                     </div>
-
-                    {/* Layout mode */}
-                    <div>
-                      <span className="block text-[11px] font-medium text-[var(--folio-muted)] mb-2">
-                        {settings.locale === 'zh' ? '阅读版式' : 'Layout'}
-                      </span>
-                      <div
-                        className="grid grid-cols-2 gap-1 p-1 rounded-lg"
-                        style={{ backgroundColor: 'var(--folio-elevated)' }}
-                      >
-                        {(['scroll', 'paginated'] as const).map((mode) => {
-                          const active = settings.layout === mode;
-                          return (
-                            <button
-                              key={mode}
-                              type="button"
-                              onClick={() => {
-                                setPageIndex(0);
-                                void updateSettings({ layout: mode });
-                              }}
-                              className="h-7 rounded-md text-[12px] font-medium cursor-pointer transition-colors"
-                              style={{
-                                backgroundColor: active ? 'var(--folio-surface)' : 'transparent',
-                                color: active ? 'var(--folio-accent)' : 'var(--folio-muted)',
-                                boxShadow: active ? 'var(--folio-shadow-sm)' : undefined,
-                              }}
-                            >
-                              {mode === 'scroll'
-                                ? t(settings.locale, 'scrollMode')
-                                : t(settings.locale, 'paginatedMode')}
-                            </button>
-                          );
-                        })}
-                      </div>
+                    <div className="grid grid-cols-2">
+                      {FONT_OPTIONS.map(option => (
+                        <button key={option.id} className={`folio-tab ${option.cls}`} aria-pressed={settings.font === option.id}
+                          onClick={() => void updateSettings({ font: option.id })}>{zh ? option.labelZh : option.labelEn}</button>
+                      ))}
                     </div>
-
-                    {/* Font family */}
-                    <div>
-                      <span className="block text-[11px] font-medium text-[var(--folio-muted)] mb-2">
-                        {settings.locale === 'zh' ? '字体' : 'Typeface'}
-                      </span>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {FONT_OPTIONS.map((fo) => {
-                          const active = settings.font === fo.id;
-                          return (
-                            <button
-                              key={fo.id}
-                              type="button"
-                              onClick={() => void updateSettings({ font: fo.id })}
-                              className={`h-8 rounded-lg text-[12.5px] cursor-pointer transition-colors ${fo.cls}`}
-                              style={{
-                                backgroundColor: active
-                                  ? 'var(--folio-accent-soft)'
-                                  : 'var(--folio-elevated)',
-                                color: active ? 'var(--folio-accent)' : 'var(--folio-ink-soft)',
-                                border: active
-                                  ? '1px solid color-mix(in srgb, var(--folio-accent) 40%, transparent)'
-                                  : '1px solid transparent',
-                              }}
-                            >
-                              {settings.locale === 'zh' ? fo.labelZh : fo.labelEn}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Sliders */}
-                    <div className="flex flex-col gap-3">
-                      <div>
-                        <div className="flex justify-between text-[11px] text-[var(--folio-muted)] mb-1">
-                          <span>{settings.locale === 'zh' ? '字号' : 'Font Size'}</span>
-                          <span className="tabular-nums">{settings.fontSize}px</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={14}
-                          max={28}
-                          step={1}
-                          value={settings.fontSize}
-                          onChange={(e) =>
-                            void updateSettings({ fontSize: Number(e.target.value) })
-                          }
-                          className="w-full accent-[var(--folio-accent)] cursor-pointer"
-                        />
-                      </div>
-
-                      <div>
-                        <div className="flex justify-between text-[11px] text-[var(--folio-muted)] mb-1">
-                          <span>{settings.locale === 'zh' ? '行距' : 'Line Height'}</span>
-                          <span className="tabular-nums">{settings.lineHeight.toFixed(2)}</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={1.45}
-                          max={2.3}
-                          step={0.05}
-                          value={settings.lineHeight}
-                          onChange={(e) =>
-                            void updateSettings({ lineHeight: Number(e.target.value) })
-                          }
-                          className="w-full accent-[var(--folio-accent)] cursor-pointer"
-                        />
-                      </div>
-
-                      <div>
-                        <div className="flex justify-between text-[11px] text-[var(--folio-muted)] mb-1">
-                          <span>{settings.locale === 'zh' ? '版心宽度' : 'Page Width'}</span>
-                          <span className="tabular-nums">{settings.maxWidth}px</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={560}
-                          max={1020}
-                          step={20}
-                          value={settings.maxWidth}
-                          onChange={(e) =>
-                            void updateSettings({ maxWidth: Number(e.target.value) })
-                          }
-                          className="w-full accent-[var(--folio-accent)] cursor-pointer"
-                        />
-                      </div>
-
-                      <div>
-                        <div className="flex justify-between text-[11px] text-[var(--folio-muted)] mb-1">
-                          <span>{settings.locale === 'zh' ? '段间距' : 'Paragraph Gap'}</span>
-                          <span className="tabular-nums">{settings.paragraphSpacing}px</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={8}
-                          max={36}
-                          step={2}
-                          value={settings.paragraphSpacing}
-                          onChange={(e) =>
-                            void updateSettings({ paragraphSpacing: Number(e.target.value) })
-                          }
-                          className="w-full accent-[var(--folio-accent)] cursor-pointer"
-                        />
-                      </div>
-                    </div>
+                    {([
+                      ['fontSize', zh ? '字号' : 'Type size', 14, 28, 1],
+                      ['lineHeight', zh ? '行距' : 'Line height', 1.45, 2.3, 0.05],
+                      ['maxWidth', zh ? '版心宽度' : 'Page width', 560, 1020, 20],
+                      ['paragraphSpacing', zh ? '段间距' : 'Paragraph gap', 8, 36, 2],
+                    ] as const).map(([field, label, min, max, step]) => (
+                      <label key={field} className="block text-[12px] text-[var(--folio-ink-soft)]">
+                        {label}<span className="float-right tabular-nums">{settings[field]}{step === 0.05 ? '' : 'px'}</span>
+                        <input type="range" min={min} max={max} step={step} value={settings[field]}
+                          className="block w-full accent-[var(--folio-accent)] cursor-pointer mt-1"
+                          onChange={e => void updateSettings({ [field]: Number(e.target.value) })} />
+                      </label>
+                    ))}
                   </div>
                 )}
               </div>
             </>
           )}
-
-          {/* Save / Bookmark */}
-          <button
-            type="button"
-            onClick={() => void toggleShelf(activeBook!)}
-            title={
-              isSaved
-                ? t(settings.locale, 'savedOnShelf')
-                : t(settings.locale, 'saveToShelf')
-            }
-            className="h-8 px-2 rounded-md inline-flex items-center cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
-            style={{
-              color: isSaved ? 'var(--folio-accent)' : 'var(--folio-ink-soft)',
-            }}
-          >
-            {isSaved ? <BookmarkCheck size={15} /> : <Bookmark size={15} />}
-          </button>
-
-          {/* Zen Mode */}
-          <button
-            type="button"
-            onClick={() => {
-              setZenMode((z) => !z);
-              setSettingsOpen(false);
-            }}
-            title={`${t(settings.locale, 'zenMode')} (F11)`}
-            className="h-8 px-2 rounded-md inline-flex items-center cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
-          >
-            {zenMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-          </button>
+          <button className="folio-tool" aria-pressed={isSaved} title={t(locale, isSaved ? 'removeFromShelf' : 'saveToShelf')}
+            onClick={() => void toggleShelf(activeBook)}>{isSaved ? <BookmarkCheck size={16} /> : <Bookmark size={16} />}</button>
+          <button className="folio-tool" title={t(locale, 'zenMode') + ' (F11)'} onClick={() => {
+            setZenToolbarVisible(false);
+            setZenMode(!zenMode);
+            setSettingsOpen(false);
+            setTtsMenuOpen(false);
+          }}>{zenMode ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
         </div>
-      </div>
+        <WindowControls />
+      </header>
 
-      {/* Main Content Area */}
       <div className="flex-1 flex min-h-0 relative">
-        {/* Reading Canvas */}
-        <div className="flex-1 min-w-0 relative flex flex-col">
+        <div className="flex-1 min-w-0 relative flex flex-col" style={typography}>
           {isPdf ? (
-            <PdfCanvasViewer
-              book={activeBook!}
-              initialPage={savedPdfPage}
-              knownPageCount={loadedContent!.pdfPageCount}
-              onPageChange={(page, total) => setPdfPageState({ page, total })}
-            />
-          ) : settings.layout === 'scroll' ? (
-            /* Scroll reading mode */
-            <div
-              ref={scrollContainerRef}
-              onScroll={handleScroll}
-              onMouseUp={handleTextSelection}
-              className="flex-1 overflow-y-auto px-8 sm:px-14 py-12"
-            >
-              <article
-                className="mx-auto animate-folio-fade-up"
-                style={{ maxWidth: `${settings.maxWidth}px` }}
-              >
-                {activeChapter && (
-                  <>
-                    <header
-                      className="mb-10 pb-6"
-                      style={{ borderBottom: '1px solid var(--folio-border)' }}
-                    >
-                      <div className="text-[11px] font-medium tracking-[0.16em] uppercase text-[var(--folio-faint)] mb-2.5 tabular-nums">
-                        {t(settings.locale, 'chapterProgress')} {activeChapter.index + 1} /{' '}
-                        {totalChapters}
-                      </div>
-                      <h1 className="font-folio-serif text-[28px] sm:text-[32px] font-semibold leading-[1.3] text-[var(--folio-ink)]">
-                        {activeChapter.title}
-                      </h1>
-                    </header>
-
-                    <div
-                      ref={proseRef}
-                      className={`folio-prose ${fontClassFor(settings.font)}`}
-                      style={
-                        {
-                          '--reader-font-size': `${settings.fontSize}px`,
-                          '--reader-line-height': `${settings.lineHeight}`,
-                          '--reader-para-spacing': `${settings.paragraphSpacing}px`,
-                        } as React.CSSProperties
-                      }
-                      dangerouslySetInnerHTML={{ __html: activeChapter.html }}
-                    />
-
-                    {/* Chapter end prev/next buttons */}
-                    <footer
-                      className="mt-16 pt-8 pb-6 flex items-center justify-between gap-4"
-                      style={{ borderTop: '1px solid var(--folio-border)' }}
-                    >
-                      <button
-                        type="button"
-                        disabled={chapterIndex <= 0}
-                        onClick={() => goToChapter(chapterIndex - 1)}
-                        className="h-10 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed transition-colors hover:bg-[var(--folio-elevated)]"
-                        style={{
-                          color: 'var(--folio-ink-soft)',
-                          border: '1px solid var(--folio-border)',
-                        }}
-                      >
-                        <ChevronLeft size={15} />
-                        {settings.locale === 'zh' ? '上一章' : 'Previous Chapter'}
-                      </button>
-
-                      <span className="text-[12px] text-[var(--folio-faint)] tabular-nums">
-                        {chapterIndex + 1} / {totalChapters}
-                      </span>
-
-                      <button
-                        type="button"
-                        disabled={chapterIndex >= totalChapters - 1}
-                        onClick={() => goToChapter(chapterIndex + 1)}
-                        className="h-10 px-4 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
-                        style={{
-                          backgroundColor:
-                            chapterIndex < totalChapters - 1
-                              ? 'var(--folio-accent)'
-                              : 'var(--folio-elevated)',
-                          color:
-                            chapterIndex < totalChapters - 1
-                              ? 'var(--folio-accent-ink)'
-                              : 'var(--folio-faint)',
-                        }}
-                      >
-                        {settings.locale === 'zh' ? '下一章' : 'Next Chapter'}
-                        <ChevronRight size={15} />
-                      </button>
-                    </footer>
-                  </>
-                )}
+            <React.Suspense fallback={<div className="folio-skeleton h-1" />}>
+              <PdfCanvasViewer book={activeBook} initialPage={saved?.pdfPage ?? 1}
+                knownPageCount={loadedContent.pdfPageCount} onPageChange={onPdfPage} />
+            </React.Suspense>
+          ) : layout === 'paginated' ? (
+            <div className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden px-12 py-8">
+              <div ref={paginatedViewportRef} onMouseUp={handleTextSelection}
+                className="w-full h-full folio-paginated-viewport" style={{ maxWidth: settings.maxWidth + 140 }}>
+                <div ref={paginatedContentRef} className="folio-paginated"
+                  style={{ transform: `translateX(-${pageIndex * pageStepPx}px)` }}>{chapter}</div>
+              </div>
+              {([-1, 1] as const).map(dir => (
+                <button key={dir} onClick={() => stepPage(dir)}
+                  disabled={dir === -1 ? !pageIndex && !chapterIndex : pageIndex >= pageCount - 1 && chapterIndex >= totalChapters - 1}
+                  aria-label={dir === -1 ? (zh ? '上一页' : 'Previous page') : (zh ? '下一页' : 'Next page')}
+                  className={`absolute inset-y-0 w-12 flex items-center justify-center text-[var(--folio-muted)] hover:text-[var(--folio-accent)] ${dir === -1 ? 'left-0' : 'right-0'}`}>
+                  {dir === -1 ? <ChevronLeft size={19} /> : <ChevronRight size={19} />}
+                </button>
+              ))}
+            </div>
+          ) : vertical ? (
+            <div className="flex-1 min-h-0 flex items-center justify-center px-10">
+              <article ref={scrollContainerRef} className="folio-vertical-rtl"
+                style={{ maxWidth: settings.maxWidth + 240 }} onScroll={handleScroll} onMouseUp={handleTextSelection}>
+                {chapter}
               </article>
             </div>
           ) : (
-            /* Paginated multi-column book mode */
-            <div className="flex-1 relative flex items-center justify-center overflow-hidden px-12 py-8">
-              {/* Left edge click zone */}
-              <button
-                type="button"
-                onClick={() => stepPage(-1)}
-                disabled={pageIndex === 0 && chapterIndex === 0}
-                aria-label={settings.locale === 'zh' ? '上一页' : 'Previous page'}
-                className="group absolute left-0 top-0 bottom-0 w-12 flex items-center justify-center cursor-pointer disabled:opacity-0 z-10 hover:bg-[color-mix(in_srgb,var(--folio-ink)_3%,transparent)] transition-colors"
-              >
-                <ChevronLeft
-                  size={22}
-                  className="text-[var(--folio-faint)] group-hover:text-[var(--folio-ink)] transition-colors"
-                />
-              </button>
-
-              {/* Viewport */}
-              <div
-                ref={paginatedViewportRef}
-                onMouseUp={handleTextSelection}
-                className="w-full h-full folio-paginated-viewport"
-                style={{ maxWidth: `${Math.max(settings.maxWidth + 140, 880)}px` }}
-              >
-                <div
-                  ref={paginatedContentRef}
-                  className="folio-paginated"
-                  style={
-                    {
-                      columnWidth: `${spreadColWidth}px`,
-                      columnGap: '56px',
-                      '--folio-page-gap': '56px',
-                      transform: `translateX(-${pageIndex * pageStepPx}px)`,
-                    } as React.CSSProperties
-                  }
-                >
-                  {activeChapter && (
-                    <div
-                      ref={proseRef}
-                      className={`folio-prose ${fontClassFor(settings.font)}`}
-                      style={
-                        {
-                          '--reader-font-size': `${settings.fontSize}px`,
-                          '--reader-line-height': `${settings.lineHeight}`,
-                          '--reader-para-spacing': `${settings.paragraphSpacing}px`,
-                        } as React.CSSProperties
-                      }
-                    >
-                      <h1 className="!mt-0 !mb-5 font-folio-serif text-[24px] font-semibold leading-[1.3]">
-                        {activeChapter.title}
-                      </h1>
-                      <div dangerouslySetInnerHTML={{ __html: activeChapter.html }} />
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Right edge click zone */}
-              <button
-                type="button"
-                onClick={() => stepPage(1)}
-                disabled={pageIndex >= pageCount - 1 && chapterIndex >= totalChapters - 1}
-                aria-label={settings.locale === 'zh' ? '下一页' : 'Next page'}
-                className="group absolute right-0 top-0 bottom-0 w-12 flex items-center justify-center cursor-pointer disabled:opacity-0 z-10 hover:bg-[color-mix(in_srgb,var(--folio-ink)_3%,transparent)] transition-colors"
-              >
-                <ChevronRight
-                  size={22}
-                  className="text-[var(--folio-faint)] group-hover:text-[var(--folio-ink)] transition-colors"
-                />
-              </button>
+            <div ref={scrollContainerRef} onScroll={handleScroll} onMouseUp={handleTextSelection}
+              className="flex-1 overflow-y-auto px-12 py-12">
+              <article className="mx-auto" style={{ maxWidth: settings.maxWidth }}>{chapter}</article>
             </div>
           )}
         </div>
@@ -1564,7 +787,7 @@ export const ReaderView: React.FC = () => {
                       key={tab.id}
                       type="button"
                       onClick={() => setDrawerTab(tab.id)}
-                      className="h-8 px-2.5 rounded-md text-[12.5px] font-medium cursor-pointer transition-colors"
+                      className="h-8 px-2.5 rounded-sm text-[12px] font-medium cursor-pointer transition-colors"
                       style={{
                         backgroundColor: active ? 'var(--folio-accent-soft)' : 'transparent',
                         color: active ? 'var(--folio-accent)' : 'var(--folio-muted)',
@@ -1578,7 +801,7 @@ export const ReaderView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
-                className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer text-[var(--folio-faint)] hover:text-[var(--folio-ink)] hover:bg-[var(--folio-elevated)]"
+                className="w-7 h-7 rounded-sm flex items-center justify-center cursor-pointer text-[var(--folio-faint)] hover:text-[var(--folio-ink)] hover:bg-[var(--folio-elevated)]"
               >
                 <X size={14} />
               </button>
@@ -1588,14 +811,14 @@ export const ReaderView: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-3">
               {drawerTab === 'toc' && (
                 <div className="flex flex-col gap-0.5">
-                  {loadedContent!.chapters.map((ch) => {
+                  {loadedContent.chapters.map((ch) => {
                     const active = ch.index === chapterIndex;
                     return (
                       <button
                         key={ch.id}
                         type="button"
                         onClick={() => goToChapter(ch.index)}
-                        className="w-full px-3 py-2 rounded-lg text-left flex items-baseline justify-between gap-2 cursor-pointer transition-colors"
+                        className="w-full px-3 py-2 rounded-sm text-left flex items-baseline justify-between gap-2 cursor-pointer transition-colors"
                         style={{
                           backgroundColor: active ? 'var(--folio-accent-soft)' : 'transparent',
                           color: active ? 'var(--folio-accent)' : 'var(--folio-ink-soft)',
@@ -1605,7 +828,7 @@ export const ReaderView: React.FC = () => {
                         <span className="font-folio-serif text-[13px] leading-[1.45] line-clamp-2">
                           {ch.title}
                         </span>
-                        <span className="text-[10.5px] text-[var(--folio-faint)] tabular-nums shrink-0">
+                        <span className="text-[12px] text-[var(--folio-faint)] tabular-nums shrink-0">
                           {ch.wordCount.toLocaleString()}
                         </span>
                       </button>
@@ -1631,7 +854,7 @@ export const ReaderView: React.FC = () => {
                           ? '在全书章节中检索…'
                           : 'Search all chapters…'
                       }
-                      className="w-full h-9 pl-8 pr-8 rounded-lg text-[13px]"
+                      className="w-full h-9 pl-8 pr-8 rounded-sm text-[13px]"
                       style={{
                         backgroundColor: 'var(--folio-elevated)',
                         color: 'var(--folio-ink)',
@@ -1650,7 +873,7 @@ export const ReaderView: React.FC = () => {
                   </div>
 
                   {inBookQuery.trim() && (
-                    <div className="text-[11px] text-[var(--folio-faint)] px-1 tabular-nums">
+                    <div className="text-[12px] text-[var(--folio-faint)] px-1 tabular-nums">
                       {settings.locale === 'zh'
                         ? `找到 ${searchHits.length} 处匹配`
                         : `${searchHits.length} match(es)`}
@@ -1663,15 +886,15 @@ export const ReaderView: React.FC = () => {
                         key={`${hit.chapterIndex}-${i}`}
                         type="button"
                         onClick={() => goToChapter(hit.chapterIndex)}
-                        className="w-full p-2.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
+                        className="w-full p-2.5 rounded-sm text-left cursor-pointer transition-colors hover:bg-[var(--folio-elevated)]"
                         style={{
                           border: '1px solid var(--folio-border)',
                         }}
                       >
-                        <div className="text-[11px] font-medium text-[var(--folio-accent)] truncate mb-1">
+                        <div className="text-[12px] font-medium text-[var(--folio-accent)] truncate mb-1">
                           {hit.chapterTitle}
                         </div>
-                        <p className="font-folio-serif text-[12.5px] leading-[1.6] text-[var(--folio-ink-soft)] line-clamp-3">
+                        <p className="font-folio-serif text-[12px] leading-[1.6] text-[var(--folio-ink-soft)] line-clamp-3">
                           {hit.snippetBefore}
                           <mark
                             className="rounded px-0.5 font-medium"
@@ -1693,14 +916,14 @@ export const ReaderView: React.FC = () => {
               {drawerTab === 'notes' && (
                 <div className="flex flex-col gap-2.5">
                   {bookAnnotations.length === 0 ? (
-                    <div className="py-10 px-3 text-center text-[12.5px] text-[var(--folio-muted)] leading-[1.65]">
+                    <div className="py-10 px-3 text-center text-[12px] text-[var(--folio-muted)] leading-[1.65]">
                       {t(settings.locale, 'noNotesDesc')}
                     </div>
                   ) : (
                     bookAnnotations.map((note: BookAnnotation) => (
                       <div
                         key={note.id}
-                        className={`p-3 rounded-lg border-l-[3px] hl-border-${note.color}`}
+                        className={`p-3 rounded-sm border-l-[3px] hl-border-${note.color}`}
                         style={{
                           backgroundColor: 'var(--folio-elevated)',
                         }}
@@ -1709,11 +932,11 @@ export const ReaderView: React.FC = () => {
                           {note.quote}
                         </blockquote>
                         {note.note && (
-                          <p className="text-[12px] text-[var(--folio-ink-soft)] mt-2 pt-2 leading-[1.55]" style={{ borderTop: '1px dashed var(--folio-border-strong)' }}>
+                          <p className="text-[12px] text-[var(--folio-ink-soft)] mt-2 pt-2 leading-[1.55]" style={{ borderTop: '1px solid var(--folio-border-strong)' }}>
                             {note.note}
                           </p>
                         )}
-                        <div className="flex items-center justify-between mt-2 text-[11px]">
+                        <div className="flex items-center justify-between mt-2 text-[12px]">
                           <button
                             type="button"
                             onClick={() => goToChapter(note.chapterIndex)}
@@ -1740,74 +963,28 @@ export const ReaderView: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Hairline Progress Bar */}
-      <footer
-        className={`h-8 shrink-0 flex items-center justify-between px-5 text-[11px] text-[var(--folio-muted)] relative transition-opacity duration-200 ${
-          zenMode && !zenToolbarVisible ? 'opacity-40' : 'opacity-100'
-        }`}
-        style={{
-          backgroundColor: 'var(--folio-surface)',
-          borderTop: '1px solid var(--folio-border)',
-        }}
-      >
-        {/* Top hairline fill */}
-        <div
-          className="absolute top-0 left-0 h-[2px] transition-all duration-300"
-          style={{
-            width: `${currentPercent}%`,
-            backgroundColor: 'var(--folio-accent)',
-          }}
-        />
-
-        <div className="flex items-center gap-3 min-w-0">
-          {!isPdf ? (
-            <>
-              <button
-                type="button"
-                disabled={chapterIndex <= 0}
-                onClick={() => goToChapter(chapterIndex - 1)}
-                className="inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-35 hover:text-[var(--folio-ink)]"
-              >
-                <ChevronLeft size={13} />
-              </button>
-              <span className="truncate max-w-[260px]">
-                {activeChapter?.title ?? ''}
-              </span>
-              <button
-                type="button"
-                disabled={chapterIndex >= totalChapters - 1}
-                onClick={() => goToChapter(chapterIndex + 1)}
-                className="inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-35 hover:text-[var(--folio-ink)]"
-              >
-                <ChevronRight size={13} />
-              </button>
-            </>
-          ) : (
-            <span>PDF · {activeBook?.title}</span>
-          )}
+      <footer className="relative h-9 shrink-0 group">
+        <div className="h-full flex items-center justify-center gap-6 text-[12px] tabular-nums text-[var(--folio-muted)] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200">
+          {!isPdf && <>
+            <button className="folio-tool" disabled={chapterIndex <= 0} onClick={() => goToChapter(chapterIndex - 1)}>
+              <ChevronLeft size={14} />{zh ? '上一章' : 'Previous chapter'}
+            </button>
+            {layout === 'paginated' && <span>{pageIndex + 1} / {pageCount}</span>}
+            <button className="folio-tool" disabled={chapterIndex >= totalChapters - 1} onClick={() => goToChapter(chapterIndex + 1)}>
+              {zh ? '下一章' : 'Next chapter'}<ChevronRight size={14} />
+            </button>
+          </>}
+          <span>{currentPercent}%</span>
+          {!isPdf && <span>{t(locale, 'remainingEst')} {remainingMinutes} {t(locale, 'minutesUnit')}</span>}
         </div>
-
-        <div className="flex items-center gap-4 tabular-nums shrink-0">
-          {!isPdf && settings.layout === 'paginated' && (
-            <span>
-              {pageIndex + 1} / {pageCount}
-            </span>
-          )}
-          {!isPdf && remainingMinutes > 0 && (
-            <span>
-              {t(settings.locale, 'remainingEst')} {remainingMinutes}{' '}
-              {t(settings.locale, 'minutesUnit')}
-            </span>
-          )}
-          <span className="font-medium text-[var(--folio-ink-soft)]">{currentPercent}%</span>
-        </div>
+        <progress aria-label={t(locale, 'chapterProgress')} className="absolute inset-x-0 bottom-0 h-[2px] w-full" max={100} value={currentPercent} />
       </footer>
 
       {/* Text Selection Floating Highlight Toolbar */}
       {selectionBar && (
         <div
           ref={selectionBarRef}
-          className="fixed z-50 -translate-x-1/2 -translate-y-full rounded-xl p-2 animate-folio-modal-in"
+          className="fixed z-50 -translate-x-1/2 -translate-y-full rounded-sm p-2 animate-folio-modal-in"
           style={{
             left: `${selectionBar.x}px`,
             top: `${selectionBar.y}px`,
@@ -1840,7 +1017,7 @@ export const ReaderView: React.FC = () => {
                     curr ? { ...curr, showNoteInput: true } : null,
                   )
                 }
-                className="h-7 px-2 rounded-md text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+                className="h-7 px-2 rounded-sm text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
               >
                 <MessageSquarePlus size={13} />
                 {t(settings.locale, 'addNote')}
@@ -1849,7 +1026,7 @@ export const ReaderView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleCopySelection()}
-                className="h-7 px-2 rounded-md text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
+                className="h-7 px-2 rounded-sm text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--folio-elevated)] text-[var(--folio-ink-soft)]"
               >
                 <Copy size={13} />
                 {t(settings.locale, 'copyQuote')}
@@ -1899,7 +1076,7 @@ export const ReaderView: React.FC = () => {
                 placeholder={
                   settings.locale === 'zh' ? '记下此刻随想…' : 'Write a margin note…'
                 }
-                className="w-full rounded-lg p-2 text-[12.5px] resize-none"
+                className="w-full rounded-sm p-2 text-[12px] resize-none"
                 style={{
                   backgroundColor: 'var(--folio-elevated)',
                   color: 'var(--folio-ink)',
@@ -1910,7 +1087,7 @@ export const ReaderView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setSelectionBar(null)}
-                  className="h-7 px-2.5 rounded-md text-[12px] cursor-pointer text-[var(--folio-muted)] hover:bg-[var(--folio-elevated)]"
+                  className="h-7 px-2.5 rounded-sm text-[12px] cursor-pointer text-[var(--folio-muted)] hover:bg-[var(--folio-elevated)]"
                 >
                   {t(settings.locale, 'cancel')}
                 </button>
@@ -1919,7 +1096,7 @@ export const ReaderView: React.FC = () => {
                   onClick={() =>
                     void handleSaveHighlight(selectionBar.selectedColor, selectionBar.noteDraft)
                   }
-                  className="h-7 px-3 rounded-md text-[12px] font-medium cursor-pointer"
+                  className="h-7 px-3 rounded-sm text-[12px] font-medium cursor-pointer"
                   style={{
                     backgroundColor: 'var(--folio-accent)',
                     color: 'var(--folio-accent-ink)',

@@ -35,8 +35,11 @@ const AppShell: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        titlebarSearchRef.current?.focus();
-        titlebarSearchRef.current?.select();
+        const input = titlebarSearchRef.current ?? document.getElementById('folio-search');
+        if (input instanceof HTMLInputElement) {
+          input.focus();
+          input.select();
+        }
         return;
       }
 
@@ -126,8 +129,7 @@ const AppShell: React.FC = () => {
         color: 'var(--folio-ink)',
       }}
     >
-      {/* Frameless TitleBar (always visible for window drag & controls) */}
-      <TitleBar searchInputRef={titlebarSearchRef} />
+      {!inReader && <TitleBar searchInputRef={titlebarSearchRef} />}
 
       {/* Workspace body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -155,7 +157,7 @@ const AppShell: React.FC = () => {
           }}
         >
           <div
-            className="max-w-lg w-full rounded-2xl p-12 flex flex-col items-center text-center animate-folio-modal-in"
+            className="max-w-lg w-full rounded-sm p-12 flex flex-col items-center text-center animate-folio-modal-in"
             style={{
               backgroundColor: 'var(--folio-surface)',
               border: '2px dashed var(--folio-accent)',
@@ -163,7 +165,7 @@ const AppShell: React.FC = () => {
             }}
           >
             <div
-              className="w-14 h-14 rounded-2xl flex items-center justify-center mb-4"
+              className="w-14 h-14 rounded-sm flex items-center justify-center mb-4"
               style={{
                 backgroundColor: 'var(--folio-accent-soft)',
                 color: 'var(--folio-accent)',
@@ -190,7 +192,7 @@ const AppShell: React.FC = () => {
           {toasts.map((toast) => (
             <div
               key={toast.id}
-              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-[13px] animate-folio-fade-up"
+              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-sm text-[13px] animate-folio-fade-up"
               style={{
                 backgroundColor: 'var(--folio-surface)',
                 color: 'var(--folio-ink)',
@@ -252,14 +254,14 @@ class AppErrorBoundary extends React.Component<
           }}
         >
           <div
-            className="max-w-md w-full p-8 rounded-2xl text-center"
+            className="max-w-md w-full p-8 rounded-sm text-center"
             style={{
               backgroundColor: 'var(--folio-surface)',
               border: '1px solid var(--folio-border)',
               boxShadow: 'var(--folio-shadow-md)',
             }}
           >
-            <h1 className="font-folio-serif text-[22px] font-semibold">
+            <h1 className="font-folio-serif text-[24px] font-semibold">
               Lumina Folio · 界面遇到异常
             </h1>
             <p className="text-[13px] text-[var(--folio-muted)] mt-2 break-words">
