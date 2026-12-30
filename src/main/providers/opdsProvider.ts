@@ -8,7 +8,31 @@ import type {
   SearchQuery,
 } from '../../shared/types';
 import { pickCoverAccent } from '../../shared/constants';
-import { fetchText, isAllowedExternalUrl } from '../net/httpClient';
+import {
+  fillOpdsTemplate, hasOpdsTemplate, isAllowedSourceTemplate, isPublicSourceUrl, resolveSourceTemplate,
+} from '../../shared/customSourceParser';
+import { fetchText } from '../net/httpClient';
+
+export { fillOpdsTemplate, hasOpdsTemplate };
+
+type FeedNode = Record<string, unknown>;
+
+interface Section {
+  title: string;
+  href: string;
+}
+
+interface Catalog {
+  version: '1.2' | '2.0';
+  title?: string;
+  books: BookRecord[];
+  navigation: Section[];
+  searchHref?: string;
+  next?: string;
+  alternate?: string;
+  indirect: Map<BookRecord, string>;
+}
+
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -17,13 +41,6 @@ const xmlParser = new XMLParser({
   parseTagValue: false,
   isArray: (name) => ['entry', 'link', 'author', 'category', 'contributor'].includes(name),
 });
-
-interface FetchedDoc {
-  url: string;
-  body: string;
-  contentType: string;
-  status: number;
-}
 
 function asArray<T>(value: T | T[] | undefined | null): T[] {
   if (value == null) return [];
@@ -41,8 +58,12 @@ function textOf(value: unknown): string {
     if ('#text' in rec) return textOf(rec['#text']);
     if ('name' in rec) return textOf(rec.name);
     if ('value' in rec) return textOf(rec.value);
-    const localized = Object.values(rec).map(textOf).filter(Boolean);
-    if (localized.length) return localized[0];
+    // 空的 <content type="text"/> 只有 XML 属性，不能把属性值当成作者。
+    for (const [key, child] of Object.entries(rec)) {
+      if (key.startsWith('@_')) continue;
+      const localized = textOf(child);
+      if (localized) return localized;
+    }
   }
   return '';
 }
@@ -79,10 +100,23 @@ function resolveUrl(href: string, baseUrl: string): string | undefined {
   if (!raw || raw.startsWith('data:') || raw.startsWith('javascript:')) return undefined;
   try {
     const resolved = new URL(raw, baseUrl).href;
-    return isAllowedExternalUrl(resolved) ? resolved : undefined;
+    return isPublicSourceUrl(resolved) ? resolved : undefined;
   } catch {
     return undefined;
   }
+}
+
+// 详情页也经过这两个解析器，合并版本时只会拿到桌面端允许的下载地址。
+function addFormat(formats: BookFormats, format: keyof BookFormats, resolved: string, baseUrl: string) {
+  if (formats[format]) return;
+  const url = new URL(resolved);
+  if (url.port || url.username || url.password) return;
+  if (url.protocol === 'http:') {
+    const base = new URL(baseUrl);
+    if (base.protocol !== 'https:' || base.port || base.hostname !== url.hostname) return;
+    url.protocol = 'https:';
+  }
+  if (url.protocol === 'https:') formats[format] = url.href;
 }
 
 function attr(node: Record<string, unknown> | undefined, name: string): string {
@@ -106,7 +140,7 @@ function isCoverRel(rel: string, type: string): boolean {
     r.includes('http://opds-spec.org/image') ||
     r.includes('image/thumbnail') ||
     r.split(/\s+/).includes('cover') ||
-    (t.startsWith('image/') && (r.includes('image') || r.includes('thumbnail')))
+    t.startsWith('image/')
   );
 }
 
@@ -140,43 +174,79 @@ function languageFromXml(entry: Record<string, unknown>): string {
   return collapse(textOf(entry.language ?? entry['dc:language'])) || 'und';
 }
 
-function looksLikeNavigation(entry: Record<string, unknown>, formats: BookFormats, authors: string[]): boolean {
-  if (Object.keys(formats).length || authors.length) return false;
-  const links = asArray(entry.link as Record<string, unknown> | Record<string, unknown>[] | undefined);
-  if (!links.length) return false;
-  return links.every((link) => {
-    const rel = attr(link, 'rel').toLowerCase();
-    const type = attr(link, 'type').toLowerCase();
-    return (
-      rel.includes('subsection') ||
-      rel.includes('collection') ||
-      rel.includes('start') ||
-      type.includes('opds-catalog') ||
-      type.includes('atom+xml')
-    );
-  });
+function nodes(value: unknown): FeedNode[] {
+  return asArray(value).filter((item): item is FeedNode => !!item && typeof item === 'object');
+}
+
+function hasRel(link: FeedNode, rel: string): boolean {
+  return relList(link.rel ?? link['@_rel']).some((value) => value.toLowerCase() === rel);
+}
+
+function addSection(catalog: Catalog, link: FeedNode, base: string, title = attr(link, 'title'), canonical?: string) {
+  const href = canonical ?? resolveUrl(attr(link, 'href'), base);
+  if (href && !isCoverRel(attr(link, 'rel'), attr(link, 'type'))) catalog.navigation.push({ title, href });
+}
+
+// 重定向后的目录有时仍返回相对链接。仅在两级标识都确认同一主机且路径、参数一致时使用正式地址。
+function canonicalSection(feed: FeedNode, entry: FeedNode, link: FeedNode, base: string): string | undefined {
+  const href = attr(link, 'href');
+  const id = textOf(entry.id);
+  const feedId = textOf(feed.id);
+  if (!/^\/[^/]/.test(href) || !id.startsWith('https://') || !isPublicSourceUrl(id) || !isPublicSourceUrl(feedId)) return;
+  const origin = new URL(id);
+  const root = new URL(feedId);
+  if (root.host === origin.host && root.pathname === new URL(base).pathname && resolveUrl(href, id) === id) return id;
+}
+
+function readFeedLinks(catalog: Catalog, links: FeedNode[], base: string) {
+  for (const link of links) {
+    const href = attr(link, 'href');
+    if (hasRel(link, 'search')) catalog.searchHref ||= href;
+    if (hasRel(link, 'next')) catalog.next ??= resolveUrl(href, base);
+    if (hasRel(link, 'subsection')) addSection(catalog, link, base);
+    if (hasRel(link, 'alternate') && /html/i.test(attr(link, 'type'))) {
+      catalog.alternate ??= resolveUrl(href, base);
+    }
+  }
+}
+
+function isIndirectBook(entry: FeedNode, link: FeedNode, authors: string[]): boolean {
+  if (authors.length) return true;
+  const content = textOf(entry.content).trim();
+  // 无作者的目录链接默认是导航。Gutenberg 等用 subsection 指向单书，并把作者放在 content 里。
+  const href = attr(link, 'href');
+  const bookPath = /(?:^|\/)(?:(?:e?books?|publications?)\/[^/?#]+|\d+\.(?:opds|xml))$/i;
+  const type = attr(entry.content as FeedNode, 'type');
+  return hasRel(link, 'subsection') && bookPath.test(href) &&
+    content.length > 0 && content.length <= 80 && !/[\r\n]|[.。]$/.test(content) &&
+    (!type || type === 'text') && !/[.。]$/.test(textOf(entry.summary).trim());
 }
 
 export function parseOpds12Xml(xml: string, baseUrl: string, feedName?: string): BookRecord[] {
-  if (!xml || !xml.trim()) return [];
-  let parsed: { feed?: Record<string, unknown> };
   try {
-    parsed = xmlParser.parse(xml) as { feed?: Record<string, unknown> };
+    return parseXmlCatalog(xml, baseUrl, feedName).books;
   } catch {
     return [];
   }
-  const feed = parsed.feed ?? (parsed as unknown as Record<string, unknown>);
-  const books: BookRecord[] = [];
-  for (const raw of asArray(feed?.entry as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-    if (!raw || typeof raw !== 'object') continue;
-    const entry = raw as Record<string, unknown>;
+}
+
+function parseXmlCatalog(xml: string, baseUrl: string, feedName?: string): Catalog {
+  const parsed = xmlParser.parse(xml) as { feed?: FeedNode; entry?: FeedNode[] };
+  if (parsed.feed == null && !parsed.entry) throw new Error('无法识别的 OPDS 目录格式');
+  const feed: FeedNode = parsed.feed ?? parsed;
+  const catalog: Catalog = {
+    version: '1.2', title: collapse(textOf(feed.title)) || undefined,
+    books: [], navigation: [], indirect: new Map(),
+  };
+  readFeedLinks(catalog, nodes(feed.link), baseUrl);
+  for (const entry of nodes(feed.entry)) {
     const title = collapse(textOf(entry.title));
     const entryId = collapse(textOf(entry.id)) || title;
     if (!title || !entryId) continue;
     const authors = authorsFromXml(entry);
     const summary = stripHtml(textOf(entry.summary) || textOf(entry.content));
     const published = textOf(entry.published) || textOf(entry.updated) || textOf(entry.issued);
-    const links = asArray(entry.link as Record<string, unknown> | Record<string, unknown>[] | undefined);
+    const links = nodes(entry.link);
     const formats: BookFormats = {};
     let coverUrl: string | undefined;
     let attributionUrl = resolveUrl(entryId, baseUrl) || baseUrl;
@@ -192,13 +262,31 @@ export function parseOpds12Xml(xml: string, baseUrl: string, feedName?: string):
       }
       const format = mimeFormat(type, resolved);
       if (format && (isAcquisitionRel(rel) || (!rel && format !== 'html'))) {
-        if (!formats[format]) formats[format] = resolved;
+        addFormat(formats, format, resolved, baseUrl);
       }
     }
-    if (looksLikeNavigation(entry, formats, authors)) continue;
+    let subsectionHref: string | undefined;
+    const functional = links.filter(link => {
+      const rel = attr(link, 'rel');
+      const type = attr(link, 'type');
+      return !isCoverRel(rel, type) && !isAcquisitionRel(rel) && !mimeFormat(type, attr(link, 'href'));
+    });
+    const repeatsTitle = collapse(textOf(entry.content)).toLowerCase() === title.toLowerCase();
+    const catalogLinks = functional.every(link =>
+      hasRel(link, 'subsection') || hasRel(link, 'collection') || hasRel(link, 'start') ||
+      /opds-catalog|atom\+xml/i.test(attr(link, 'type')));
+    if (!Object.keys(formats).length && functional.length && (repeatsTitle || catalogLinks)) {
+      const subsection = functional.find(link => hasRel(link, 'subsection')) ?? functional[0];
+      if (repeatsTitle || !isIndirectBook(entry, subsection, authors)) {
+        for (const link of functional) addSection(catalog, link, baseUrl, title, canonicalSection(feed, entry, link, baseUrl));
+        continue;
+      }
+      subsectionHref = resolveUrl(attr(subsection, 'href'), baseUrl);
+      if (!authors.length) authors.push(collapse(textOf(entry.content)));
+    }
     const readable = Boolean(formats.epub || formats.pdf || formats.html || formats.txt);
     const sourceId = entryId;
-    books.push({
+    const book: BookRecord = {
       id: 'opds:' + sourceId,
       source: 'opds',
       sourceId,
@@ -206,14 +294,16 @@ export function parseOpds12Xml(xml: string, baseUrl: string, feedName?: string):
       authors,
       language: languageFromXml(entry).toLowerCase(),
       publishYear: yearOf(published),
-      description: summary || undefined,
+      description: summary && !authors.includes(summary) ? summary : undefined,
       coverUrl,
       coverAccent: pickCoverAccent(sourceId),
       formats,
       copyright: copyrightFor(readable, attributionUrl, feedName),
-    });
+    };
+    catalog.books.push(book);
+    if (subsectionHref) catalog.indirect.set(book, subsectionHref);
   }
-  return books;
+  return catalog;
 }
 
 function namesFromUnknown(value: unknown): string[] {
@@ -239,7 +329,7 @@ function languageFromUnknown(value: unknown): string {
 function collectPublications(data: unknown): Record<string, unknown>[] {
   if (!data || typeof data !== 'object') return [];
   const root = data as Record<string, unknown>;
-  const pubs = asArray(root.publications as Record<string, unknown> | Record<string, unknown>[] | undefined);
+  const pubs = nodes(root.publications);
   for (const group of asArray(root.groups as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
     pubs.push(...asArray(group?.publications as Record<string, unknown> | Record<string, unknown>[] | undefined));
   }
@@ -292,7 +382,7 @@ export function parseOpds20Json(data: unknown, baseUrl: string, feedName?: strin
       }
       const format = mimeFormat(type, resolved);
       if (format && (isAcquisitionRel(rels) || format !== 'html' || rels.toLowerCase().includes('acquisition'))) {
-        if (!formats[format]) formats[format] = resolved;
+        addFormat(formats, format, resolved, baseUrl);
       }
     }
     if (htmlSelfUrl && (!/^https?:\/\//i.test(attributionUrl) || attributionUrl === baseUrl)) {
@@ -317,60 +407,6 @@ export function parseOpds20Json(data: unknown, baseUrl: string, feedName?: strin
   return books;
 }
 
-function detectVersion(contentType: string, body: string): '1.2' | '2.0' | undefined {
-  const type = contentType.toLowerCase();
-  const trimmed = body.trim();
-  if (type.includes('json') || type.includes('opds+json') || trimmed.startsWith('{')) return '2.0';
-  if (type.includes('xml') || type.includes('atom') || trimmed.startsWith('<')) return '1.2';
-  return undefined;
-}
-
-function feedTitle12(xml: string): string | undefined {
-  try {
-    const parsed = xmlParser.parse(xml) as { feed?: { title?: unknown } };
-    const title = collapse(textOf(parsed.feed?.title));
-    return title || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function feedTitle20(data: unknown): string | undefined {
-  if (!data || typeof data !== 'object') return undefined;
-  const metadata = (data as { metadata?: { title?: unknown } }).metadata;
-  const title = collapse(textOf(metadata?.title));
-  return title || undefined;
-}
-
-function fillTemplate(template: string, query: string): string {
-  const encoded = encodeURIComponent(query);
-  return template
-    .replace(/%7BsearchTerms%7D/gi, encoded)
-    .replace(/\{searchTerms\}/gi, encoded)
-    .replace(/%7Bquery%7D/gi, encoded)
-    .replace(/\{query\}/gi, encoded)
-    .replace(/%7B\?query(?:,[^}%]*)?%7D/gi, query ? '?query=' + encoded : '')
-    .replace(/\{\?query(?:,[^}]*)?\}/gi, query ? '?query=' + encoded : '')
-    .replace(/%7B&query(?:,[^}%]*)?%7D/gi, query ? '&query=' + encoded : '')
-    .replace(/\{&query(?:,[^}]*)?\}/gi, query ? '&query=' + encoded : '');
-}
-
-function extractSearchHref12(xml: string, baseUrl: string): string | undefined {
-  try {
-    const parsed = xmlParser.parse(xml) as { feed?: { link?: unknown } };
-    for (const link of asArray(parsed.feed?.link as Record<string, unknown> | Record<string, unknown>[] | undefined)) {
-      const rel = attr(link, 'rel').toLowerCase();
-      if (!rel.split(/\s+/).includes('search')) continue;
-      const href = attr(link, 'href');
-      const resolved = href ? resolveUrl(href, baseUrl) ?? (href.includes('{') ? new URL(href, baseUrl).href : undefined) : undefined;
-      if (resolved || href) return resolved || href;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
 function extractOpenSearchTemplate(xml: string): string | undefined {
   try {
     const parsed = xmlParser.parse(xml) as { OpenSearchDescription?: { Url?: unknown }; Url?: unknown };
@@ -390,23 +426,46 @@ function extractOpenSearchTemplate(xml: string): string | undefined {
   }
 }
 
-function extractSearchHref20(data: unknown): string | undefined {
-  if (!data || typeof data !== 'object') return undefined;
-  const links = asArray((data as { links?: unknown }).links as Record<string, unknown> | Record<string, unknown>[] | undefined);
-  for (const link of links) {
-    const rels = relList(link.rel).map((item) => item.toLowerCase());
-    if (!rels.includes('search')) continue;
-    const href = textOf(link.href);
-    if (href) return href;
+function parseCatalog(body: string, url: string, feedName?: string): Catalog {
+  if (!body.trimStart().startsWith('{')) return parseXmlCatalog(body, url, feedName);
+  const data = JSON.parse(body) as FeedNode;
+  if (![data.publications, data.navigation, data.groups].some(Array.isArray)) {
+    throw new Error('无法识别的 OPDS 目录格式');
   }
-  return undefined;
+  const catalog: Catalog = {
+    version: '2.0', title: collapse(textOf((data.metadata as FeedNode)?.title)) || undefined,
+    books: parseOpds20Json(data, url, feedName), navigation: [], indirect: new Map(),
+  };
+  readFeedLinks(catalog, nodes(data.links), url);
+  for (const link of nodes(data.navigation)) addSection(catalog, link, url);
+  for (const group of nodes(data.groups)) {
+    const title = textOf((group.metadata as FeedNode)?.title);
+    for (const link of nodes(group.links)) {
+      if ((!relList(link.rel).length || hasRel(link, 'self') || hasRel(link, 'subsection')) &&
+          /opds|json/i.test(textOf(link.type))) {
+        addSection(catalog, link, url, textOf(link.title) || title);
+      }
+    }
+  }
+  return catalog;
 }
 
 function matchesQuery(book: BookRecord, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  if (book.title.toLowerCase().includes(q)) return true;
-  return book.authors.some((author) => author.toLowerCase().includes(q));
+  const text = [book.title, ...book.authors].join(' ').toLowerCase();
+  return query.toLowerCase().split(/\s+/).every(token => text.includes(token));
+}
+
+function priority(section: Section): number {
+  const url = new URL(section.href);
+  const value = section.title + ' ' + url.pathname + url.search;
+  if (/random|author|subject|shelf|category|language|login|sign|account|随机|作者|分类|登录/i.test(value)) return -1;
+  return /popular|most downloaded|downloads|hot|featured|recently|latest|new|catalog|all books|热门|流行|最新|推荐|全部/i.test(value) ? 1 : 0;
+}
+
+// 每批最多六项，后三项复用前三项的并发位置。
+function schedule<T>(jobs: Promise<T>[], task: () => Promise<T>) {
+  const previous = jobs[jobs.length - 3] ?? Promise.resolve();
+  jobs.push(previous.then(task));
 }
 
 function tagOpdsRecords(books: BookRecord[], feed: CustomOpdsFeed): BookRecord[] {
@@ -422,37 +481,30 @@ function tagOpdsRecords(books: BookRecord[], feed: CustomOpdsFeed): BookRecord[]
   });
 }
 
-function allowedOpdsUrl(url: string): boolean {
-  return isAllowedExternalUrl(url.replace(/\{[^}]+\}/g, 'x'));
-}
-
-async function fetchOpds(url: string, signal?: AbortSignal, timeoutMs = 12000): Promise<FetchedDoc> {
-  if (!allowedOpdsUrl(url)) throw new Error('无效网址');
-  const body = await fetchText(url, {
+async function fetchOpds(url: string, signal?: AbortSignal, timeoutMs = 12000): Promise<string> {
+  if (!isPublicSourceUrl(url)) throw new Error('无效网址');
+  return fetchText(url, {
     signal,
     timeoutMs,
     headers: {
       Accept: 'application/opds+json, application/opds-publication+json, application/atom+xml, application/xml, text/xml, application/json, */*',
     },
   });
-  return {
-    url,
-    body,
-    contentType: '',
-    status: 200,
-  };
 }
 
-function parseFetched(doc: FetchedDoc, feedName?: string): { version: '1.2' | '2.0'; books: BookRecord[]; title?: string; json?: unknown } {
-  const version = detectVersion(doc.contentType, doc.body);
-  if (version === '2.0') {
-    const json = JSON.parse(doc.body) as unknown;
-    return { version, books: parseOpds20Json(json, doc.url, feedName), title: feedTitle20(json), json };
+function mergeDetails(book: BookRecord, details: Catalog, feedName: string) {
+  // 单书目录可能按版本分条，且只在目录顶层提供 HTML 主页。
+  const editions = details.books.filter(item =>
+    item.sourceId === book.sourceId || item.title.toLowerCase() === book.title.toLowerCase());
+  if (!editions.length && details.books.length === 1) editions.push(details.books[0]);
+  for (const edition of editions) {
+    book.formats = { ...edition.formats, ...book.formats };
+    book.coverUrl ??= edition.coverUrl;
   }
-  if (version === '1.2') {
-    return { version, books: parseOpds12Xml(doc.body, doc.url, feedName), title: feedTitle12(doc.body) };
+  if (editions.length) {
+    const attribution = details.alternate ?? editions[0].copyright.attributionUrl;
+    book.copyright = copyrightFor(!!Object.keys(book.formats).length, attribution, feedName);
   }
-  throw new Error('无法识别的 OPDS 目录格式');
 }
 
 export async function searchOpdsFeed(
@@ -461,90 +513,119 @@ export async function searchOpdsFeed(
   signal?: AbortSignal,
 ): Promise<BookRecord[]> {
   const rawUrl = feed.url?.trim() ?? '';
-  if (!allowedOpdsUrl(rawUrl)) throw new Error('无效网址');
+  if (!isAllowedSourceTemplate(rawUrl)) throw new Error('无效网址');
   const q = query.query?.trim() ?? '';
   const timeoutMs = query.timeoutMs ?? 12000;
+  // 联邦搜索先开始计时，给已收集的结果留出解析和返回时间。
+  const safetyMargin = Math.max(400, Math.round(timeoutMs * 0.15));
+  const effectiveBudget = Math.max(300, Math.min(timeoutMs - safetyMargin, 18000));
+  const deadline = Date.now() + effectiveBudget;
+  const timer = AbortSignal.timeout(effectiveBudget);
+  const combined = signal ? AbortSignal.any([signal, timer]) : timer;
+  const remainingBudget = () => deadline - Date.now();
   const limit = query.limitPerSource ?? 20;
-  let target = rawUrl.includes('{') ? fillTemplate(rawUrl, q) : rawUrl;
-  if (!isAllowedExternalUrl(target)) throw new Error('无效网址');
+  const direct = hasOpdsTemplate(rawUrl);
+  const target = fillOpdsTemplate(rawUrl, q);
+  const root = parseCatalog(await fetchOpds(target, combined, effectiveBudget), target, feed.name);
+  const visitedUrls = new Set<string>([new URL(target).href.split('#')[0]]);
 
-  let doc = await fetchOpds(target, signal, timeoutMs);
-  let parsed = parseFetched(doc, feed.name);
-  let usedSearch = rawUrl.includes('{');
+  // 分页、分区和详情共用剩余时间，任一请求失败都保留已取得的书目。
+  async function follow<T>(url: string | undefined, parse: (body: string, url: string) => T, capMs = 4500) {
+    const left = remainingBudget();
+    if (!url || left < 450 || combined.aborted || !isPublicSourceUrl(url)) return;
+    const key = new URL(url).href.split('#')[0];
+    if (visitedUrls.has(key)) return;
+    visitedUrls.add(key);
+    try {
+      const body = await fetchOpds(url, combined, Math.min(left, capMs));
+      return parse(body, url);
+    } catch {
+      return undefined;
+    }
+  }
+  const parse = (body: string, url: string) => parseCatalog(body, url, feed.name);
 
-  if (q && !usedSearch) {
-    if (parsed.version === '1.2') {
-      const searchHref = extractSearchHref12(doc.body, doc.url);
-      if (searchHref) {
-        let searchUrl = searchHref;
-        if (!/\{searchTerms\}|\{query\}|\{\?query/i.test(searchHref)) {
-          const resolved = resolveUrl(searchHref, doc.url);
-          if (resolved) {
-            try {
-              const desc = await fetchOpds(resolved, signal, timeoutMs);
-              const template = extractOpenSearchTemplate(desc.body);
-              if (template) searchUrl = template;
-            } catch {
-              // Keep the original search href when the OpenSearch descriptor cannot be fetched.
-            }
-          }
-        }
-        const filled = fillTemplate(searchUrl, q);
-        const absolute = resolveUrl(filled, doc.url) ?? filled;
-        if (isAllowedExternalUrl(absolute)) {
-          try {
-            const searched = await fetchOpds(absolute, signal, timeoutMs);
-            doc = searched;
-            parsed = parseFetched(doc, feed.name);
-            usedSearch = true;
-          } catch {
-            // Fall back to filtering the original feed when search fails.
-          }
-        }
-      }
-    } else if (parsed.json) {
-      const searchHref = extractSearchHref20(parsed.json);
-      if (searchHref) {
-        const filled = fillTemplate(searchHref, q);
-        let absolute = filled;
-        try {
-          absolute = new URL(filled, doc.url).href;
-        } catch {
-          absolute = filled;
-        }
-        if (isAllowedExternalUrl(absolute)) {
-          try {
-            const searched = await fetchOpds(absolute, signal, timeoutMs);
-            doc = searched;
-            parsed = parseFetched(doc, feed.name);
-            usedSearch = true;
-          } catch {
-            // Fall back to filtering the original feed when search fails.
-          }
-        }
+  async function remoteSearch(href: string): Promise<Catalog | undefined> {
+    let template = resolveSourceTemplate(href, target);
+    if (!template || !isAllowedSourceTemplate(template)) return;
+    if (!hasOpdsTemplate(template)) {
+      // 描述文件只读取一次；缺少有效模板时不能把描述文件本身当搜索结果。
+      template = await follow(template, (xml, base) => {
+        const raw = extractOpenSearchTemplate(xml);
+        return raw ? resolveSourceTemplate(raw, base) : undefined;
+      }, 3000);
+      if (!template || !isAllowedSourceTemplate(template)) return;
+    }
+    return follow(fillOpdsTemplate(template, q), parse, Math.max(4500, remainingBudget()));
+  }
+
+  const searched = q && !direct && root.searchHref ? await remoteSearch(root.searchHref) : undefined;
+  const remote = searched && (searched.books.length || !searched.navigation.length) ? searched : undefined;
+  const local = !direct && !remote;
+  const seen = new Set<string>();
+  const matches: BookRecord[] = [];
+  const hydration: Promise<void>[] = [];
+  function collect(page: Catalog) {
+    for (const book of page.books) {
+      if (seen.size >= 100 || matches.length >= limit) break;
+      const key = book.sourceId || book.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (local && q && !matchesQuery(book, q)) continue;
+      matches.push(book);
+      const href = page.indirect.get(book);
+      if (href && hydration.length < 6) {
+        schedule(hydration, async () => {
+          const details = await follow(href, parse, Math.max(4500, remainingBudget()));
+          if (details) mergeDetails(book, details, feed.name);
+        });
       }
     }
   }
 
-  let books = parsed.books;
-  if (q && !usedSearch) books = books.filter((book) => matchesQuery(book, q));
-  return tagOpdsRecords(books, feed).slice(0, limit);
+  collect(remote ?? root);
+  if (local) {
+    let next = root.next;
+    for (let page = 2; next && page <= 5 && seen.size < 100 && matches.length < limit; page++) {
+      if (q && matches.length && (matches.length >= Math.min(limit, 5) ||
+          remainingBudget() < Math.max(2500, effectiveBudget * 0.5))) break;
+      const more = await follow(next, parse, 3500);
+      if (!more) break;
+      collect(more);
+      next = more.next;
+    }
+    if (root.navigation.length && !root.books.some(book => book.copyright.readableInApp) &&
+        matches.length < limit && seen.size < 100) {
+      const sections = new Set<string>();
+      for (const section of root.navigation.sort((a, b) => priority(b) - priority(a))) {
+        const url = section.href.split('#')[0];
+        if (!visitedUrls.has(url)) sections.add(url);
+        if (sections.size >= 6) break;
+      }
+      const pages: Promise<Catalog | undefined>[] = [];
+      for (const url of sections) schedule(pages, () => follow(url, parse, Math.max(4500, remainingBudget())));
+      for (const job of pages) {
+        const page = await job;
+        if (page) collect(page);
+      }
+    }
+  }
+
+  await Promise.all(hydration);
+  if (!matches.length) signal?.throwIfAborted();
+  return tagOpdsRecords(matches, feed);
 }
 
 export async function testOpdsFeed(url: string, signal?: AbortSignal): Promise<OpdsTestResult> {
   const trimmed = url?.trim() ?? '';
-  if (!/^https?:\/\//i.test(trimmed) || !allowedOpdsUrl(trimmed)) {
+  if (!isAllowedSourceTemplate(trimmed)) {
     return { ok: false, latencyMs: 0, error: '无效网址：仅支持 http(s) OPDS 地址' };
   }
   const started = Date.now();
   try {
-    const target = trimmed.includes('{') ? fillTemplate(trimmed, 'test') : trimmed;
-    if (!isAllowedExternalUrl(target)) {
-      return { ok: false, latencyMs: 0, error: '无效网址：仅支持 http(s) OPDS 地址' };
-    }
-    const doc = await fetchOpds(target, signal);
+    const target = fillOpdsTemplate(trimmed, 'test');
+    const parsed = parseCatalog(await fetchOpds(target, signal), target);
     const latencyMs = Date.now() - started;
-    const parsed = parseFetched(doc);
     return {
       ok: true,
       version: parsed.version,

@@ -49,26 +49,95 @@ function trimStr(value: unknown): string {
   return asString(value).trim();
 }
 
-function hasCredentials(raw: string): boolean {
+// URL 解析器可能只转义路径中的大括号。只解码表达式内部，保留原始参数的编码。
+const OPDS_EXPRESSION = /(?:\{|%7B)([?&]|%3F|%26)?([\w.:-]+(?:\?|%3F)?(?:(?:,|%2C)[\w.:-]+(?:\?|%3F)?)*)(?:\}|%7D)/gi;
+const BRACE = /[{}]|%7[bd]/i;
+
+function searchVariable(names: string, operator?: string): string | undefined {
+  const variables = decodeURIComponent(names).replaceAll('?', '').split(',');
+  if (!operator && variables.length > 1) return;
+  return variables.find(name => /^(query|searchTerms)$/i.test(name));
+}
+
+export function hasOpdsTemplate(url: string): boolean {
+  for (const [, operator, names] of url.matchAll(OPDS_EXPRESSION)) {
+    if (searchVariable(names, operator)) return true;
+  }
+  return false;
+}
+
+function expandOpdsParameters(template: string, withQuery: boolean): string {
+  let hasExtra = false;
+  const expanded = template.replace(OPDS_EXPRESSION, (token, op: string, names: string) => {
+    const name = searchVariable(names, op);
+    if (name) {
+      if (!op) return '{query}';
+      return withQuery ? decodeURIComponent(op) + name + '={query}' : '';
+    }
+    if (!op && /^(startPage|startIndex)(?:\?|%3F)?$/i.test(names)) return '1';
+    if (!op && /^count(?:\?|%3F)?$/i.test(names)) return '20';
+    hasExtra = true;
+    return token;
+  });
+  // 仅实际搜索模板允许省略额外的查询参数，未知的路径占位符仍然无效。
+  if (!hasExtra || !hasOpdsTemplate(template)) return expanded;
+  const omitExtra = (token: string) => token === '{query}' ? token : '';
+  const hash = expanded.indexOf('#');
+  const fragment = hash < 0 ? '' : expanded.slice(hash).replace(OPDS_EXPRESSION, omitExtra);
+  const address = hash < 0 ? expanded : expanded.slice(0, hash);
+  const start = address.indexOf('?');
+  if (start < 0) return address + fragment;
+  const params = address.slice(start + 1).split('&').map(param => {
+    const value = param.replace(OPDS_EXPRESSION, omitExtra);
+    return value !== param && value.endsWith('=') ? '' : value;
+  }).filter(Boolean);
+  return address.slice(0, start) + (params.length ? '?' + params.join('&') : '') + fragment;
+}
+
+export function fillOpdsTemplate(template: string, query: string): string {
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(template)?.[1];
+  if (!authority || BRACE.test(authority)) throw new Error('无效网址');
+  // 最后才插入搜索词，避免把用户输入的大括号当成模板再次展开。
+  const expanded = expandOpdsParameters(template, !!query);
+  if (BRACE.test(expanded.replaceAll('{query}', ''))) throw new Error('无效网址');
+  const target = expanded.replaceAll('{query}', encodeURIComponent(query));
+  if (!isPublicSourceUrl(target)) throw new Error('无效网址');
+  return target;
+}
+
+/** URL 会先把十进制、十六进制等非标准 IP 写法转成标准地址。 */
+export function isPublicSourceUrl(url: string): boolean {
+  if (!isAllowedExternalUrl(url)) return false;
+  const host = new URL(url).hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host || BRACE.test(host) || /(^|\.)(localhost|local|internal)$/.test(host)) return false;
+  if (host.startsWith('[')) {
+    // 仅允许全球单播 IPv6，排除回环、内网、链路本地和 IPv4 映射地址。
+    return /^\[[23][0-9a-f]{3}:/.test(host);
+  }
+  if (!host.includes('.')) return false;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return true;
+  return !/^(?:0|10|127|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host);
+}
+
+/** 只允许在路径、查询参数和片段中使用模板。 */
+export function isAllowedSourceTemplate(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
   try {
-    const parsed = new URL(raw);
-    return Boolean(parsed.username || parsed.password);
+    fillOpdsTemplate(raw, 'test');
+    return true;
   } catch {
-    return /:\/\/[^/\s]*@/.test(raw);
+    return false;
   }
 }
 
-function isSafeHttpUrl(raw: string): boolean {
-  return isAllowedExternalUrl(raw) && !hasCredentials(raw);
-}
-
-function substitutePlaceholders(url: string): string {
-  return url.replace(PLACEHOLDER_RE, 'test');
-}
-
-function resolveAgainst(url: string, baseUrl: string): string | undefined {
+/** 相对链接先在不替换变量的情况下解析，防止模板改变协议或主机。 */
+export function resolveSourceTemplate(template: string, baseUrl: string): string | undefined {
+  if (/[\x00-\x20\\]/.test(template) || !isPublicSourceUrl(baseUrl)) return;
+  const scheme = /^([^/?#]*):/.exec(template)?.[1];
+  if (scheme && BRACE.test(scheme)) return;
   try {
-    return new URL(url, baseUrl).href;
+    const resolved = new URL(template, baseUrl).href;
+    return isPublicSourceUrl(resolved) ? resolved : undefined;
   } catch {
     return undefined;
   }
@@ -353,7 +422,7 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
   if (!name || name.length > 80 || name.includes('\0')) return { ok: false, error: '规则名称无效' };
 
   const baseUrl = trimStr(normalized.baseUrl);
-  if (!isSafeHttpUrl(baseUrl)) return { ok: false, error: '规则 baseUrl 必须是不含凭据的 http(s) 地址' };
+  if (!isPublicSourceUrl(baseUrl)) return { ok: false, error: '规则 baseUrl 必须是不含凭据的公网 http(s) 地址' };
 
   let group: string | undefined;
   if (normalized.group != null && normalized.group !== '') {
@@ -369,10 +438,9 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
   const searchRaw = isPlainObject(normalized.search) ? normalized.search : {};
   const searchUrl = trimStr(searchRaw.url);
   if (!searchUrl) return { ok: false, error: '缺少 search.url' };
-  const substituted = substitutePlaceholders(searchUrl);
-  const resolvedSearch = resolveAgainst(substituted, baseUrl);
-  if (!resolvedSearch || !isSafeHttpUrl(resolvedSearch)) {
-    return { ok: false, error: 'search.url 必须是不含凭据的 http(s) 地址' };
+  const template = resolveSourceTemplate(searchUrl, baseUrl);
+  if (!template || !resolveSourceTemplate(searchUrl.replace(PLACEHOLDER_RE, 'test'), baseUrl)) {
+    return { ok: false, error: 'search.url 必须使用固定的公网 http(s) 主机且不含凭据' };
   }
 
   let method: 'GET' | 'POST' | undefined;
@@ -508,7 +576,7 @@ function hostnameOf(url: string): string {
 
 function makeOpdsFeed(url: string, name: string, defaultGroup?: string, extra?: Partial<CustomOpdsFeed>): CustomOpdsFeed | { error: string } {
   const trimmed = url.trim();
-  if (!isSafeHttpUrl(trimmed.replace(/\{[^}]+\}/g, 'test'))) {
+  if (!isAllowedSourceTemplate(trimmed)) {
     return { error: 'OPDS 地址必须是不含凭据的 http(s) 地址' };
   }
   const feedName = (name || hostnameOf(trimmed)).trim().slice(0, 80);
@@ -528,9 +596,7 @@ function makeOpdsFeed(url: string, name: string, defaultGroup?: string, extra?: 
 
 function looksLikeOpdsJson(data: unknown): boolean {
   if (!isPlainObject(data)) return false;
-  if (isPlainObject(data.metadata) && Array.isArray(data.publications)) return true;
-  if (Array.isArray(data.publications) || Array.isArray(data.groups)) return true;
-  return false;
+  return Array.isArray(data.publications) || Array.isArray(data.groups) || Array.isArray(data.navigation);
 }
 
 function looksLikeRuleObject(data: Record<string, unknown>): boolean {
@@ -618,8 +684,8 @@ export function parseCustomSourceImport(rawText: string, defaultGroup?: string, 
     }
 
     if (sourceUrl) {
-      if (text.startsWith('<') && /<feed[\s>]/i.test(text)) {
-        const titleMatch = text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+      if (text.startsWith('<') && /<(?:[a-z]+:)?feed[\s>]/i.test(text)) {
+        const titleMatch = text.match(/<(?:[a-z]+:)?title\b[^>]*>([\s\S]*?)<\/(?:[a-z]+:)?title>/i);
         const title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : '';
         pushOpds(result, makeOpdsFeed(sourceUrl, title || hostnameOf(sourceUrl), defaultGroup));
         return result;

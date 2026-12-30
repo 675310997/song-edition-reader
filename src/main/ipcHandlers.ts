@@ -10,7 +10,7 @@ import { createLibraryStore, hashBookId, validSetting } from './store/librarySto
 import { createCacheManager } from './store/cacheManager';
 import { testOpdsFeed } from './providers/opdsProvider';
 import { fetchCustomSourceFromUrl, testCustomRuleSource } from './providers/customRuleProvider';
-import { validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
+import { isAllowedSourceTemplate, validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
 import { checkSourceHealth } from './providers/healthCheck';
 import { getCuratedCatalog } from './data/curatedCatalog';
 import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
@@ -76,7 +76,7 @@ export function registerIpcHandlers() {
     return cacheManager.clearOnlineCache(store.getSettings().cache);
   });
   ipcMain.handle(C.OPDS_TEST, (_, url) => {
-    check(isAllowedExternalUrl(url));
+    check(isAllowedSourceTemplate(url));
     return testOpdsFeed(url);
   });
   ipcMain.handle(C.CUSTOM_RULE_TEST, (_, rule) => {
@@ -85,13 +85,7 @@ export function registerIpcHandlers() {
     return testCustomRuleSource(validated.rule);
   });
   ipcMain.handle(C.CUSTOM_SOURCE_FETCH_URL, (_, url) => {
-    check(typeof url === 'string' && isAllowedExternalUrl(url));
-    try {
-      const parsed = new URL(url);
-      check(!parsed.username && !parsed.password);
-    } catch {
-      check(false);
-    }
+    check(isAllowedSourceTemplate(url));
     return fetchCustomSourceFromUrl(url);
   });
   ipcMain.handle(C.CUSTOM_SOURCE_PICK_JSON, async () => {

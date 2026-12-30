@@ -7,7 +7,7 @@ import { mapOpenLibraryDoc } from '../src/main/providers/openLibrary';
 import { searchInternetArchive, resolveArchiveDownload } from '../src/main/providers/internetArchive';
 import { cleanWikisourceHtml, searchWikisource, fetchWikisourceChapters } from '../src/main/providers/wikisource';
 import { parseArxivAtomXml } from '../src/main/providers/arxiv';
-import { parseOpds12Xml, parseOpds20Json } from '../src/main/providers/opdsProvider';
+import { parseOpds12Xml, parseOpds20Json, searchOpdsFeed, testOpdsFeed } from '../src/main/providers/opdsProvider';
 import { parseStandardEbooksHtml, searchStandardEbooks, parseLocResponse } from '../src/main/providers/classicProviders';
 import { parseShugePosts, filterCtextTitles, normalizeChineseQuery, toSimplifiedChinese } from '../src/main/providers/chineseProviders';
 import {
@@ -22,7 +22,7 @@ import {
   clearOpenStaxCache,
   clearPressbooksCache,
 } from '../src/main/providers/academicProviders';
-import { dedupeAndRankBooks, SOURCE_TIMEOUT_MS, toSourceAlternative } from '../src/main/providers/registry';
+import { dedupeAndRankBooks, runFederatedSearch, SOURCE_TIMEOUT_MS, toSourceAlternative } from '../src/main/providers/registry';
 import {
   buildDaizhigeCatalog,
   filterDaizhigeCatalog,
@@ -632,7 +632,289 @@ describe('dedupeAndRankBooks', () => {
   });
 });
 
+describe('自定义 OPDS 搜索与目录回退', () => {
+  const feed = (url: string) => ({ id: 'custom', name: '目录', url, enabled: true });
+  const publication = (title: string) => ({ metadata: { title, identifier: title } });
+  const entry = (title: string, href: string, content = '') => `<entry>
+    <id>${href}</id><title>${title}</title><content type="text">${content}</content>
+    <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="${href}"/>
+    <link rel="http://opds-spec.org/image/thumbnail" type="image/png" href="data:image/png;base64,AA"/>
+  </entry>`;
+  const xml = (body: string) => httpTextResponse('<feed>' + body + '</feed>');
+
+  it.each(['Poetry', ''])('联邦搜索在 1200 毫秒内保留首页命中，慢翻页不拖垮整源 %s', async query => {
+    const url = 'https://slow.example.org/' + (query || 'browse');
+    const fetch = vi.fn(async (target: string, init: RequestInit) => {
+      if (target === url) return jsonResponse({
+        publications: [publication('Poetry is Everywhere')], links: [{ rel: 'next', href: '?page=2' }],
+      });
+      return new Promise<never>((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const emit = vi.fn();
+    await runFederatedSearch('slow-page', {
+      sources: ['opds'], customOpdsFeeds: [feed(url)], query, timeoutMs: 1200,
+    }, emit);
+    expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+      done: true, status: expect.objectContaining({ state: 'done', count: 1 }),
+      merged: [expect.objectContaining({ title: 'Poetry is Everywhere' })],
+    }));
+    expect(fetch).toHaveBeenCalledTimes(query ? 1 : 2);
+  });
+
+  it('首页已有五项匹配时直接返回', async () => {
+    const fetch = stubFetchJson({
+      publications: Array.from({ length: 5 }, (_, i) => publication('Poetry ' + i)),
+      links: [{ rel: 'next', href: '/second' }],
+    });
+    expect(await searchOpdsFeed(feed('https://hits.example.org/'), { query: 'Poetry' })).toHaveLength(5);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('按 next 翻页、跨页去重、遇到环停止，空搜索按目录顺序返回', async () => {
+    const url = 'https://pages.example.org/feed';
+    const fetch = vi.fn(async (target: string) => jsonResponse(target === url ? {
+      links: [{ rel: ['next'], href: '?page=2' }], publications: [publication('History')],
+    } : {
+      links: [{ rel: 'next', href: '/feed#top' }],
+      publications: [publication('History'), publication('Poetry is Everywhere')],
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const result = await searchOpdsFeed(feed(url), { query: 'Poetry' });
+    expect(result.map(b => b.title)).toEqual(['Poetry is Everywhere']);
+    const all = await searchOpdsFeed(feed(url), { query: '' });
+    expect(all.map(b => b.title)).toEqual(['History', 'Poetry is Everywhere']);
+    expect(fetch.mock.calls.map(([u]) => u)).toEqual([url, url + '?page=2']);
+  });
+
+  it.each([
+    ['pages', 1, 'missing', 5], ['books', 30, 'missing', 4],
+    ['limit', 1, 'Book', 2], ['empty', 1, '', 2],
+  ] as const)('遵守分页、条目和匹配上限 %s', async (name, size, query, expected) => {
+    const url = 'https://caps.example.org/' + name;
+    let page = 0;
+    vi.stubGlobal('fetch', async () => {
+      page++;
+      return jsonResponse({
+        links: [{ rel: 'next', href: '?page=' + (page + 1) }],
+        publications: Array.from({ length: size }, (_, i) =>
+          publication((page - 1) * size + i >= 100 ? 'missing' : 'Book ' + page + '-' + i)),
+      });
+    });
+    const result = await searchOpdsFeed(feed(url), { query, limitPerSource: 2 });
+    expect(result).toHaveLength(query === 'missing' ? 0 : 2);
+    expect(page).toBe(expected);
+  });
+
+  it.each(['404', 'empty', 'self'])('描述文件无效时只请求一次，再翻页匹配 %s', async mode => {
+    const url = 'https://descriptor.example.org/' + mode + '/';
+    const fetch = vi.fn(async (target: string) => {
+      if (target === url) return xml('<link rel="search" href="osd.xml"/><link rel="next" href="next"/>');
+      if (target === url + 'next') return xml('<entry><title>Poetry</title></entry>');
+      if (mode === '404') return httpTextResponse('', 404);
+      return httpTextResponse(mode === 'empty' ? '<OpenSearchDescription/>' :
+        '<OpenSearchDescription><Url template="osd.xml"/></OpenSearchDescription>');
+    });
+    vi.stubGlobal('fetch', fetch);
+    expect(await searchOpdsFeed(feed(url), { query: 'poetry' })).toHaveLength(1);
+    expect(fetch.mock.calls.map(([u]) => u)).toEqual([url, url + 'osd.xml', url + 'next']);
+  });
+
+  it.each(['direct', 'descriptor'])('从 %s 使用相对搜索模板，保留服务端匹配结果', async mode => {
+    const url = 'https://search.example.org/' + mode + '/';
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (target: string) => {
+      calls.push(target);
+      if (target === url) return xml('<link rel="search" href="' +
+        (mode === 'direct' ? 'api{?query,page}' : 'api/osd.xml') + '"/>');
+      if (target.endsWith('.xml')) return httpTextResponse('<OpenSearchDescription><Url template="../api?query={searchTerms}"/></OpenSearchDescription>');
+      return xml('<entry><title>Related result</title></entry>');
+    });
+    expect(await searchOpdsFeed(feed(url), { query: 'a & b' })).toHaveLength(1);
+    expect(calls.at(-1)).toBe(url + 'api?query=a%20%26%20b');
+    expect(calls).toHaveLength(mode === 'direct' ? 2 : 3);
+  });
+
+  it.each([
+    ['wolne', '?q={searchTerms}&author={atom:author}', '?q=A%20B'],
+    ['standard', '?query={searchTerms}&per-page={count}&page={startPage}', '?query=A%20B&per-page=20&page=1'],
+    ['rfc', '{?page,query}', '?query=A%20B'],
+    ['optional', '?n={count?}&s={startIndex?}{&page,searchTerms,b}&lang={foo?}#x={bar}', '?n=20&s=1&searchTerms=A%20B#x='],
+  ])('通过 OpenSearch 描述文件展开搜索参数 %s', async (name, template, expected) => {
+    const url = 'https://opensearch.example.org/' + name + '/';
+    const fetch = vi.fn(async (target: string) => {
+      if (target === url) return xml('<link rel="search" href="osd.xml"/>');
+      if (target === url + 'osd.xml') return httpTextResponse(
+        '<OpenSearchDescription><Url type="application/atom+xml" template="find' +
+        template.replaceAll('&', '&amp;') + '"/></OpenSearchDescription>');
+      return xml('<entry><title>Remote</title></entry>');
+    });
+    vi.stubGlobal('fetch', fetch);
+    expect(await searchOpdsFeed(feed(url), { query: 'A B' })).toHaveLength(1);
+    expect(fetch.mock.calls.map(([u]) => u)).toEqual([url, url + 'osd.xml', url + 'find' + expected]);
+  });
+
+  it('根目录混有仅书目信息的条目时，仍跟进同名栏目和没有 rel 的目录链接', async () => {
+    const url = 'https://sections.example.org/';
+    const fetch = vi.fn(async (target: string) => {
+      if (target !== url) return xml('<entry><title>Poetry ' + target.slice(url.length) + '</title></entry>');
+      return xml('<entry><title>Introduction</title></entry>' +
+        entry('Dernières parutions', '/one', 'DERNIÈRES PARUTIONS') +
+        entry('Classiques', '/two', 'Sélection').replace('rel="subsection"', '') +
+        '<entry><title>Romans</title><content>ROMANS</content><link href="/three"/></entry>');
+    });
+    vi.stubGlobal('fetch', fetch);
+    expect((await testOpdsFeed(url)).bookCount).toBe(1);
+    expect((await searchOpdsFeed(feed(url), { query: 'Poetry' })).map(b => b.title))
+      .toEqual(['Poetry one', 'Poetry two', 'Poetry three']);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('单书详情只合并可通过桌面端校验的下载地址', async () => {
+    const url = 'https://details.example.org/';
+    vi.stubGlobal('fetch', async (target: string) => target === url
+      ? xml(entry('Pride', '/ebooks/1342.opds', 'Jane Austen'))
+      : xml('<entry><title>Pride</title><link rel="download" href="http://details.example.org/a.epub"/>' +
+        '<link rel="download" href="https://details.example.org:8443/a.pdf"/></entry>'));
+    const [item] = await searchOpdsFeed(feed(url), { query: 'Pride' });
+    expect(item.formats).toEqual({ epub: url + 'a.epub' });
+    expect(item.copyright.readableInApp).toBe(true);
+  });
+
+  it('忽略缩略图，优先浏览热门与最新，合并单书多种格式，跳过嵌套目录', async () => {
+    const base = 'https://catalog.example.org';
+    const root = base + '/navigation';
+    const calls: string[] = [];
+    const pride = entry('Pride and Prejudice', '/ebooks/1342.opds', 'Jane Austen');
+    vi.stubGlobal('fetch', async (url: string) => {
+      calls.push(url);
+      switch (url.slice(base.length)) {
+        case '/navigation': return xml('<title>Library</title>' + entry('Random', '/random/') +
+          entry('Popular', '/search?sort=downloads', 'Best books.') + entry('Latest', '/latest/'));
+        case '/search?sort=downloads': return xml(pride + entry('Other', '/book/2.xml', 'John Doe'));
+        case '/latest/': return xml(pride + '<entry><title>Pride and Prejudice II</title></entry>');
+        case '/random/': return xml(entry('Deeper', '/deeper/'));
+        case '/ebooks/1342.opds': return xml('<link rel="alternate" type="text/html" href="/ebooks/1342"/>' +
+          ['epub', 'html', 'txt'].map(ext => `<entry><title>Pride and Prejudice</title>
+            <link rel="http://opds-spec.org/acquisition" href="/read.${ext}"/></entry>`).join(''));
+        default: return httpTextResponse('', 404);
+      }
+    });
+    expect(await testOpdsFeed(root)).toMatchObject({ ok: true, version: '1.2', title: 'Library', bookCount: 0 });
+    const books = await searchOpdsFeed(feed(root), { query: 'Pride prejudice' });
+    expect(books.map(b => b.title)).toEqual(['Pride and Prejudice', 'Pride and Prejudice II']);
+    expect(books[0]).toMatchObject({
+      authors: ['Jane Austen'], sourceId: '/ebooks/1342.opds',
+      copyright: { readableInApp: true, attributionUrl: base + '/ebooks/1342' },
+      formats: { epub: base + '/read.epub', html: base + '/read.html', txt: base + '/read.txt' },
+    });
+    expect(books[0]).not.toHaveProperty('subsectionHref');
+    expect(calls.map(u => u.slice(base.length))).toEqual([
+      '/navigation', '/search?sort=downloads', '/latest/', '/random/', '/ebooks/1342.opds',
+    ]);
+  });
+
+  it('按作者匹配，详情失败时保留书目，最多同时取三本、总共六本', async () => {
+    let active = 0, peak = 0, details = 0;
+    const url = 'https://indirect.example.org/list';
+    vi.stubGlobal('fetch', async (target: string) => {
+      if (target === url) return xml(Array.from({ length: 8 }, (_, i) =>
+        entry('Book ' + i, '/book/' + i + '.xml', 'Jane Austen')).join(''));
+      details++;
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      throw new Error('timeout');
+    });
+    const books = await searchOpdsFeed(feed(url), { query: 'Austen' });
+    expect(books).toHaveLength(8);
+    expect(books.every(b => !b.copyright.readableInApp && b.authors[0] === 'Jane Austen')).toBe(true);
+    expect({ peak, details }).toEqual({ peak: 3, details: 6 });
+  });
+
+  it('只跟进一层 JSON 导航和分组，限制六个分区并跳过重复和不安全的地址', async () => {
+    const url = 'https://groups.example.org/';
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (target: string) => {
+      calls.push(target);
+      if (target !== url) return jsonResponse({ publications: [publication(target)], navigation: [{ href: 'nested' }] });
+      return jsonResponse({
+        metadata: { title: 'Sections' },
+        links: [{ rel: 'next', href: 'http://127.0.0.1/p' }, { rel: 'search', href: 'https://{query}.example.org/' }],
+        navigation: ['/', '/random', '/popular', '/popular', 'https://u:p@example.org/', 'http://[::1]/',
+          'http://192.168.2.1/', '/a', '/b', '/c', '/d', '/e'].map(href => ({ href })),
+        groups: [{ links: [{ rel: ['self'], href: '/latest', type: 'application/opds+json' }] }],
+      });
+    });
+    expect(await testOpdsFeed(url)).toMatchObject({ ok: true, version: '2.0', title: 'Sections', bookCount: 0 });
+    const books = await searchOpdsFeed(feed(url), { query: 'example' });
+    expect(books).toHaveLength(6);
+    expect(calls.map(u => u.slice(url.length))).toEqual(['', 'popular', 'latest', 'a', 'b', 'c', 'd']);
+  });
+
+  it('仅在目录和条目声明的正式地址一致时跟进，空的 content 属性不算作者', async () => {
+    const url = 'https://mobile.example.org/root';
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (target: string) => {
+      calls.push(target);
+      if (target !== url) return xml('<entry><title>Book</title></entry>');
+      return xml('<id>http://main.example.org/root</id>' +
+        entry('Popular', '/one.xml').replace('<id>/one.xml', '<id>https://main.example.org/one.xml') +
+        entry('Latest', '/two.xml').replace('<id>/two.xml', '<id>https://other.example.org/two.xml'));
+    });
+    expect((await testOpdsFeed(url)).bookCount).toBe(0);
+    expect(await searchOpdsFeed(feed(url), { query: '' })).toHaveLength(1);
+    expect(calls).toEqual([url, 'https://main.example.org/one.xml', 'https://mobile.example.org/two.xml']);
+  });
+
+  it('只请求安全的详情地址，详情超时或链接不安全时保留原书目', async () => {
+    const url = 'https://guard.example.org/root';
+    const fetch = vi.fn(async (target: string) => {
+      if (target !== url) throw new Error('不应跟进内网或带凭据的链接');
+      return xml(entry('Book 1', 'http://127.0.0.1/1.xml', 'Jane') +
+        entry('Book 2', 'https://name:pw@example.org/2.xml', 'Jane') +
+        '<entry><title>Book 3</title><author><name>Jane</name></author>' +
+        '<link rel="subsection" href="http://[::1]/3.xml"/></entry>');
+    });
+    vi.stubGlobal('fetch', fetch);
+    const books = await searchOpdsFeed(feed(url), { query: 'Jane' });
+    expect(books.map(b => b.title)).toEqual(['Book 1', 'Book 2', 'Book 3']);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('剩余时间不足 450 毫秒时不再翻页', async () => {
+    let now = 10000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const fetch = vi.fn(async () => {
+      now += 1800;
+      return jsonResponse({ publications: [publication('First')], links: [{ rel: 'next', href: '/second' }] });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const result = await searchOpdsFeed(feed('https://budget.example.org/'), { query: '', timeoutMs: 2600 });
+    expect(result).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+});
+
 describe('OPDS 1.2 / 2.0 parsers', () => {
+  it.each([
+    ['http://books.example.org:80/a.epub', 'https://books.example.org/a.epub'],
+    ['http://cdn.example.org/a.epub', undefined],
+    ['https://books.example.org:8443/a.epub', undefined],
+    ['http://books.example.org:8080/a.epub', undefined],
+    ['https://user:pw@books.example.org/a.epub', undefined],
+  ])('XML 和 JSON 下载地址按同一规则升级或丢弃 %s', (href, expected) => {
+    const base = 'https://books.example.org/';
+    const xml = '<entry><title>Book</title><link rel="download" href="' + href + '"/></entry>';
+    const json = { publications: [{ metadata: { title: 'Book' }, links: [{ rel: 'download', href }] }] };
+    for (const [item] of [parseOpds12Xml(xml, base), parseOpds20Json(json, base)]) {
+      expect(item.formats).toEqual(expected ? { epub: expected } : {});
+      expect(item.copyright.readableInApp).toBe(!!expected);
+    }
+  });
+
   it('parseOpds12Xml skips navigation entries and extracts EPUB acquisition + cover links', () => {
     const xml = `<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">

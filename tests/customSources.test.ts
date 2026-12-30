@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ENABLED_SOURCES, getSourcesForCategory } from '../src/shared/constants';
 import {
+  fillOpdsTemplate,
   isSafeRegexPattern,
   MAX_CUSTOM_IMPORT_BYTES,
   mergeCustomSources,
@@ -177,6 +178,103 @@ describe('custom source defaults and import parser', () => {
   });
 });
 
+describe('OPDS 模板导入与安全检查', () => {
+  it('移除额外参数时保留用户输入的花括号和原有编码', () => {
+    expect(fillOpdsTemplate('https://example.org/?q={searchTerms}&author={atom:author}&x=%2F', '{foo} & {count}'))
+      .toBe('https://example.org/?q=%7Bfoo%7D%20%26%20%7Bcount%7D&x=%2F');
+    expect(() => fillOpdsTemplate('https://{count}.example.org/?q={query}', 'book')).toThrow();
+  });
+
+  it.each([
+    ['a?q={searchTerms}', 'a?q='], ['b?q={query}', 'b?q='], ['c{?query}', 'c?query='],
+    ['d%7B?query,page%7D', 'd?query='], ['e?a=1{&query,page}', 'e?a=1&query='],
+    ['f?q=%7BsearchTerms%7D', 'f?q='], ['g?q=%7Bquery%7D', 'g?q='],
+    ['h%7B%3Fquery%2Cpage%7D', 'h?query='], ['i?a=1%7B%26query%7D', 'i?a=1&query='],
+    ['j{?page,query}', 'j?query='], ['k?a=1{&page,query,lang}', 'k?a=1&query='],
+  ])('原样保存模板，导入和测试代入 test，搜索只编码一次 %s', async (template, prefix) => {
+    const base = 'https://template.example.org/';
+    const url = base + template;
+    const calls: string[] = [];
+    setHttpTransport({
+      async fetchText(target) {
+        calls.push(target);
+        return JSON.stringify({ metadata: { title: 'Library' }, navigation: [{ href: '/shelf' }] });
+      },
+      async fetchBytes() { throw new Error('不应请求二进制内容'); },
+    });
+    expect(parseCustomSourceImport(url).opdsFeeds[0].url).toBe(url);
+    const imported = await fetchCustomSourceFromUrl(' ' + url + ' ');
+    expect(imported.opdsFeeds[0]).toMatchObject({ name: 'Library', url });
+    expect(await testOpdsFeed(url)).toMatchObject({ ok: true, version: '2.0', title: 'Library', bookCount: 0 });
+    await searchOpdsFeed(imported.opdsFeeds[0], { query: '诗 & A' });
+    await searchOpdsFeed(imported.opdsFeeds[0], { query: '' });
+    expect(calls).toEqual([base + prefix + 'test', base + prefix + 'test',
+      base + prefix + encodeURIComponent('诗 & A'), base + prefix.replace(/[?&]query=$/, '')]);
+  });
+
+  it('识别带命名空间的 Atom 目录和标题', () => {
+    const url = 'https://catalog.example.org/search?q={searchTerms}';
+    const xml = '<atom:feed><atom:title>Books</atom:title></atom:feed>';
+    expect(parseCustomSourceImport(xml, undefined, url).opdsFeeds[0]).toMatchObject({ name: 'Books', url });
+  });
+
+  it.each([
+    'https://{host}/feed', 'https://{query}.example.org/search', 'https://%7BsearchTerms%7D.org/',
+    '{query}://example.org/feed', 'https://example.org/feed?q={unknown}', 'https://u:p@example.org/{query}',
+    'http://localhost./', 'https://127.1/feed', 'http://0x7f000001/', 'http://10.0.0.8/',
+    'http://172.16.1.2/', 'http://[::ffff:127.0.0.1]/', 'http://[fc00::1]/', 'http://169.254.169.254/',
+    'http://metadata.google.internal/x', 'http://nas/opds', 'https://{count}.example.org/?q={searchTerms}',
+    'https://example.org/{atom:author}?q={searchTerms}', 'https://example.org:{startPage}/?q={query}',
+  ])('在发请求前拒绝不安全的地址 %s', async url => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    expect(parseCustomSourceImport(url).opdsFeeds).toEqual([]);
+    expect((await fetchCustomSourceFromUrl(url)).errors).toHaveLength(1);
+    expect((await testOpdsFeed(url)).ok).toBe(false);
+    await expect(searchOpdsFeed({ id: 'x', name: 'x', enabled: true, url }, { query: 'book' })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('记住手动选择的布局', () => {
+  it('桌面端只保存布尔标记，重开后仍可读取', () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), 'folio-layout-'));
+    try {
+      const store = createLibraryStore(tmp);
+      expect(store.getSettings().layoutUserSelected).toBe(false);
+      store.updateSettings({ layoutUserSelected: true });
+      expect(() => store.updateSettings({ layoutUserSelected: 1 as unknown as boolean })).toThrow();
+      expect(createLibraryStore(tmp).getSettings().layoutUserSelected).toBe(true);
+      store.updateSettings({ layoutUserSelected: false });
+      expect(createLibraryStore(tmp).getSettings().layoutUserSelected).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true });
+    }
+  });
+
+  it('手机端重新创建适配器后保留布尔标记，忽略无效值', async () => {
+    const values = new Map<string, string>();
+    vi.doMock('@capacitor/preferences', () => ({
+      Preferences: {
+        get: async ({ key }: { key: string }) => ({ value: values.get(key) ?? null }),
+        set: async ({ key, value }: { key: string; value: string }) => values.set(key, value),
+      },
+    }));
+    try {
+      const { createCapacitorAdapter } = await import('../src/mobile/capacitorAdapter');
+      const adapter = createCapacitorAdapter();
+      expect((await adapter.settingsGet()).layoutUserSelected).toBe(false);
+      await adapter.settingsUpdate({ layoutUserSelected: true });
+      await adapter.settingsUpdate({ layoutUserSelected: 'false' as unknown as boolean });
+      expect((await createCapacitorAdapter().settingsGet()).layoutUserSelected).toBe(true);
+      await adapter.settingsUpdate({ layoutUserSelected: false });
+      expect((await createCapacitorAdapter().settingsGet()).layoutUserSelected).toBe(false);
+    } finally {
+      vi.doUnmock('@capacitor/preferences');
+    }
+  });
+});
+
 describe('OPDS transport and remote import', () => {
   it('routes OPDS fetches through httpClient transport for Capacitor CORS safety', async () => {
     const calls: string[] = [];
@@ -227,6 +325,42 @@ describe('OPDS transport and remote import', () => {
 });
 
 describe('rule selector and custom rule pipeline', () => {
+  it.each([
+    'http://127.0.0.1/{query}', 'http://{query}/x', 'http://metadata.google.internal/x', 'http://nas/opds',
+    'https://{{query}}.example.org/x', '//{key}.example.org/', 'https://example.org:{page}/',
+    '{query}://example.org/x', 'https://{key}@example.org/x', 'https://%7Bquery%7D.example.org/',
+  ])('导入和运行时都拒绝内网或可变主机 %s', async url => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const search = { ...cleanRule.search, url };
+    expect(validateCustomRuleSource({ ...cleanRule, search }).ok).toBe(false);
+    expect(() => fillRuleUrl(url, cleanRule.baseUrl, '169.254.169.254')).toThrow();
+    await expect(searchCustomRuleSource({ ...validatedRule(), search }, 'public.example.org')).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['http://127.0.0.1/', 'http://metadata.google.internal./', 'http://nas/'])('拒绝内网规则基址 %s', baseUrl => {
+    expect(validateCustomRuleSource({ ...cleanRule, baseUrl }).ok).toBe(false);
+    expect(() => fillRuleUrl(cleanRule.search.url, baseUrl, 'test')).toThrow();
+  });
+
+  it('丢弃 HTML 和 JSON 中指向内网的书籍和封面', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(htmlResponse('<div class="item"><a href="//nas/book"><span class="title">Private</span></a></div>'))
+      .mockResolvedValueOnce(htmlResponse(JSON.stringify({ books: [
+        { title: 'Private', url: 'http://127.0.0.1/book' },
+        { title: 'Public', url: '/book', cover: 'http://metadata.google.internal/cover' },
+      ] })));
+    vi.stubGlobal('fetch', fetch);
+    expect(await searchCustomRuleSource(validatedRule(), 'html')).toEqual([]);
+    const json = validatedRule({ search: {
+      url: '/search?q={query}', format: 'json', list: '$.books[*]', title: '$.title', bookUrl: '$.url', cover: '$.cover',
+    } });
+    const books = await searchCustomRuleSource(json, 'json');
+    expect(books.map(b => b.title)).toEqual(['Public']);
+    expect(books[0].coverUrl).toBeUndefined();
+  });
+
   it('supports CSS selectors, Legado shorthand, JSONPath, and fillRuleUrl', () => {
     const tree = parseHtmlTree(`<div id="main"><p class="foo">Alpha</p><p class="foo">Beta</p><a href="/x">Link</a></div>`);
     expect(querySelectorAll(tree, '#main .foo').map((n) => extractHtmlValue(n, '@text'))).toEqual(['Alpha', 'Beta']);
@@ -296,6 +430,22 @@ describe('rule selector and custom rule pipeline', () => {
 });
 
 describe('health check and isomorphic boundaries', () => {
+  it('批量检查展开 OPDS 模板，危险的已存书源直接报错且不发请求', async () => {
+    const fetch = vi.fn(async (_url: string) => htmlResponse('<feed/>'));
+    vi.stubGlobal('fetch', fetch);
+    const results = await checkSourceHealth({
+      sources: [],
+      customOpdsFeeds: [
+        'https://health.example.org/find{?page,query}', 'http://nas/opds', 'https://{query}.example.org/',
+        'https://health.example.org/?q={searchTerms}&n={count}&page={startPage?}',
+      ].map((url, i) => ({ url, id: String(i), name: 'Feed', enabled: true })),
+    });
+    expect(results.map(r => r.state)).toEqual(['ok', 'error', 'error', 'ok']);
+    expect(fetch.mock.calls.map(args => args[0])).toEqual([
+      'https://health.example.org/find?query=test', 'https://health.example.org/?q=test&n=20&page=1',
+    ]);
+  });
+
   it('probes custom OPDS and custom rules with unique sourceKey values', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
       const url = String(input);

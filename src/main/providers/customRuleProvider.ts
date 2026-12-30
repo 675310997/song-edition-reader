@@ -1,9 +1,13 @@
 import { pickCoverAccent } from '../../shared/constants';
 import {
+  fillOpdsTemplate,
   fnv1aHex,
+  isAllowedSourceTemplate,
+  isPublicSourceUrl,
   isSafeRegexPattern,
   MAX_CUSTOM_IMPORT_BYTES,
   parseCustomSourceImport,
+  resolveSourceTemplate,
 } from '../../shared/customSourceParser';
 import type {
   BookRecord,
@@ -13,7 +17,7 @@ import type {
   CustomSourceTestResult,
 } from '../../shared/types';
 import { chapterFromHtml, sanitizeBookHtml } from '../content/htmlTextParser';
-import { fetchText, isAllowedExternalUrl } from '../net/httpClient';
+import { fetchText } from '../net/httpClient';
 import {
   extractHtmlValue,
   extractJsonValue,
@@ -29,19 +33,6 @@ import {
 export const MAX_CUSTOM_RULE_CHAPTERS = 40;
 const CHAPTER_BATCH = 3;
 const CHAPTER_DELAY_MS = 100;
-
-function hasCredentials(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return Boolean(parsed.username || parsed.password);
-  } catch {
-    return /:\/\/[^/\s]*@/.test(raw);
-  }
-}
-
-function isSafeHttpUrl(raw: string): boolean {
-  return isAllowedExternalUrl(raw) && !hasCredentials(raw);
-}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -70,10 +61,12 @@ function fillTemplate(template: string, query: string, page: number): string {
 }
 
 export function fillRuleUrl(template: string, baseUrl: string, query: string, page = 1): string {
+  const original = resolveSourceTemplate(template, baseUrl);
+  if (!original) throw new Error('无效网址');
   const filled = fillTemplate(template, query, page);
-  const resolved = new URL(filled, baseUrl).href;
-  if (!isSafeHttpUrl(resolved)) throw new Error('无效网址');
-  return resolved;
+  const resolved = new URL(filled, baseUrl);
+  if (!isPublicSourceUrl(resolved.href) || resolved.origin !== new URL(original).origin) throw new Error('无效网址');
+  return resolved.href;
 }
 
 function resolveUrl(href: string, baseUrl: string): string | undefined {
@@ -81,7 +74,7 @@ function resolveUrl(href: string, baseUrl: string): string | undefined {
   if (!raw) return undefined;
   try {
     const resolved = new URL(raw, baseUrl).href;
-    return isSafeHttpUrl(resolved) ? resolved : undefined;
+    return isPublicSourceUrl(resolved) ? resolved : undefined;
   } catch {
     return undefined;
   }
@@ -252,7 +245,7 @@ export async function fetchCustomRuleDetailAndToc(
   signal?: AbortSignal,
 ): Promise<{ book: BookRecord; chapters: CustomRuleTocItem[] }> {
   const bookUrl = book.customBookUrl ?? book.formats.html ?? '';
-  if (!isSafeHttpUrl(bookUrl)) throw new Error('无效网址');
+  if (!isPublicSourceUrl(bookUrl)) throw new Error('无效网址');
   const detailRaw = await fetchRuleText(bookUrl, rule, { headers: rule.detail?.headers }, signal);
   const detailFormat = resolveFormat(detailRaw, rule.detail?.format);
   let nextBook = { ...book };
@@ -396,10 +389,10 @@ export async function fetchCustomSourceFromUrl(
 ): Promise<CustomSourceImportResult> {
   try {
     const trimmed = url?.trim() ?? '';
-    if (!isSafeHttpUrl(trimmed)) {
-      return { opdsFeeds: [], ruleSources: [], errors: ['无效网址：仅支持不含凭据的 http(s) 地址'] };
-    }
-    const body = await fetchText(trimmed, { signal, timeoutMs: 12000, cache: false });
+    if (!isAllowedSourceTemplate(trimmed)) throw new Error('无效网址：仅支持不含凭据的公网 http(s) 地址');
+    const target = fillOpdsTemplate(trimmed, 'test');
+    if (!isPublicSourceUrl(target)) throw new Error('无效网址');
+    const body = await fetchText(target, { signal, timeoutMs: 12000, cache: false });
     if (new TextEncoder().encode(body).byteLength > MAX_CUSTOM_IMPORT_BYTES) {
       return { opdsFeeds: [], ruleSources: [], errors: ['导入内容超过 2 MB 上限'] };
     }

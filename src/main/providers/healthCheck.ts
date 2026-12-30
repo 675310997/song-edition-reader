@@ -6,6 +6,7 @@ import type {
   SourceHealthState,
 } from '../../shared/types';
 import { ONLINE_SEARCH_SOURCES, SOURCE_META } from '../../shared/constants';
+import { fillOpdsTemplate, isAllowedSourceTemplate } from '../../shared/customSourceParser';
 import { fetchText, isAllowedExternalUrl } from '../net/httpClient';
 import { SOURCE_TIMEOUT_MS } from './registry';
 import { testCustomRuleSource } from './customRuleProvider';
@@ -188,13 +189,12 @@ export async function checkSourceHealth(
     const id = feed.id || feed.url;
     if (seenFeeds.has(id)) continue;
     seenFeeds.add(id);
-    const target = feed.url.replace(/\{[^}]+\}/g, 'test');
     jobs.push({
       key: `opds:${id}`,
       source: 'opds',
       label: sourceLabel('opds', feed.name || '自定义 OPDS'),
       timeoutMs: Math.max(SOURCE_TIMEOUT_MS.opds ?? 10000, HEALTH_MIN_TIMEOUT_MS),
-      url: target,
+      url: feed.url.trim(),
     });
   }
 
@@ -224,7 +224,7 @@ export async function checkSourceHealth(
       const job = jobs[index];
       const started = Date.now();
 
-      if (!job.url) {
+      if (job.source === 'local') {
         results[index] = {
           source: job.source,
           sourceKey: job.key,
@@ -271,6 +271,15 @@ export async function checkSourceHealth(
         continue;
       }
 
+      if (job.source === 'opds' && !isAllowedSourceTemplate(job.url)) {
+        results[index] = {
+          source: job.source, sourceKey: job.key, label: job.label, state: 'error', latencyMs: 0,
+          message: '无效的 OPDS 地址，请使用固定的公网 http(s) 主机且不含凭据',
+          checkedAt: new Date().toISOString(),
+        };
+        continue;
+      }
+
       if (!isAllowedExternalUrl(job.url)) {
         results[index] = {
           ...classifyOutcome(
@@ -284,7 +293,8 @@ export async function checkSourceHealth(
       }
 
       try {
-        await fetchText(job.url, {
+        const target = job.source === 'opds' ? fillOpdsTemplate(job.url, 'test') : job.url;
+        await fetchText(target, {
           signal,
           timeoutMs: job.timeoutMs,
           cache: false,
