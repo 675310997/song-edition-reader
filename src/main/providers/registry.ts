@@ -57,10 +57,57 @@ export const SOURCE_TIMEOUT_MS: Record<Exclude<BookSource, 'local'>, number> = {
   chinese_poetry: 12000,
   free_programming_books: 12000,
   opds: 12000,
-  custom_rule: 12000,
+  custom_rule: 8000,
 };
 
 const MAX_CONCURRENT_SOURCES = 10;
+const MAX_CONCURRENT_CUSTOM_SOURCES = 20;
+const MAX_CONCURRENT_PER_HOST = 3;
+
+interface CustomSourceHealthStat {
+  ok: number;
+  hits: number;
+  fail: number;
+  avgLatencyMs: number;
+}
+
+const customSourceHealth = new Map<string, CustomSourceHealthStat>();
+
+export function resetCustomSourceHealth(): void {
+  customSourceHealth.clear();
+}
+
+function recordCustomSourceHealth(id: string, ok: boolean, itemCount: number, latencyMs: number): void {
+  const prev = customSourceHealth.get(id) ?? { ok: 0, hits: 0, fail: 0, avgLatencyMs: latencyMs };
+  if (ok) {
+    prev.ok += 1;
+    if (itemCount > 0) prev.hits += 1;
+    prev.avgLatencyMs = prev.ok === 1 ? latencyMs : Math.round(prev.avgLatencyMs * 0.7 + latencyMs * 0.3);
+  } else {
+    prev.fail += 1;
+  }
+  customSourceHealth.set(id, prev);
+  if (customSourceHealth.size > 2000) {
+    const firstKey = customSourceHealth.keys().next().value;
+    if (firstKey) customSourceHealth.delete(firstKey);
+  }
+}
+
+function customRuleScore(id: string): [number, number] {
+  const stat = customSourceHealth.get(id);
+  if (!stat) return [2, 0];
+  if (stat.hits > 0) return [0, stat.avgLatencyMs];
+  if (stat.ok > 0) return [1, stat.avgLatencyMs];
+  return [3, stat.fail];
+}
+
+function hostOf(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
 const active = new Map<string, AbortController>();
 const readable = (b: BookRecord) => b.copyright.readableInApp && ['public_domain', 'open_access'].includes(b.copyright.tier);
 const codes: Record<string, string> = {
@@ -188,7 +235,11 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
     s !== 'local' && s !== 'opds' && (!query.sources || query.sources.includes(s)));
   const feeds = (query.customOpdsFeeds ?? []).filter(feed => feed.enabled);
   const rules = (!query.sources || query.sources.includes('custom_rule'))
-    ? (query.customRuleSources ?? []).filter(rule => rule.enabled)
+    ? (query.customRuleSources ?? []).filter(rule => rule.enabled).sort((a, b) => {
+      const [ta, va] = customRuleScore(a.id);
+      const [tb, vb] = customRuleScore(b.id);
+      return ta - tb || va - vb;
+    })
     : [];
   const limit = query.limitPerSource ?? 20;
   const key = JSON.stringify([
@@ -197,18 +248,45 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
     rules.map(r => r.id + '@' + r.baseUrl).sort(), limit,
     query.googleBooksApiKey, query.timeoutMs ?? 'per-source',
   ]);
-  const jobs: Array<{ source: Exclude<BookSource, 'local'>; timeoutMs: number; run: (signal: AbortSignal) => Promise<BookRecord[]> }> = [
+  interface SearchJob {
+    source: Exclude<BookSource, 'local'>;
+    sourceKey: string;
+    host: string;
+    customRuleId?: string;
+    timeoutMs: number;
+    run: (signal: AbortSignal) => Promise<BookRecord[]>;
+  }
+  const jobs: SearchJob[] = [
     ...selected.map(source => {
       const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS[source];
-      return { source, timeoutMs, run: (signal: AbortSignal) => providers[source]({ ...query, timeoutMs }, signal) };
+      return {
+        source,
+        sourceKey: source,
+        host: '',
+        timeoutMs,
+        run: (signal: AbortSignal) => providers[source]({ ...query, timeoutMs }, signal),
+      };
     }),
     ...feeds.map(feed => {
       const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS.opds;
-      return { source: 'opds' as const, timeoutMs, run: (signal: AbortSignal) => searchOpdsFeed(feed, { ...query, timeoutMs }, signal) };
+      return {
+        source: 'opds' as const,
+        sourceKey: 'opds:' + feed.id,
+        host: hostOf(feed.url),
+        timeoutMs,
+        run: (signal: AbortSignal) => searchOpdsFeed(feed, { ...query, timeoutMs }, signal),
+      };
     }),
     ...rules.map(rule => {
       const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS.custom_rule;
-      return { source: 'custom_rule' as const, timeoutMs, run: (signal: AbortSignal) => searchCustomRuleSource(rule, query.query, signal) };
+      return {
+        source: 'custom_rule' as const,
+        sourceKey: 'custom_rule:' + rule.id,
+        host: hostOf(rule.baseUrl),
+        customRuleId: rule.id,
+        timeoutMs,
+        run: (signal: AbortSignal) => searchCustomRuleSource(rule, query.query, signal),
+      };
     }),
   ];
   const all: BookRecord[] = [];
@@ -231,20 +309,38 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
     if (firstHit || chunks.length >= jobs.length || remaining <= 0) flush();
     else pending ??= setTimeout(flush, remaining);
   }
-  let next = 0;
-  const overallTimeoutMs = Math.min(30_000, Math.max(15_000, (query.timeoutMs ?? 12_000) * 2));
+  const uniqueHosts = new Set(jobs.map(j => j.host).filter(Boolean)).size;
+  const isCustomMultiHost = selected.length === 0 && uniqueHosts > 1 && (rules.length + feeds.length) > 10;
+  const overallTimeoutMs = query.timeoutMs === undefined && selected.length === 0 && (rules.length + feeds.length) > 10
+    ? 60_000
+    : Math.min(30_000, Math.max(15_000, (query.timeoutMs ?? 12_000) * 2));
+  const concurrency = isCustomMultiHost ? MAX_CONCURRENT_CUSTOM_SOURCES : MAX_CONCURRENT_SOURCES;
+  const enforceHostCap = uniqueHosts > 1;
+  let lastSource: Exclude<BookSource, 'local'> = jobs[0]?.source ?? 'opds';
   const deadline = setTimeout(() => {
     if (controller.signal.aborted || chunks.length >= jobs.length) return;
-    const error = '搜索已达总时限';
+    const hasAnySuccess = all.length > 0 || chunks.some(c => c.status.state === 'done');
+    const error = hasAnySuccess ? '部分书源响应超时' : '搜索已达总时限';
     controller.abort(new Error(error));
-    const source = jobs[next - 1].source;
-    onEvent({ searchId, source, items: [], merged: dedupeAndRankBooks(all, query), done: true,
-      status: { source, state: 'error', count: 0, latencyMs: overallTimeoutMs, error },
+    onEvent({
+      searchId,
+      source: lastSource,
+      items: [],
+      merged: dedupeAndRankBooks(all, query),
+      done: true,
+      status: {
+        source: lastSource,
+        sourceKey: '__deadline__',
+        state: hasAnySuccess ? 'done' : 'error',
+        count: 0,
+        latencyMs: overallTimeoutMs,
+        error,
+      },
     });
   }, overallTimeoutMs);
   try {
     if (!jobs.length) {
-      emit({ source: 'opds', items: [], status: { source: 'opds', state: 'done', count: 0 } });
+      emit({ source: 'opds', items: [], status: { source: 'opds', sourceKey: 'opds', state: 'done', count: 0 } });
       return;
     }
     const hit = results.get(key);
@@ -256,22 +352,74 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
         return;
       }
     }
+    const unclaimed = jobs.map((_, idx) => idx);
+    const inFlightByHost = new Map<string, number>();
+    const waiters: Array<() => void> = [];
+    const wakeWaiters = () => {
+      while (waiters.length) waiters.shift()!();
+    };
+    const tryClaimSync = (): SearchJob | null => {
+      for (let i = 0; i < unclaimed.length; i++) {
+        const job = jobs[unclaimed[i]];
+        const activeHostCount = enforceHostCap && job.host ? (inFlightByHost.get(job.host) ?? 0) : 0;
+        if (!enforceHostCap || !job.host || activeHostCount < MAX_CONCURRENT_PER_HOST) {
+          unclaimed.splice(i, 1);
+          if (enforceHostCap && job.host) inFlightByHost.set(job.host, activeHostCount + 1);
+          return job;
+        }
+      }
+      return null;
+    };
     async function worker() {
-      while (!controller.signal.aborted && next < jobs.length) {
-        const { source, timeoutMs, run } = jobs[next++];
+      while (!controller.signal.aborted && unclaimed.length > 0) {
+        const job = tryClaimSync();
+        if (!job) {
+          await new Promise<void>(resolve => {
+            const onAbort = () => resolve();
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            waiters.push(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            });
+          });
+          continue;
+        }
+        lastSource = job.source;
         const start = Date.now();
         let items: BookRecord[] = [];
         let error: string | undefined;
         try {
-          const books = await timedSearch(run, controller.signal, timeoutMs);
+          const books = await timedSearch(job.run, controller.signal, job.timeoutMs);
           items = books.filter(b => matches(b, query)).slice(0, limit);
-        } catch (err) { error = err instanceof Error ? err.message : String(err); }
-        emit({ source, items,
-          status: { source, state: error ? 'error' : 'done', count: items.length, latencyMs: Date.now() - start, error },
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (enforceHostCap && job.host) {
+            const left = (inFlightByHost.get(job.host) ?? 1) - 1;
+            if (left <= 0) inFlightByHost.delete(job.host);
+            else inFlightByHost.set(job.host, left);
+            wakeWaiters();
+          }
+        }
+        const latencyMs = Date.now() - start;
+        if (job.customRuleId && !controller.signal.aborted) {
+          recordCustomSourceHealth(job.customRuleId, !error, items.length, latencyMs);
+        }
+        emit({
+          source: job.source,
+          items,
+          status: {
+            source: job.source,
+            sourceKey: job.sourceKey,
+            state: error ? 'error' : 'done',
+            count: items.length,
+            latencyMs,
+            error,
+          },
         });
       }
     }
-    await Promise.all(Array.from({ length: Math.min(jobs.length, MAX_CONCURRENT_SOURCES) }, worker));
+    await Promise.all(Array.from({ length: Math.min(jobs.length, concurrency) }, worker));
     if (!controller.signal.aborted && chunks.some(c => c.status.state === 'done')) {
       results.set(key, { expires: Date.now() + 90000, chunks });
       if (results.size > 64) results.delete(results.keys().next().value!);

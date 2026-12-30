@@ -1,7 +1,7 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { customImportLimitError, MAX_CUSTOM_IMPORT_BYTES, utf8ByteLength } from '../shared/customSourceParser';
-import { isAllowedExternalUrl, type HttpRequestOptions, type HttpTransport, type LargeTextRequestOptions } from '../main/net/httpClient';
+import { decodeResponseBytes, isAllowedExternalUrl, normalizeCharsetLabel, prepareRequestHeaders, type HttpRequestOptions, type HttpTextResponse, type HttpTransport, type LargeTextRequestOptions } from '../main/net/httpClient';
 
 const USER_AGENT = 'LuminaFolio/1.0 (Global Free Legal Book Reader; Android)';
 const MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024;
@@ -62,35 +62,56 @@ function assertAllowedUrl(url: string, signal?: AbortSignal): void {
 export function createCapacitorHttpTransport(): HttpTransport {
   return {
     fetchLargeText: downloadLargeText,
-    async fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string> {
+    async fetchTextWithMeta(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<HttpTextResponse> {
       assertAllowedUrl(url, opts.signal);
       const timeout = opts.timeoutMs ?? defaultTimeoutMs;
-      const headers = { 'User-Agent': USER_AGENT, ...opts.headers };
+      const method = opts.method ?? 'GET';
+      const headers = prepareRequestHeaders(opts.headers, method, opts.body, USER_AGENT);
+      const explicitCharset = normalizeCharsetLabel(opts.charset);
+      const useBinary = Boolean(explicitCharset && explicitCharset !== 'utf-8');
+      const responseType = useBinary ? 'arraybuffer' : 'text';
       const res = await raceAbort(
-        opts.method === 'POST'
+        method === 'POST'
           ? CapacitorHttp.post({
             url,
             headers,
             data: opts.body,
             connectTimeout: timeout,
             readTimeout: timeout,
-            responseType: 'text',
+            responseType,
           })
           : CapacitorHttp.get({
             url,
             headers,
             connectTimeout: timeout,
             readTimeout: timeout,
-            responseType: 'text',
+            responseType,
           }),
         opts.signal,
       );
       if (res.status < 200 || res.status >= 300) {
         throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
       }
-      if (typeof res.data === 'string') return res.data;
-      if (res.data === undefined || res.data === null) return '';
-      return JSON.stringify(res.data);
+      const resHeaders = res.headers ?? {};
+      const contentType = resHeaders['content-type'] ?? resHeaders['Content-Type'] ?? null;
+      const finalUrl = res.url && isAllowedExternalUrl(res.url) ? res.url : url;
+      let text: string;
+      if (res.data instanceof Uint8Array) {
+        text = decodeResponseBytes(res.data, contentType, explicitCharset);
+      } else if (res.data instanceof ArrayBuffer) {
+        text = decodeResponseBytes(new Uint8Array(res.data), contentType, explicitCharset);
+      } else if (typeof res.data === 'string') {
+        text = useBinary ? decodeResponseBytes(base64ToUint8Array(res.data), contentType, explicitCharset) : res.data;
+      } else if (res.data === undefined || res.data === null) {
+        text = '';
+      } else {
+        text = JSON.stringify(res.data);
+      }
+      return { text, finalUrl };
+    },
+
+    async fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string> {
+      return (await this.fetchTextWithMeta!(url, opts, defaultTimeoutMs)).text;
     },
 
     async fetchBytes(

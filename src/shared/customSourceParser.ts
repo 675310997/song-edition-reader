@@ -296,10 +296,18 @@ function parseRemoveSelectors(raw: unknown): string[] | { error: string } {
   return out;
 }
 
+function sanitizeCharset(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || cleaned.length > 32 || !/^[a-z0-9][a-z0-9_-]*$/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
 function parseSearchUrlField(raw: string): {
   url: string;
   method?: 'GET' | 'POST';
   body?: string;
+  charset?: string;
   headers?: Record<string, string>;
   error?: string;
 } {
@@ -321,6 +329,7 @@ function parseSearchUrlField(raw: string): {
       url,
       method,
       body: typeof parsed.body === 'string' ? parsed.body : undefined,
+      charset: sanitizeCharset(parsed.charset),
       headers: sanitizeHeaders(parsed.headers),
     };
   } catch {
@@ -359,6 +368,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
   let searchUrl = pickString(searchObj, ['url']) || pickString(raw, ['searchUrl']);
   let method = searchObj.method;
   let body = searchObj.body;
+  let charset = searchObj.charset ?? searchAlias.charset;
   let searchHeaders = searchObj.headers;
   if (searchUrl) {
     const parsed = parseSearchUrlField(searchUrl);
@@ -366,6 +376,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
     searchUrl = parsed.url;
     method = method ?? parsed.method;
     body = typeof body === 'string' ? body : parsed.body;
+    charset = charset ?? parsed.charset;
     searchHeaders = searchHeaders ?? parsed.headers;
   }
 
@@ -373,6 +384,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
     url: searchUrl,
     method,
     body,
+    charset,
     headers: searchHeaders,
     format: searchObj.format ?? searchAlias.format,
     list: pickString(searchObj, ['list']) || pickString(searchAlias, ['bookList', 'items', 'list']),
@@ -382,6 +394,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
     cover: pickString(searchObj, ['cover']) || pickString(searchAlias, ['coverUrl', 'cover']) || undefined,
     intro: pickString(searchObj, ['intro']) || pickString(searchAlias, ['intro']) || undefined,
     kind: pickString(searchObj, ['kind']) || pickString(searchAlias, ['kind']) || undefined,
+    lastChapter: pickString(searchObj, ['lastChapter']) || pickString(searchAlias, ['lastChapter']) || undefined,
     language: pickString(searchObj, ['language']) || pickString(searchAlias, ['language']) || undefined,
   };
 
@@ -401,6 +414,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
     list: pickString(tocObj, ['list']) || pickString(tocAlias, ['chapterList', 'list']),
     title: pickString(tocObj, ['title']) || pickString(tocAlias, ['chapterName', 'title']),
     url: pickString(tocObj, ['url']) || pickString(tocAlias, ['chapterUrl', 'url']),
+    nextTocUrl: pickString(tocObj, ['nextTocUrl']) || pickString(tocAlias, ['nextTocUrl']) || undefined,
     reverse: tocObj.reverse ?? tocAlias.reverse,
   };
 
@@ -408,6 +422,7 @@ function normalizeDeclarative(raw: Record<string, unknown>): Record<string, unkn
     format: contentObj.format ?? contentAlias.format,
     headers: contentObj.headers ?? contentAlias.headers,
     body: pickString(contentObj, ['body']) || pickString(contentAlias, ['content', 'body', 'selector']),
+    nextContentUrl: pickString(contentObj, ['nextContentUrl']) || pickString(contentAlias, ['nextContentUrl']) || undefined,
     removeSelectors: contentObj.removeSelectors ?? contentAlias.removeSelectors,
     replacePatterns: contentObj.replacePatterns ?? contentAlias.replacePatterns ??
       contentObj.replaceRegex ?? contentAlias.replaceRegex,
@@ -510,6 +525,7 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
     url: searchUrl,
     method,
     body: typeof searchRaw.body === 'string' ? searchRaw.body : undefined,
+    charset: sanitizeCharset(searchRaw.charset),
     headers: sanitizeHeaders(searchRaw.headers),
     format: parseFormat(searchRaw.format),
     list,
@@ -519,6 +535,7 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
     cover: optionalSelector(searchRaw.cover),
     intro: optionalSelector(searchRaw.intro),
     kind: optionalSelector(searchRaw.kind),
+    lastChapter: optionalSelector(searchRaw.lastChapter),
     language: optionalSelector(searchRaw.language),
   };
 
@@ -545,6 +562,7 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
     list: tocList,
     title: tocTitle,
     url: tocUrlSel,
+    nextTocUrl: optionalSelector(tocRaw.nextTocUrl),
     reverse: tocRaw.reverse === true,
   };
 
@@ -552,6 +570,7 @@ export function validateCustomRuleSource(raw: unknown): { ok: true; rule: Custom
     format: parseFormat(contentRaw.format),
     headers: sanitizeHeaders(contentRaw.headers),
     body,
+    nextContentUrl: optionalSelector(contentRaw.nextContentUrl),
     removeSelectors: removeSelectors.length ? removeSelectors : undefined,
     replacePatterns: replacePatterns.length ? replacePatterns : undefined,
   };

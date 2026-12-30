@@ -1112,7 +1112,7 @@ describe('Wave 3 custom source audit regressions', () => {
     const timeoutToken = { marker: 'custom-search-35s' };
     let capturedTimeout: (() => void) | null = null;
     window.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...rest: any[]) => {
-      if (ms === 35_000) {
+      if (ms === 70_000) {
         capturedTimeout = () => fn(...rest);
         return timeoutToken as any;
       }

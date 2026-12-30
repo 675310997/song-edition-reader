@@ -446,7 +446,7 @@ export function querySelectorAll(root: HtmlNode, selector: string): HtmlNode[] {
 
 export function removeMatchingNodes(root: HtmlNode, selectors: string[]): void {
   for (const selector of selectors) {
-    for (const node of querySelectorAll(root, selector)) {
+    for (const node of selectHtmlNodes(root, selector)) {
       if (!node.parent) continue;
       node.parent.children = node.parent.children.filter((child) => child !== node);
       node.parent = null;
@@ -454,78 +454,753 @@ export function removeMatchingNodes(root: HtmlNode, selectors: string[]): void {
   }
 }
 
-function applyReplace(value: string, pattern: string, replacement: string): string {
-  if (!isSafeRegexPattern(pattern)) return value;
+interface RegexSpec {
+  pattern: string;
+  replacement: string;
+  firstOnly: boolean;
+}
+
+function splitRegexSuffix(raw: string): { body: string; regex?: RegexSpec } {
+  const hash = raw.indexOf('##');
+  if (hash < 0) return { body: raw.trim() };
+  const body = raw.slice(0, hash).trim();
+  let rest = raw.slice(hash + 2);
+  let firstOnly = false;
+  if (rest.endsWith('###')) {
+    firstOnly = true;
+    rest = rest.slice(0, -3);
+  }
+  const sep = rest.indexOf('##');
+  const pattern = sep >= 0 ? rest.slice(0, sep) : rest;
+  const replacement = sep >= 0 ? rest.slice(sep + 2) : '';
+  return {
+    body,
+    regex: pattern ? { pattern, replacement, firstOnly } : undefined,
+  };
+}
+
+function applyRegexSpec(value: string, regex?: RegexSpec): string {
+  if (!regex || !regex.pattern) return value;
+  if (!isSafeRegexPattern(regex.pattern)) return value;
   try {
-    return value.replace(new RegExp(pattern, 'g'), replacement);
+    return value.replace(new RegExp(regex.pattern, regex.firstOnly ? '' : 'g'), regex.replacement);
   } catch {
     return value;
   }
 }
 
-function normalizeLegadoExpr(expr: string): { selector: string; index?: number; mode?: string; replace?: { pattern: string; replacement: string } } {
-  let text = expr.trim();
-  let replace: { pattern: string; replacement: string } | undefined;
-  const hash = text.indexOf('##');
-  if (hash >= 0) {
-    const parts = text.slice(hash).split('##').slice(1);
-    if (parts[0]) replace = { pattern: parts[0], replacement: parts[1] ?? '' };
-    text = text.slice(0, hash);
+function splitTopLevel(input: string, delimiter: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  let bracket = 0;
+  let paren = 0;
+  let brace = 0;
+  const len = input.length;
+  const dlen = delimiter.length;
+  for (let i = 0; i < len; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '[') { bracket += 1; continue; }
+    if (ch === ']') { bracket = Math.max(0, bracket - 1); continue; }
+    if (ch === '(') { paren += 1; continue; }
+    if (ch === ')') { paren = Math.max(0, paren - 1); continue; }
+    if (ch === '{') { brace += 1; continue; }
+    if (ch === '}') { brace = Math.max(0, brace - 1); continue; }
+    if (!bracket && !paren && !brace && input.startsWith(delimiter, i)) {
+      out.push(input.slice(start, i));
+      i += dlen - 1;
+      start = i + 1;
+    }
   }
-  let mode: string | undefined;
-  const at = text.lastIndexOf('@');
-  if (at >= 0) {
-    mode = text.slice(at + 1).trim();
-    text = text.slice(0, at).trim();
+  out.push(input.slice(start));
+  return out;
+}
+
+function stripLegadoPut(expr: string): string {
+  return expr.replace(/@put:\s*\{[^}]*\}/gi, '').trim();
+}
+
+function dedupeNodes(nodes: HtmlNode[]): HtmlNode[] {
+  const seen = new Set<HtmlNode>();
+  const out: HtmlNode[] = [];
+  for (const n of nodes) {
+    if (!seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
   }
-  if (text === 'textNodes') {
-    return { selector: '.', mode: mode ?? 'ownText', replace };
+  return out;
+}
+
+function interleaveNodes(lists: HtmlNode[][]): HtmlNode[] {
+  const max = lists.reduce((m, l) => Math.max(m, l.length), 0);
+  const out: HtmlNode[] = [];
+  const seen = new Set<HtmlNode>();
+  for (let i = 0; i < max; i++) {
+    for (const list of lists) {
+      const item = list[i];
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
   }
-  const classIdx = /^class\.([^.]+)(?:\.(\d+))?$/.exec(text);
-  if (classIdx) return { selector: '.' + classIdx[1], index: classIdx[2] != null ? Number(classIdx[2]) : undefined, mode, replace };
-  const tagIdx = /^tag\.([^.]+)(?:\.(\d+))?$/.exec(text);
-  if (tagIdx) return { selector: tagIdx[1], index: tagIdx[2] != null ? Number(tagIdx[2]) : undefined, mode, replace };
-  const idSel = /^id\.([^\s]+)$/.exec(text);
-  if (idSel) return { selector: '#' + idSel[1], mode, replace };
-  return { selector: text || '.', mode, replace };
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Declarative XPath Subset Evaluator
+// ---------------------------------------------------------------------------
+
+interface XPathStep {
+  axis: 'descendant' | 'child' | 'self' | 'parent';
+  test: string;
+  predicates: string[];
+}
+
+function isXPathExpr(expr: string): boolean {
+  const t = expr.trim();
+  if (/^@xpath:/i.test(t)) return true;
+  if (t.startsWith('//') || t.startsWith('./')) return true;
+  if (t.startsWith('/') && /^\/(?:[a-zA-Z_*@]|text\(\)|\.\.)/.test(t)) return true;
+  return false;
+}
+
+function parseXPathSteps(raw: string): XPathStep[] {
+  let s = raw.trim().replace(/^@xpath:/i, '').trim();
+  const steps: XPathStep[] = [];
+  let i = 0;
+  const len = s.length;
+
+  while (i < len) {
+    let axis: XPathStep['axis'] = 'child';
+    if (s.startsWith('//', i)) {
+      axis = 'descendant';
+      i += 2;
+    } else if (s.startsWith('./', i)) {
+      axis = 'child';
+      i += 2;
+    } else if (s[i] === '/') {
+      axis = 'child';
+      i += 1;
+    }
+    if (i >= len) break;
+
+    let testStart = i;
+    let quote: string | null = null;
+    let paren = 0;
+    while (i < len) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === '\\') { i += 1; } else if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
+      if (ch === '(') { paren += 1; i += 1; continue; }
+      if (ch === ')') { paren = Math.max(0, paren - 1); i += 1; continue; }
+      if (!paren && (ch === '/' || ch === '[')) break;
+      i += 1;
+    }
+    const test = s.slice(testStart, i).trim();
+    const predicates: string[] = [];
+    while (i < len && s[i] === '[') {
+      i += 1;
+      const pStart = i;
+      let depth = 1;
+      let pQuote: string | null = null;
+      while (i < len && depth > 0) {
+        const ch = s[i];
+        if (pQuote) {
+          if (ch === '\\') { i += 1; } else if (ch === pQuote) pQuote = null;
+        } else if (ch === '"' || ch === "'") {
+          pQuote = ch;
+        } else if (ch === '[') {
+          depth += 1;
+        } else if (ch === ']') {
+          depth -= 1;
+        }
+        i += 1;
+      }
+      predicates.push(s.slice(pStart, i - 1).trim());
+    }
+    if (test === '.') {
+      steps.push({ axis: 'self', test: '.', predicates });
+    } else if (test === '..') {
+      steps.push({ axis: 'parent', test: '..', predicates });
+    } else if (test) {
+      steps.push({ axis, test, predicates });
+    }
+  }
+  return steps;
+}
+
+function unquoteXPath(raw: string): string {
+  const t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+function splitXPathLogic(expr: string, op: 'and' | 'or'): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  let paren = 0;
+  const re = new RegExp('^\\s+' + op + '\\s+', 'i');
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren += 1; continue; }
+    if (ch === ')') { paren = Math.max(0, paren - 1); continue; }
+    if (!paren) {
+      const m = re.exec(expr.slice(i));
+      if (m) {
+        out.push(expr.slice(start, i).trim());
+        i += m[0].length - 1;
+        start = i + 1;
+      }
+    }
+  }
+  out.push(expr.slice(start).trim());
+  return out;
+}
+
+function evalXPathPredicate(pred: string, node: HtmlNode, index: number, total: number): boolean {
+  const trimmed = pred.trim();
+  if (!trimmed) return true;
+  const orParts = splitXPathLogic(trimmed, 'or');
+  if (orParts.length > 1) return orParts.some((p) => evalXPathPredicate(p, node, index, total));
+  const andParts = splitXPathLogic(trimmed, 'and');
+  if (andParts.length > 1) return andParts.every((p) => evalXPathPredicate(p, node, index, total));
+
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    return evalXPathPredicate(trimmed.slice(1, -1), node, index, total);
+  }
+  const notMatch = /^not\s*\((.*)\)$/i.exec(trimmed);
+  if (notMatch) {
+    return !evalXPathPredicate(notMatch[1], node, index, total);
+  }
+
+  // 1-based numeric index: [1]
+  if (/^\d+$/.test(trimmed)) {
+    return index + 1 === Number(trimmed);
+  }
+  // [last()] or [last()-k]
+  const lastMatch = /^last\(\)(?:\s*-\s*(\d+))?$/i.exec(trimmed);
+  if (lastMatch) {
+    const offset = lastMatch[1] ? Number(lastMatch[1]) : 0;
+    return index + 1 === total - offset;
+  }
+  // [position() > 1], [position() >= 2], etc.
+  const posMatch = /^position\(\)\s*(>=|<=|!=|>|<|=)\s*(\d+)$/i.exec(trimmed);
+  if (posMatch) {
+    const pos = index + 1;
+    const rhs = Number(posMatch[2]);
+    switch (posMatch[1]) {
+      case '>': return pos > rhs;
+      case '>=': return pos >= rhs;
+      case '<': return pos < rhs;
+      case '<=': return pos <= rhs;
+      case '=': return pos === rhs;
+      case '!=': return pos !== rhs;
+    }
+  }
+  // contains(@attr, 'val') or contains(text(), 'val') or contains(., 'val')
+  const containsMatch = /^contains\s*\(\s*([^,]+)\s*,\s*(.+)\s*\)$/i.exec(trimmed);
+  if (containsMatch) {
+    const lhs = containsMatch[1].trim();
+    const rhs = unquoteXPath(containsMatch[2]);
+    if (lhs.startsWith('@')) {
+      return (node.attrs[lhs.slice(1).toLowerCase()] ?? '').includes(rhs);
+    }
+    if (lhs === 'text()' || lhs === '.') {
+      return nodeTextContent(node).includes(rhs);
+    }
+    return false;
+  }
+  // starts-with(@attr, 'val')
+  const startsMatch = /^starts-with\s*\(\s*([^,]+)\s*,\s*(.+)\s*\)$/i.exec(trimmed);
+  if (startsMatch) {
+    const lhs = startsMatch[1].trim();
+    const rhs = unquoteXPath(startsMatch[2]);
+    if (lhs.startsWith('@')) {
+      return (node.attrs[lhs.slice(1).toLowerCase()] ?? '').startsWith(rhs);
+    }
+    if (lhs === 'text()' || lhs === '.') {
+      return nodeTextContent(node).trim().startsWith(rhs);
+    }
+    return false;
+  }
+  // @attr = 'val' or @attr != 'val'
+  const attrCmp = /^@([a-zA-Z0-9_:-]+)\s*(!=|=)\s*(.+)$/.exec(trimmed);
+  if (attrCmp) {
+    const val = node.attrs[attrCmp[1].toLowerCase()] ?? '';
+    const rhs = unquoteXPath(attrCmp[3]);
+    return attrCmp[2] === '=' ? val === rhs : val !== rhs;
+  }
+  // text() = 'val' or text() != 'val'
+  const textCmp = /^(?:text\(\)|\.)\s*(!=|=)\s*(.+)$/.exec(trimmed);
+  if (textCmp) {
+    const val = nodeTextContent(node).trim();
+    const rhs = unquoteXPath(textCmp[2]);
+    return textCmp[1] === '=' ? val === rhs : val !== rhs;
+  }
+  // @attr (existence)
+  const attrExists = /^@([a-zA-Z0-9_:-]+)$/.exec(trimmed);
+  if (attrExists) {
+    return attrExists[1].toLowerCase() in node.attrs;
+  }
+  // child tag existence: [a]
+  if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(trimmed)) {
+    const tag = trimmed.toLowerCase();
+    return elementChildren(node).some((c) => c.tag === tag);
+  }
+  return false;
+}
+
+function evalXPath(root: HtmlNode, rawExpr: string): { nodes: HtmlNode[]; values: string[] } {
+  const steps = parseXPathSteps(rawExpr);
+  if (!steps.length) return { nodes: [], values: [] };
+  let current: HtmlNode[] = [root];
+
+  for (let sIdx = 0; sIdx < steps.length; sIdx++) {
+    const step = steps[sIdx];
+    const isLast = sIdx === steps.length - 1;
+
+    if (step.test.startsWith('@')) {
+      const attrName = step.test.slice(1).toLowerCase();
+      const values: string[] = [];
+      for (const node of current) {
+        if (step.axis === 'descendant') {
+          const visit = (el: HtmlNode) => {
+            const v = (el.attrs[attrName] ?? '').trim();
+            if (v) values.push(v);
+          };
+          if (node.type === 'element') visit(node);
+          walkElements(node, visit);
+        } else {
+          const v = (node.attrs[attrName] ?? '').trim();
+          if (v) values.push(v);
+        }
+      }
+      return { nodes: current, values };
+    }
+
+    if (step.test === 'text()') {
+      const values: string[] = [];
+      for (const node of current) {
+        const text = (step.axis === 'descendant' ? nodeTextContent(node) : (nodeOwnText(node) || nodeTextContent(node)))
+          .replace(/\s+/g, ' ').trim();
+        if (text) values.push(text);
+      }
+      return { nodes: current, values };
+    }
+
+    const tag = step.test.toLowerCase();
+    const nextAll: HtmlNode[] = [];
+    for (const node of current) {
+      let candidates: HtmlNode[] = [];
+      if (step.axis === 'self') {
+        candidates = [node];
+      } else if (step.axis === 'parent') {
+        if (node.parent) candidates = [node.parent];
+      } else if (step.axis === 'descendant') {
+        const matches: HtmlNode[] = [];
+        const visit = (el: HtmlNode) => {
+          if (tag === '*' || el.tag === tag) matches.push(el);
+        };
+        if (node.type === 'element') visit(node);
+        walkElements(node, visit);
+        candidates = matches;
+      } else {
+        candidates = elementChildren(node).filter((c) => tag === '*' || c.tag === tag);
+      }
+
+      for (const pred of step.predicates) {
+        const total = candidates.length;
+        candidates = candidates.filter((cand, idx) => evalXPathPredicate(pred, cand, idx, total));
+      }
+      nextAll.push(...candidates);
+    }
+    current = dedupeNodes(nextAll);
+    if (!current.length) return { nodes: [], values: [] };
+    if (isLast) return { nodes: current, values: [] };
+  }
+  return { nodes: current, values: [] };
+}
+
+// ---------------------------------------------------------------------------
+// Legado Chained HTML Rule Engine
+// ---------------------------------------------------------------------------
+
+interface IndexFilter {
+  exclude: boolean;
+  indices: number[];
+  slice?: { start?: number; end?: number; step?: number };
+}
+
+function parseIndexListSpec(spec: string, exclude: boolean): IndexFilter | null {
+  const cleaned = spec.trim();
+  if (!cleaned) return null;
+  if (/^-?\d*\s*:\s*-?\d*(?:\s*:\s*-?\d*)?$/.test(cleaned)) {
+    const parts = cleaned.split(':').map((p) => p.trim());
+    const start = parts[0] !== '' ? Number(parts[0]) : undefined;
+    const end = parts[1] !== '' ? Number(parts[1]) : undefined;
+    const step = parts[2] && parts[2] !== '' ? Number(parts[2]) : undefined;
+    if ((start !== undefined && Number.isNaN(start)) || (end !== undefined && Number.isNaN(end))) return null;
+    // Legado !0:1 excludes indices 0 and 1 (or range); [0:5] slices 0..4
+    if (exclude && start !== undefined && end !== undefined && step === undefined) {
+      const indices: number[] = [];
+      const lo = Math.min(start, end);
+      const hi = Math.max(start, end);
+      if (lo >= 0 && hi >= 0 && hi - lo <= 100) {
+        for (let k = lo; k <= hi; k++) indices.push(k);
+        return { exclude: true, indices };
+      }
+      return { exclude: true, indices: [start, end] };
+    }
+    return { exclude, indices: [], slice: { start, end, step } };
+  }
+  if (/^-?\d+(?:\s*[,:]\s*-?\d+)*$/.test(cleaned)) {
+    const indices = cleaned.split(/[,:]/).map((n) => Number(n.trim())).filter((n) => !Number.isNaN(n));
+    return { exclude, indices };
+  }
+  return null;
+}
+
+function applyIndexFilter(nodes: HtmlNode[], filter?: IndexFilter): HtmlNode[] {
+  if (!filter || !nodes.length) return nodes;
+  const len = nodes.length;
+  const resolveIdx = (idx: number) => (idx < 0 ? len + idx : idx);
+
+  if (filter.slice) {
+    const start = filter.slice.start !== undefined ? resolveIdx(filter.slice.start) : 0;
+    const end = filter.slice.end !== undefined ? resolveIdx(filter.slice.end) : len;
+    const step = filter.slice.step && filter.slice.step > 0 ? filter.slice.step : 1;
+    const selected = new Set<number>();
+    for (let i = Math.max(0, start); i < Math.min(len, end); i += step) {
+      selected.add(i);
+    }
+    return filter.exclude
+      ? nodes.filter((_, idx) => !selected.has(idx))
+      : nodes.filter((_, idx) => selected.has(idx));
+  }
+
+  if (filter.exclude) {
+    const excluded = new Set(filter.indices.map(resolveIdx));
+    return nodes.filter((_, idx) => !excluded.has(idx));
+  }
+
+  const out: HtmlNode[] = [];
+  for (const rawIdx of filter.indices) {
+    const resolved = resolveIdx(rawIdx);
+    if (resolved >= 0 && resolved < len) out.push(nodes[resolved]);
+  }
+  return out;
+}
+
+function stripTrailingIndexFilter(step: string): { base: string; filter?: IndexFilter } {
+  let text = step.trim();
+
+  // 1. Trailing bracket index/slice: [0], [-1], [0:5], [!0], [!0:2]
+  // Only match numeric/slice brackets so CSS attribute selectors like [style*='margin'] stay untouched.
+  const bracketMatch = /^(.*?)\[(!?\s*-?\d*(?:\s*[:,]\s*-?\d*)*)\]$/.exec(text);
+  if (bracketMatch && /\d/.test(bracketMatch[2])) {
+    const inner = bracketMatch[2].trim();
+    const exclude = inner.startsWith('!');
+    const parsed = parseIndexListSpec(exclude ? inner.slice(1) : inner, exclude);
+    if (parsed) {
+      return { base: bracketMatch[1].trim(), filter: parsed };
+    }
+  }
+
+  // 2. Trailing exclusion: !0, !0:1, !-1, !0,2
+  const exclMatch = /^(.*?)!(-?\d+(?:\s*[:,]\s*-?\d+)*)$/.exec(text);
+  if (exclMatch) {
+    const parsed = parseIndexListSpec(exclMatch[2], true);
+    if (parsed) {
+      return { base: exclMatch[1].trim(), filter: parsed };
+    }
+  }
+
+  // 3. Trailing numeric dot index: a.0, tag.span.0, class.foo.-1, .odd.1, div.item.0
+  // Distinguish pure numeric index (.0, .-1) from CSS classes like .col-6 or .list_1.
+  const dotMatch = /^(.*)\.(-?\d+)$/.exec(text);
+  if (dotMatch && dotMatch[1]) {
+    const idx = Number(dotMatch[2]);
+    if (!Number.isNaN(idx)) {
+      return { base: dotMatch[1].trim(), filter: { exclude: false, indices: [idx] } };
+    }
+  }
+
+  return { base: text };
+}
+
+function selectSingleStep(node: HtmlNode, rawStep: string): HtmlNode[] {
+  const { base, filter } = stripTrailingIndexFilter(rawStep);
+  if (!base || base === '.') return applyIndexFilter([node], filter);
+
+  let matched: HtmlNode[] = [];
+  if (base === 'children') {
+    matched = elementChildren(node);
+  } else if (base.startsWith('text.')) {
+    const needle = base.slice(5);
+    const out: HtmlNode[] = [];
+    const visit = (el: HtmlNode) => {
+      if (nodeTextContent(el).includes(needle)) out.push(el);
+    };
+    if (node.type === 'element') visit(node);
+    walkElements(node, visit);
+    matched = out;
+  } else if (base.startsWith('class.')) {
+    const classPart = base.slice(6).trim();
+    const css = classPart.split(/\s+/).filter(Boolean).map((c) => '.' + c).join('');
+    matched = css ? querySelectorAll(node, css) : [];
+  } else if (base.startsWith('id.')) {
+    const idPart = base.slice(3).trim();
+    matched = idPart ? querySelectorAll(node, '#' + idPart) : [];
+  } else if (base.startsWith('tag.')) {
+    const tagPart = base.slice(4).trim();
+    matched = tagPart ? querySelectorAll(node, tagPart) : [];
+  } else {
+    matched = querySelectorAll(node, base);
+    if (!matched.length && node.type === 'element') {
+      const fake = createNode('document');
+      appendChild(fake, node);
+      const savedParent = node.parent;
+      // Restore parent immediately after matching self in fragment context.
+      try {
+        matched = querySelectorAll(fake, base).filter((item) => item === node || nodeTextContent(node).includes(nodeTextContent(item)));
+        if (!matched.includes(node) && matchSelf(node, base)) {
+          matched = [node, ...matched.filter((item) => item !== node)];
+        }
+      } finally {
+        node.parent = savedParent;
+        fake.children = [];
+      }
+    }
+  }
+  return applyIndexFilter(matched, filter);
+}
+
+const KNOWN_EXTRACTION_MODES = new Set([
+  'text', 'textnodes', 'owntext', 'html', 'all', 'outerhtml',
+  'href', 'src', 'title', 'alt', 'content', 'value',
+  'data-src', 'data-original', 'data-lazy-src', 'data-actualsrc', 'data-echo', 'data-url',
+]);
+
+function isExtractionModeToken(token: string): boolean {
+  const lower = token.trim().toLowerCase();
+  if (!lower) return false;
+  if (KNOWN_EXTRACTION_MODES.has(lower)) return true;
+  if (lower.startsWith('data-')) return true;
+  return false;
+}
+
+function selectChainNodes(root: HtmlNode, chainExpr: string): HtmlNode[] {
+  let text = stripLegadoPut(chainExpr.trim()).replace(/^[+-]/, '').trim();
+  if (!text) return [];
+  if (isXPathExpr(text)) {
+    return evalXPath(root, text).nodes;
+  }
+  if (/^@css:/i.test(text)) {
+    const css = text.slice(5).trim();
+    return css ? querySelectorAll(root, css) : [];
+  }
+  const steps = splitTopLevel(text, '@').map((s) => s.trim()).filter(Boolean);
+  if (!steps.length) return [];
+  let current: HtmlNode[] = [root];
+  for (const step of steps) {
+    const next: HtmlNode[] = [];
+    for (const node of current) {
+      next.push(...selectSingleStep(node, step));
+    }
+    current = dedupeNodes(next);
+    if (!current.length) return [];
+  }
+  return current;
+}
+
+export function selectHtmlNodes(root: HtmlNode, expr: string): HtmlNode[] {
+  try {
+    if (!root || typeof expr !== 'string' || !expr.trim()) return [];
+    const { body } = splitRegexSuffix(expr);
+    if (!body) return [];
+
+    // 1. Fallback combinator ||
+    const orParts = splitTopLevel(body, '||').map((p) => p.trim()).filter(Boolean);
+    if (orParts.length > 1) {
+      for (const part of orParts) {
+        const matched = selectHtmlNodes(root, part);
+        if (matched.length) return matched;
+      }
+      return [];
+    }
+
+    // 2. Interleave combinator %%
+    const pctParts = splitTopLevel(body, '%%').map((p) => p.trim()).filter(Boolean);
+    if (pctParts.length > 1) {
+      return interleaveNodes(pctParts.map((part) => selectHtmlNodes(root, part)));
+    }
+
+    // 3. Combine combinator &&
+    const andParts = splitTopLevel(body, '&&').map((p) => p.trim()).filter(Boolean);
+    if (andParts.length > 1) {
+      return dedupeNodes(andParts.flatMap((part) => selectHtmlNodes(root, part)));
+    }
+
+    return selectChainNodes(root, body);
+  } catch {
+    return [];
+  }
+}
+
+const COVER_FALLBACK_ATTRS = ['data-src', 'data-original', 'data-lazy-src', 'data-actualsrc', 'data-echo'];
+
+function isPlaceholderImageUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return !lower || lower.startsWith('data:image/') || lower === 'about:blank';
 }
 
 function readNodeValue(node: HtmlNode, mode: string): string {
-  switch (mode) {
+  const lower = mode.toLowerCase();
+  switch (lower) {
     case 'html': return nodeInnerHtml(node);
-    case 'ownText':
-    case 'textNodes': return nodeOwnText(node).replace(/\s+/g, ' ').trim();
+    case 'all':
+    case 'outerhtml': return nodeOuterHtml(node);
+    case 'owntext':
+    case 'textnodes': return nodeOwnText(node).replace(/\s+/g, ' ').trim();
     case 'text': return nodeTextContent(node).replace(/\s+/g, ' ').trim();
-    default: return (node.attrs[mode] ?? '').trim();
+    case 'src': {
+      const direct = (node.attrs.src ?? '').trim();
+      if (!isPlaceholderImageUrl(direct)) return direct;
+      for (const attr of COVER_FALLBACK_ATTRS) {
+        const fallback = (node.attrs[attr] ?? '').trim();
+        if (!isPlaceholderImageUrl(fallback)) return fallback;
+      }
+      return direct;
+    }
+    default: return (node.attrs[mode] ?? node.attrs[lower] ?? '').trim();
   }
 }
 
-export function extractHtmlValue(node: HtmlNode, expr: string, defaultMode = 'text'): string {
-  if (!node || typeof expr !== 'string') return '';
-  const alternatives = expr.split('||').map((part) => part.trim()).filter(Boolean);
-  for (const alt of alternatives) {
-    const parsed = normalizeLegadoExpr(alt);
-    const mode = parsed.mode || defaultMode;
-    let targets: HtmlNode[] = [];
-    if (!parsed.selector || parsed.selector === '.') {
-      targets = [node];
-    } else {
-      targets = querySelectorAll(node, parsed.selector);
-      if (!targets.length && node.type === 'element') {
-        // Allow matching the node itself when the selector is relative to a fragment root.
-        const fake = createNode('document');
-        appendChild(fake, node);
-        targets = querySelectorAll(fake, parsed.selector).filter((item) => item === node || nodeTextContent(node).includes(nodeTextContent(item)));
-        if (!targets.includes(node) && matchSelf(node, parsed.selector)) targets = [node, ...targets.filter((item) => item !== node)];
-      }
+function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string): string {
+  const cleaned = stripLegadoPut(branch);
+  const { body, regex } = splitRegexSuffix(cleaned);
+  if (!body) return '';
+
+  // XPath branch
+  if (isXPathExpr(body)) {
+    const res = evalXPath(node, body);
+    const val = res.values.length
+      ? res.values.join(defaultMode === 'html' ? '\n' : ' ').trim()
+      : res.nodes.map((n) => readNodeValue(n, defaultMode)).find(Boolean) ?? '';
+    return val ? applyRegexSpec(val, regex) : '';
+  }
+
+  // @css: explicit CSS branch (may have trailing @mode)
+  if (/^@css:/i.test(body)) {
+    const rest = body.slice(5).trim();
+    const parts = splitTopLevel(rest, '@').map((p) => p.trim());
+    let selector = rest;
+    let mode = defaultMode;
+    if (parts.length > 1 && isExtractionModeToken(parts[parts.length - 1])) {
+      mode = parts.pop()!;
+      selector = parts.join('@').trim();
     }
-    if (parsed.index != null) targets = targets[parsed.index] ? [targets[parsed.index]] : [];
-    const value = targets.map((item) => readNodeValue(item, mode)).find((item) => item);
-    if (value) {
-      return parsed.replace ? applyReplace(value, parsed.replace.pattern, parsed.replace.replacement) : value;
+    const targets = selector ? querySelectorAll(node, selector) : [node];
+    const value = mode.toLowerCase() === 'html'
+      ? targets.map((item) => readNodeValue(item, mode)).filter(Boolean).join('')
+      : targets.map((item) => readNodeValue(item, mode)).find(Boolean) ?? '';
+    return value ? applyRegexSpec(value, regex) : '';
+  }
+
+  // Bare mode token without @ (e.g., "text", "href", "ownText", "textNodes", "src")
+  if (!body.includes('@') && isExtractionModeToken(body)) {
+    const val = readNodeValue(node, body);
+    return val ? applyRegexSpec(val, regex) : '';
+  }
+
+  // Chained @ expression
+  const parts = splitTopLevel(body, '@').map((p) => p.trim());
+  let mode = defaultMode;
+  let selectorParts = parts;
+
+  if (parts.length >= 2) {
+    const last = parts[parts.length - 1];
+    // Treat final segment as extraction mode if it is a known mode or a bare attribute name (no CSS/Legado selector syntax).
+    if (isExtractionModeToken(last) || (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(last) && !['div', 'span', 'p', 'a', 'li', 'ul', 'ol', 'dl', 'dd', 'dt', 'tr', 'td', 'th', 'tbody', 'table', 'img', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'header', 'footer', 'em', 'strong', 'i', 'b', 'children'].includes(last.toLowerCase()))) {
+      mode = last;
+      selectorParts = parts.slice(0, -1).filter(Boolean);
+    }
+  } else if (parts.length === 1 && parts[0].startsWith('@')) {
+    mode = parts[0].slice(1).trim() || defaultMode;
+    selectorParts = [];
+  }
+
+  let targets: HtmlNode[] = [node];
+  if (selectorParts.length) {
+    for (const step of selectorParts) {
+      const next: HtmlNode[] = [];
+      for (const cur of targets) {
+        next.push(...selectSingleStep(cur, step));
+      }
+      targets = dedupeNodes(next);
+      if (!targets.length) break;
     }
   }
-  return '';
+
+  if (!targets.length) return '';
+  const value = mode.toLowerCase() === 'html'
+    ? targets.map((item) => readNodeValue(item, mode)).filter(Boolean).join('')
+    : targets.map((item) => readNodeValue(item, mode)).find(Boolean) ?? '';
+  return value ? applyRegexSpec(value, regex) : '';
+}
+
+export function extractHtmlValue(node: HtmlNode, expr: string, defaultMode = 'text'): string {
+  if (!node || typeof expr !== 'string' || !expr.trim()) return '';
+  try {
+    // 1. Fallback ||
+    const orParts = splitTopLevel(expr, '||').map((p) => p.trim()).filter(Boolean);
+    for (const orPart of orParts) {
+      // 2. Combine &&
+      const andParts = splitTopLevel(orPart, '&&').map((p) => p.trim()).filter(Boolean);
+      if (andParts.length > 1) {
+        const values = andParts.map((p) => extractHtmlValue(node, p, defaultMode)).filter(Boolean);
+        if (values.length) {
+          return values.join(defaultMode === 'html' ? '\n' : ' ');
+        }
+        continue;
+      }
+      // 3. Interleave %%
+      const pctParts = splitTopLevel(orPart, '%%').map((p) => p.trim()).filter(Boolean);
+      if (pctParts.length > 1) {
+        const values = pctParts.map((p) => extractHtmlValue(node, p, defaultMode)).filter(Boolean);
+        if (values.length) {
+          return values.join(' ');
+        }
+        continue;
+      }
+      const val = extractSingleBranch(node, orPart, defaultMode);
+      if (val) return val;
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
 
 function matchSelf(node: HtmlNode, selector: string): boolean {
@@ -545,6 +1220,10 @@ export function resolveFormat(raw: string, declared?: RuleExtractFormat): 'html'
   return 'html';
 }
 
+// ---------------------------------------------------------------------------
+// JSONPath Evaluator + {$.field} Template Interpolation
+// ---------------------------------------------------------------------------
+
 interface PathToken {
   type: 'root' | 'prop' | 'index' | 'wildcard' | 'descend';
   value?: string | number;
@@ -553,7 +1232,7 @@ interface PathToken {
 function tokenizeJsonPath(path: string): PathToken[] | null {
   const tokens: PathToken[] = [];
   let i = 0;
-  const text = path.trim();
+  const text = path.trim().replace(/^@json:/i, '').trim();
   if (!text) return null;
   if (text[0] === '$') {
     tokens.push({ type: 'root' });
@@ -562,53 +1241,67 @@ function tokenizeJsonPath(path: string): PathToken[] | null {
   while (i < text.length) {
     if (text.startsWith('..', i)) {
       i += 2;
-      const m = /^[A-Za-z_$][\w$]*/.exec(text.slice(i));
+      const m = /^([a-zA-Z0-9_$-]+)/.exec(text.slice(i));
       if (!m) return null;
-      tokens.push({ type: 'descend', value: m[0] });
+      tokens.push({ type: 'descend', value: m[1] });
       i += m[0].length;
       continue;
     }
     if (text[i] === '.') {
       i += 1;
-      const m = /^[A-Za-z_$][\w$]*/.exec(text.slice(i));
+      if (text[i] === '*') {
+        tokens.push({ type: 'wildcard' });
+        i += 1;
+        continue;
+      }
+      const m = /^([a-zA-Z0-9_$-]+)/.exec(text.slice(i));
       if (!m) return null;
-      tokens.push({ type: 'prop', value: m[0] });
+      tokens.push({ type: 'prop', value: m[1] });
       i += m[0].length;
       continue;
     }
     if (text[i] === '[') {
       const end = text.indexOf(']', i + 1);
       if (end < 0) return null;
-      const body = text.slice(i + 1, end).trim();
-      if (body === '*') tokens.push({ type: 'wildcard' });
-      else if (/^-?\d+$/.test(body)) tokens.push({ type: 'index', value: Number(body) });
-      else if ((body.startsWith("'") && body.endsWith("'")) || (body.startsWith('"') && body.endsWith('"'))) {
-        tokens.push({ type: 'prop', value: body.slice(1, -1) });
-      } else return null;
+      const inside = text.slice(i + 1, end).trim();
+      if (inside === '*') {
+        tokens.push({ type: 'wildcard' });
+      } else if (/^-?\d+$/.test(inside)) {
+        tokens.push({ type: 'index', value: Number(inside) });
+      } else {
+        const quoted = /^['"]([^'"]+)['"]$/.exec(inside);
+        if (!quoted) return null;
+        tokens.push({ type: 'prop', value: quoted[1] });
+      }
       i = end + 1;
       continue;
     }
-    return null;
+    const m = /^([a-zA-Z0-9_$-]+)/.exec(text.slice(i));
+    if (!m) return null;
+    tokens.push({ type: 'prop', value: m[1] });
+    i += m[0].length;
   }
   return tokens;
 }
 
 function descend(value: unknown, prop: string, depth: number, seen: WeakSet<object>, out: unknown[]): void {
-  if (depth > 32 || value == null || typeof value !== 'object') return;
-  if (seen.has(value as object)) return;
-  seen.add(value as object);
+  if (depth > 32 || !value || typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
   if (Array.isArray(value)) {
     for (const item of value) descend(item, prop, depth + 1, seen, out);
     return;
   }
   const rec = value as Record<string, unknown>;
-  if (Object.prototype.hasOwnProperty.call(rec, prop)) out.push(rec[prop]);
+  if (prop in rec) out.push(rec[prop]);
   for (const child of Object.values(rec)) descend(child, prop, depth + 1, seen, out);
 }
 
 export function queryJsonPath(data: unknown, path: string): unknown[] {
   try {
-    const tokens = tokenizeJsonPath(path.startsWith('$') || path.startsWith('.') || path.startsWith('[') ? path : '$.' + path);
+    const cleaned = path.trim().replace(/^@json:/i, '').trim();
+    if (!cleaned) return [];
+    const tokens = tokenizeJsonPath(cleaned.startsWith('$') || cleaned.startsWith('.') || cleaned.startsWith('[') ? cleaned : '$.' + cleaned);
     if (!tokens) return [];
     let current: unknown[] = [data];
     for (const token of tokens) {
@@ -647,23 +1340,40 @@ function stringifyJsonValue(value: unknown): string {
   }
 }
 
+function extractSingleJsonBranch(data: unknown, branch: string): string {
+  const { body, regex } = splitRegexSuffix(branch);
+  if (!body) return '';
+
+  // Support template interpolation like http://api.doufu.me/topic/novel?topic_id={$.id} or {{$.bookId}}
+  if (/\{\{?\$[.\[]/.test(body)) {
+    let interpolatedAny = false;
+    const replaced = body.replace(/\{\{(\$[^}]+)\}\}|\{(\$[^}]+)\}/g, (_full, doublePath?: string, singlePath?: string) => {
+      const p = (doublePath ?? singlePath ?? '').trim();
+      const val = queryJsonPath(data, p).map(stringifyJsonValue).find(Boolean) ?? '';
+      if (val) interpolatedAny = true;
+      return val;
+    });
+    if (!interpolatedAny) return '';
+    return applyRegexSpec(replaced.trim(), regex);
+  }
+
+  const values = queryJsonPath(data, body).map(stringifyJsonValue).filter(Boolean);
+  if (!values.length) return '';
+  return applyRegexSpec(values.join(' '), regex);
+}
+
 export function extractJsonValue(data: unknown, expr: string): string {
   if (typeof expr !== 'string' || !expr.trim()) return stringifyJsonValue(data);
-  const alternatives = expr.split('||').map((part) => part.trim()).filter(Boolean);
-  for (const alt of alternatives) {
-    let path = alt;
-    let replace: { pattern: string; replacement: string } | undefined;
-    const hash = path.indexOf('##');
-    if (hash >= 0) {
-      const parts = path.slice(hash).split('##').slice(1);
-      if (parts[0]) replace = { pattern: parts[0], replacement: parts[1] ?? '' };
-      path = path.slice(0, hash);
+  const orParts = splitTopLevel(expr, '||').map((p) => p.trim()).filter(Boolean);
+  for (const orPart of orParts) {
+    const andParts = splitTopLevel(orPart, '&&').map((p) => p.trim()).filter(Boolean);
+    if (andParts.length > 1) {
+      const vals = andParts.map((p) => extractJsonValue(data, p)).filter(Boolean);
+      if (vals.length) return vals.join(' ');
+      continue;
     }
-    const values = queryJsonPath(data, path).map(stringifyJsonValue).filter(Boolean);
-    if (values.length) {
-      const joined = values.join(' ');
-      return replace ? applyReplace(joined, replace.pattern, replace.replacement) : joined;
-    }
+    const val = extractSingleJsonBranch(data, orPart);
+    if (val) return val;
   }
   return '';
 }

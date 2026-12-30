@@ -1,4 +1,4 @@
-import { customImportLimitError, MAX_CUSTOM_IMPORT_BYTES, utf8ByteLength } from '../../shared/customSourceParser';
+import { customImportLimitError, isPublicSourceUrl, MAX_CUSTOM_IMPORT_BYTES, utf8ByteLength } from '../../shared/customSourceParser';
 
 export interface LargeTextRequestOptions {
   signal?: AbortSignal;
@@ -17,17 +17,29 @@ export interface HttpRequestOptions {
   cache?: boolean;
   method?: 'GET' | 'POST';
   body?: string;
+  charset?: string;
+  preservePostOnRedirect?: boolean;
+  publicOnly?: boolean;
+}
+
+export interface HttpTextResponse {
+  text: string;
+  finalUrl: string;
 }
 
 export interface HttpTransport {
   fetchLargeText?(url: string, opts: LargeTextRequestOptions): Promise<{ text: string; byteLength: number }>;
   fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string>;
+  fetchTextWithMeta?(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<HttpTextResponse>;
   fetchBytes(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number, maxBytes: number): Promise<Uint8Array>;
 }
 
 const USER_AGENT = 'LuminaFolio/1.0 (Global Free Legal Book Reader)';
 const MAX_BUFFER_BYTES = 60 * 1024 * 1024;
-const cache = new Map<string, { text: string; expires: number }>();
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+const cache = new Map<string, { text: string; finalUrl: string; expires: number }>();
 
 let customTransport: HttpTransport | null = null;
 
@@ -43,6 +55,98 @@ export function isAllowedExternalUrl(raw: string): boolean {
   } catch { return false; }
 }
 
+function assertValidUrl(url: string, publicOnly?: boolean): void {
+  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
+  if (publicOnly && !isPublicSourceUrl(url)) throw new Error('无效网址');
+}
+
+export function prepareRequestHeaders(
+  headers: Record<string, string> | undefined,
+  method: 'GET' | 'POST',
+  body: string | undefined,
+  defaultUserAgent = USER_AGENT,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seen = new Map<string, string>();
+  if (headers) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      const prev = seen.get(lower);
+      if (prev && prev !== k) delete out[prev];
+      seen.set(lower, k);
+      out[k] = v;
+    }
+  }
+  if (!seen.has('user-agent')) {
+    out['User-Agent'] = defaultUserAgent;
+  }
+  if (method === 'POST' && !seen.has('content-type')) {
+    const trimmed = (body ?? '').trim();
+    out['Content-Type'] = trimmed.startsWith('{') || trimmed.startsWith('[')
+      ? 'application/json; charset=UTF-8'
+      : 'application/x-www-form-urlencoded; charset=UTF-8';
+  }
+  return out;
+}
+
+function stripHeaders(headers: Record<string, string>, names: Set<string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!names.has(k.toLowerCase())) out[k] = v;
+  }
+  return out;
+}
+
+export function normalizeCharsetLabel(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().toLowerCase().replace(/^["']|["']$/g, '');
+  if (!cleaned) return undefined;
+  if (/^(gbk|gb2312|gb_2312|gb-2312|gb_2312-80|gb18030|x-gbk|csgb2312)$/.test(cleaned)) return 'gb18030';
+  if (/^(big5|big-5|big5-hkscs|csbig5)$/.test(cleaned)) return 'big5';
+  if (/^(utf-?8|utf8)$/.test(cleaned)) return 'utf-8';
+  if (/^[a-z0-9][a-z0-9_-]{0,31}$/.test(cleaned)) return cleaned;
+  return undefined;
+}
+
+function extractCharsetFromContentType(contentType: string | null | undefined): string | undefined {
+  if (!contentType) return undefined;
+  const m = /charset\s*=\s*["']?([a-z0-9_-]+)/i.exec(contentType);
+  return normalizeCharsetLabel(m?.[1]);
+}
+
+function sniffCharsetFromHtml(bytes: Uint8Array): string | undefined {
+  const limit = Math.min(bytes.byteLength, 4096);
+  let head = '';
+  for (let i = 0; i < limit; i++) {
+    head += String.fromCharCode(bytes[i]);
+  }
+  const m1 = /<meta\s+[^>]*charset\s*=\s*["']?\s*([a-z0-9_-]+)/i.exec(head);
+  if (m1) return normalizeCharsetLabel(m1[1]);
+  const m2 = /<meta\s+[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9_-]+)/i.exec(head);
+  if (m2) return normalizeCharsetLabel(m2[1]);
+  const m3 = /<\?xml[^>]*encoding\s*=\s*["']([a-z0-9_-]+)["']/i.exec(head);
+  if (m3) return normalizeCharsetLabel(m3[1]);
+  return undefined;
+}
+
+export function decodeResponseBytes(
+  bytes: Uint8Array,
+  contentType?: string | null,
+  explicitCharset?: string,
+): string {
+  const label =
+    normalizeCharsetLabel(explicitCharset)
+    ?? extractCharsetFromContentType(contentType)
+    ?? sniffCharsetFromHtml(bytes)
+    ?? 'utf-8';
+  try {
+    return new TextDecoder(label, { fatal: false }).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+}
+
 function concatUint8Arrays(chunks: Uint8Array[], total: number): Uint8Array {
   const out = new Uint8Array(total);
   let offset = 0;
@@ -53,33 +157,90 @@ function concatUint8Arrays(chunks: Uint8Array[], total: number): Uint8Array {
   return out;
 }
 
-// 默认基于标准 fetch（兼容 Node 22 与浏览器/Capacitor WebView），超时信号覆盖响应体读取。
-async function request(url: string, options: HttpRequestOptions, timeout: number) {
-  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
+// 默认基于标准 fetch（兼容 Node 22 与浏览器/Capacitor WebView），手动处理重定向以校验每跳并支持保留 POST。
+async function request(url: string, options: HttpRequestOptions, timeout: number): Promise<{ response: Response; finalUrl: string }> {
+  assertValidUrl(url, options.publicOnly);
   const timer = AbortSignal.timeout(options.timeoutMs ?? timeout);
-  const response = await fetch(url, {
-    method: options.method ?? 'GET',
-    body: options.method === 'POST' ? options.body : undefined,
-    headers: { ...options.headers, 'User-Agent': USER_AGENT },
-    redirect: 'follow',
-    signal: options.signal ? AbortSignal.any([options.signal, timer]) : timer,
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+  const signal = options.signal ? AbortSignal.any([options.signal, timer]) : timer;
+
+  let currentUrl = url;
+  let method: 'GET' | 'POST' = options.method ?? 'GET';
+  let body: string | undefined = method === 'POST' ? options.body : undefined;
+  let headers = prepareRequestHeaders(options.headers, method, body, USER_AGENT);
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const response = await fetch(currentUrl, {
+      method,
+      body: method === 'POST' ? body : undefined,
+      headers,
+      redirect: 'manual',
+      signal,
+    });
+
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers?.get?.('location');
+      await response.body?.cancel().catch(() => {});
+      if (!location) {
+        throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+      }
+      if (hop >= MAX_REDIRECTS) {
+        throw new Error('重定向次数过多');
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).href;
+      } catch {
+        throw new Error('无效重定向地址');
+      }
+      assertValidUrl(nextUrl, options.publicOnly);
+      if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+        headers = stripHeaders(headers, SENSITIVE_HEADERS);
+      }
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && !options.preservePostOnRedirect)) {
+        if (method === 'POST') {
+          method = 'GET';
+          body = undefined;
+          headers = stripHeaders(headers, new Set(['content-type', 'content-length']));
+        }
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+    }
+    const finalUrl = response.url && isAllowedExternalUrl(response.url) ? response.url : currentUrl;
+    return { response, finalUrl };
   }
-  return response;
+  throw new Error('重定向次数过多');
+}
+
+async function readDecodedText(response: Response, explicitCharset?: string): Promise<string> {
+  const contentType = response.headers?.get?.('content-type');
+  if (typeof response.arrayBuffer === 'function') {
+    const buf = await response.arrayBuffer();
+    return decodeResponseBytes(new Uint8Array(buf), contentType, explicitCharset);
+  }
+  return response.text();
 }
 
 const defaultTransport: HttpTransport = {
   async fetchText(url, opts, defaultTimeoutMs) {
-    return (await request(url, opts, defaultTimeoutMs)).text();
+    const { response } = await request(url, opts, defaultTimeoutMs);
+    return readDecodedText(response, opts.charset);
+  },
+  async fetchTextWithMeta(url, opts, defaultTimeoutMs) {
+    const { response, finalUrl } = await request(url, opts, defaultTimeoutMs);
+    const text = await readDecodedText(response, opts.charset);
+    return { text, finalUrl };
   },
   async fetchBytes(url, opts, defaultTimeoutMs, maxBytes) {
-    const response = await request(url, opts, defaultTimeoutMs);
-    const contentLength = Number(response.headers.get('content-length') ?? '0');
+    const { response } = await request(url, opts, defaultTimeoutMs);
+    const contentLength = Number(response.headers?.get?.('content-length') ?? '0');
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       throw new Error('文件超出 60 MB 下载上限');
     }
     if (!response.body) {
@@ -104,26 +265,32 @@ const defaultTransport: HttpTransport = {
   },
 };
 
-export async function fetchText(url: string, opts: HttpRequestOptions = {}) {
+export async function fetchTextWithMeta(url: string, opts: HttpRequestOptions = {}): Promise<HttpTextResponse> {
   opts.signal?.throwIfAborted();
-  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
-  const key = JSON.stringify([url, opts.headers]);
+  assertValidUrl(url, opts.publicOnly);
+  const key = JSON.stringify([url, opts.headers, opts.charset ?? '']);
   const useCache = opts.cache !== false && opts.method !== 'POST';
   const hit = useCache && cache.get(key);
   if (hit) {
     cache.delete(key);
     if (hit.expires > Date.now()) {
       cache.set(key, hit);
-      return hit.text;
+      return { text: hit.text, finalUrl: hit.finalUrl };
     }
   }
   const transport = customTransport ?? defaultTransport;
-  const text = await transport.fetchText(url, opts, 12000);
-  if (useCache && text.length <= 512000) {
-    cache.set(key, { text, expires: Date.now() + 900000 });
+  const result = transport.fetchTextWithMeta
+    ? await transport.fetchTextWithMeta(url, opts, 12000)
+    : { text: await transport.fetchText(url, opts, 12000), finalUrl: url };
+  if (useCache && result.text.length <= 512000) {
+    cache.set(key, { text: result.text, finalUrl: result.finalUrl, expires: Date.now() + 900000 });
     if (cache.size > 64) cache.delete(cache.keys().next().value!);
   }
-  return text;
+  return result;
+}
+
+export async function fetchText(url: string, opts: HttpRequestOptions = {}) {
+  return (await fetchTextWithMeta(url, opts)).text;
 }
 
 export async function fetchJson<T>(url: string, opts: HttpRequestOptions = {}): Promise<T> {
@@ -132,7 +299,7 @@ export async function fetchJson<T>(url: string, opts: HttpRequestOptions = {}): 
 
 export async function fetchBuffer(url: string, opts: HttpRequestOptions = {}): Promise<Uint8Array> {
   opts.signal?.throwIfAborted();
-  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
+  assertValidUrl(url, opts.publicOnly);
   const transport = customTransport ?? defaultTransport;
   return transport.fetchBytes(url, opts, 35000, MAX_BUFFER_BYTES);
 }
@@ -186,7 +353,8 @@ export async function fetchLargeText(url: string, opts: LargeTextRequestOptions 
       const text = await customTransport.fetchText(url, { signal, headers: opts.headers, cache: false }, totalTimeoutMs);
       return finish(text, utf8ByteLength(text));
     }
-    const response = await fetch(url, { signal, headers: { ...opts.headers, 'User-Agent': USER_AGENT } });
+    const headers = prepareRequestHeaders(opts.headers, 'GET', undefined, USER_AGENT);
+    const response = await fetch(url, { signal, headers });
     if (!signal.aborted) resetIdle();
     const length = Number(response.headers?.get('content-length'));
     const totalBytes = Number.isFinite(length) && length > 0 ? length : undefined;

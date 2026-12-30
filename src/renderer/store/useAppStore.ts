@@ -716,7 +716,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let resolvedSearchId: string | null = null;
     let latestMerged: BookRecord[] = [];
     const earlyEvents: SearchStreamEvent[] = [];
-    const statuses = new Map<BookSource, ProviderSearchStatus>();
+    const statuses = new Map<string, ProviderSearchStatus>();
 
     const cleanupStream = () => {
       if (customSearchTimerRef.current != null) {
@@ -730,7 +730,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const applyEvent = (event: SearchStreamEvent) => {
       if (seq !== customSearchSeqRef.current) return;
-      statuses.set(event.source, event.status);
+      const statusKey = event.status.sourceKey ?? event.source;
+      if (statusKey !== '__deadline__') {
+        statuses.set(statusKey, event.status);
+      }
       if (Array.isArray(event.merged)) {
         const seen = new Set<string>();
         latestMerged = event.merged.filter((b) => {
@@ -751,9 +754,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (event.done) {
         cleanupStream();
         setIsCustomSearching(false);
-        const allFailed = statuses.size > 0 && Array.from(statuses.values()).every(s => s.state === 'error');
+        const attempted = Array.from(statuses.values());
+        const allFailed = latestMerged.length === 0 && (
+          (attempted.length > 0 && attempted.every(s => s.state === 'error'))
+          || (attempted.length === 0 && event.status.state === 'error')
+        );
         if (allFailed) {
           setCustomSearchError('已导入书源暂时无法连接，请检查网络或在设置中测速校验。');
+        } else {
+          setCustomSearchError(null);
         }
       }
     };
@@ -774,8 +783,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (activeId) void api.searchCancel(activeId).catch(() => {});
       cleanupStream();
       setIsCustomSearching(false);
-      setCustomSearchError('检索超时，请稍后重试或检查书源连通性。');
-    }, 35_000);
+      if (latestMerged.length === 0) {
+        setCustomSearchError('检索超时，请稍后重试或检查书源连通性。');
+      }
+    }, 70_000);
 
     try {
       await settingsWrite.current;

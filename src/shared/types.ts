@@ -114,6 +114,7 @@ export interface CustomRuleSearchSpec {
   url: string;
   method?: 'GET' | 'POST';
   body?: string;
+  charset?: string;
   headers?: Record<string, string>;
   format?: RuleExtractFormat;
   list: string;
@@ -123,6 +124,7 @@ export interface CustomRuleSearchSpec {
   cover?: string;
   intro?: string;
   kind?: string;
+  lastChapter?: string;
   language?: string;
 }
 
@@ -142,6 +144,7 @@ export interface CustomRuleTocSpec {
   list: string;
   title: string;
   url: string;
+  nextTocUrl?: string;
   reverse?: boolean;
 }
 
@@ -154,6 +157,7 @@ export interface CustomRuleContentSpec {
   format?: RuleExtractFormat;
   headers?: Record<string, string>;
   body: string;
+  nextContentUrl?: string;
   removeSelectors?: string[];
   replacePatterns?: CustomRuleReplacePattern[];
 }
@@ -266,6 +270,7 @@ export type ProviderSearchState = 'pending' | 'loading' | 'done' | 'error';
 
 export interface ProviderSearchStatus {
   source: BookSource;
+  sourceKey?: string;
   state: ProviderSearchState;
   count: number;
   latencyMs?: number;
