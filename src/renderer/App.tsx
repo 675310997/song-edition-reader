@@ -7,6 +7,7 @@ import { AppProvider, useAppStore } from './store/useAppStore';
 import { TitleBar } from './components/TitleBar';
 import { MobileBottomNav, Sidebar } from './components/Sidebar';
 import { DiscoverView } from './components/DiscoverView';
+import { BrowseView } from './components/BrowseView';
 import { SearchView } from './components/SearchView';
 import { BookshelfView } from './components/BookshelfView';
 import { NotesView } from './components/NotesView';
@@ -26,6 +27,7 @@ const AppShell: React.FC = () => {
     settings,
     settingsModalOpen,
     closeSettings,
+    startSearch,
     importLocalPaths,
     toasts,
     dismissToast,
@@ -184,6 +186,12 @@ const AppShell: React.FC = () => {
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden relative">
           {view === 'discover' && <DiscoverView />}
+          {view === 'browse' && (
+            <BrowseView
+              onSelectTag={(query, category, language) => void startSearch(query, { category, source: 'all', language: language ?? 'all' })}
+              onOpenSearch={() => setView('search')}
+            />
+          )}
           {view === 'search' && <SearchView />}
           {view === 'bookshelf' && <BookshelfView />}
           {view === 'notes' && <NotesView />}

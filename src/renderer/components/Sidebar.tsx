@@ -1,6 +1,14 @@
-import { Bookmark, Compass, Library, Plus, Search, Settings2 } from 'lucide-react';
+import { Bookmark, Compass, LayoutGrid, Library, Plus, Search, Settings2 } from 'lucide-react';
 import { t } from '../../shared/i18n';
 import { useAppStore } from '../store/useAppStore';
+
+const desktopLinks = [
+  ['discover', '发现', 'Discover', Compass],
+  ['browse', '分类', 'Browse', LayoutGrid],
+  ['search', '寻书', 'Search', Search],
+  ['bookshelf', '书阁', 'Library', Library],
+  ['notes', '摘录', 'Notes', Bookmark],
+] as const;
 
 const links = [
   ['discover', '发现', 'Discover', Compass],
@@ -15,7 +23,7 @@ export function Sidebar() {
   return (
     <aside className="hidden md:flex w-[72px] shrink-0 flex-col justify-between items-center border-r border-[var(--folio-border)] pt-5 pb-4 select-none">
       <nav className="flex flex-col w-full gap-2">
-        {links.map(([id, label, en, Icon]) => (
+        {desktopLinks.map(([id, label, en, Icon]) => (
           <button key={id} data-testid={`nav-${id}`} aria-current={view === id ? 'page' : undefined}
             onClick={() => setView(id)}
             className="relative flex flex-col gap-2 items-center py-3 text-[var(--folio-muted)] hover:text-[var(--folio-ink)] aria-[current=page]:text-[var(--folio-ink)]">

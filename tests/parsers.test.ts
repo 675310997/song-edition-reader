@@ -14,6 +14,7 @@ import {
   chapterFromHtml,
   splitHtmlSectionByChapterHeadings,
   detectStartChapterIndex,
+  cleanBookProseHtml,
 } from '../src/main/content/htmlTextParser';
 import { importLocalBookFile } from '../src/main/content/localImporter';
 
@@ -473,6 +474,84 @@ describe('parseMarkdownToChapters', () => {
     }
     expect(chapters[1].html).toContain('&lt;script&gt;');
     expect(chapters[1].plainText).toContain('<script>alert(1)</script>');
+  });
+});
+
+describe('cleanBookProseHtml', () => {
+  it('removes empty <p> elements (whitespace, &nbsp;, <br>) and collapses consecutive empties', () => {
+    const input = '<p>第一段正文。</p><p></p><p>   </p><p>&nbsp;</p><p><br></p><p> \n <br> </p><p>第二段正文。</p>';
+    const out = cleanBookProseHtml(input);
+    expect(out).toBe('<p>第一段正文。</p><p>第二段正文。</p>');
+    expect(cleanBookProseHtml(out)).toBe(out);
+  });
+
+  it('splits prose <p> on double <br> runs and collapses 3+ <br> runs to 2', () => {
+    const split = cleanBookProseHtml('<p>上半段完整的一句话。</p><p>第一部分。<br><br>第二部分完整。</p>');
+    expect(split).toBe('<p>上半段完整的一句话。</p><p>第一部分。</p><p>第二部分完整。</p>');
+    const topBr = cleanBookProseHtml('<p>正文。</p><br><br><br><br><p>下一段。</p>');
+    expect(topBr).not.toMatch(/<br\s*\/?>(?:\s*)<br\s*\/?>(?:\s*)<br\s*\/?>/i);
+    expect(htmlToPlainText(topBr)).toContain('正文。');
+    expect(htmlToPlainText(topBr)).toContain('下一段。');
+    const bqBr = cleanBookProseHtml('<blockquote>诗行甲<br><br><br>诗行乙</blockquote>');
+    expect(bqBr).toBe('<blockquote>诗行甲<br><br>诗行乙</blockquote>');
+  });
+
+  it('strips [编辑]/[edit] markers and standalone back-link anchors plus MediaWiki crumbs', () => {
+    const input = [
+      '<h2>论语</h2><span>[</span>编辑<span>]</span>',
+      '<p>学而时习之，不亦说乎？<a href="#cite_note-1">[1]</a><sup><a href="#cite_ref-1">↩︎</a></sup></p>',
+      '<p><a href="#top">↑</a></p>',
+      '<p>[编辑] 有朋自远方来，不亦乐乎？ [edit]</p>',
+      '<p>__NOTOC__ [[Category:论语]]君子坦荡荡。</p>',
+    ].join('');
+    const out = cleanBookProseHtml(input);
+    expect(out).not.toContain('编辑');
+    expect(out).not.toContain('edit');
+    expect(out).not.toContain('↑');
+    expect(out).not.toContain('↩');
+    expect(out).not.toContain('NOTOC');
+    expect(out).not.toContain('Category:');
+    expect(out).toContain('学而时习之，不亦说乎？');
+    expect(out).toContain('有朋自远方来，不亦乐乎？');
+    expect(out).toContain('君子坦荡荡。');
+  });
+
+  it('merges hard-wrapped mid-sentence prose lines without merging intentional breaks', () => {
+    const zh = cleanBookProseHtml('<p>这是一个被硬换行拆开的句子，\n后半句在这里继续并结束。<br>紧接着的另一句跨行<br>合并到同一段落里。</p>');
+    expect(zh).toBe('<p>这是一个被硬换行拆开的句子，后半句在这里继续并结束。<br>紧接着的另一句跨行合并到同一段落里。</p>');
+    const en = cleanBookProseHtml('<p>The quick brown fox jumps over\n the lazy dog without stopping here.</p>');
+    expect(en).toBe('<p>The quick brown fox jumps over the lazy dog without stopping here.</p>');
+    expect(en).not.toContain('\n');
+  });
+
+  it('preserves poetry/verse line breaks and <pre>/<blockquote>/<li> lineation', () => {
+    const poem = cleanBookProseHtml('<p>床前明月光，\n疑是地上霜。<br>举头望明月，\n低头思故乡。</p>');
+    expect(poem).toBe('<p>床前明月光，<br>疑是地上霜。<br>举头望明月，<br>低头思故乡。</p>');
+    const couplet = cleanBookProseHtml('<p>海内存知己<br>天涯若比邻</p>');
+    expect(couplet).toBe('<p>海内存知己<br>天涯若比邻</p>');
+    const shijing = cleanBookProseHtml('<p>关关雎鸠\n在河之洲\n窈窕淑女\n君子好逑</p>');
+    expect(shijing).toBe('<p>关关雎鸠<br>在河之洲<br>窈窕淑女<br>君子好逑</p>');
+    const pre = '<pre><code>line one\n  line two\n\nline four</code></pre>';
+    expect(cleanBookProseHtml(pre)).toBe(pre);
+    expect(cleanBookProseHtml('<blockquote><p>引文第一行<br>引文第二行</p></blockquote>')).toBe('<blockquote><p>引文第一行<br>引文第二行</p></blockquote>');
+    expect(cleanBookProseHtml('<ul><li>列表第一行\n列表第二行</li></ul>')).toBe('<ul><li>列表第一行\n列表第二行</li></ul>');
+  });
+
+  it('wraps loose top-level text runs into <p> while keeping headings and inline markup intact', () => {
+    const input = '开篇散句带有<strong>加粗</strong>文字<h2>第二章</h2>第二章第一段正文。\n换行延续内容。';
+    const out = cleanBookProseHtml(input);
+    expect(out).toBe('<p>开篇散句带有<strong>加粗</strong>文字</p><h2>第二章</h2><p>第二章第一段正文。换行延续内容。</p>');
+    expect(cleanBookProseHtml('<div>散落的文字段落</div>')).toBe('<div><p>散落的文字段落</p></div>');
+    expect(cleanBookProseHtml('   \n  ')).toBe('');
+  });
+
+  it('is applied inside chapterFromHtml after trimLeadingRules and stays idempotent', () => {
+    const raw = '<hr><h2>第一章 测试</h2><hr><p></p><p>这是一个被硬换行打断的长句子，\n后半句内容接着在这里写完。</p><p>&nbsp;</p>散落结尾文字';
+    const chapter = chapterFromHtml('第一章 测试', raw, 0);
+    expect(chapter.html.startsWith('<h2>第一章 测试</h2>')).toBe(true);
+    expect(chapter.html).toBe('<h2>第一章 测试</h2><p>这是一个被硬换行打断的长句子，后半句内容接着在这里写完。</p><p>散落结尾文字</p>');
+    expect(chapter.wordCount).toBe(countWords(chapter.plainText));
+    expect(cleanBookProseHtml(chapter.html)).toBe(chapter.html);
   });
 });
 

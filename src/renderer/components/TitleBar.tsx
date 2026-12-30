@@ -1,26 +1,43 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Copy, Minus, Palette, Search, Square, X } from 'lucide-react';
 import { t } from '../../shared/i18n';
+import { READER_THEMES } from '../../shared/constants';
 import { api, isNativeMobileRuntime } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 
-const themes = [
-  ['paper', '宣纸', 'Paper', '#F3EEE3', '#1B1A17'],
-  ['sepia', '古笺', 'Sepia', '#EEE3CE', '#2B2118'],
-  ['sage', '竹韵', 'Sage', '#E7EFEA', '#1A2721'],
-  ['midnight', '松烟', 'Midnight', '#121316', '#E5DFD3'],
-] as const;
-
 export function ThemePicker() {
   const { settings, updateSettings } = useAppStore();
+  const zh = settings.locale === 'zh';
   return (
-    <div className="grid grid-cols-4 gap-2">
-      {themes.map(([theme, zh, en, background, color]) => (
-        <button key={theme} onClick={() => void updateSettings({ theme })}
-          aria-pressed={settings.theme === theme} className="folio-swatch" style={{ background, color }}>
-          {settings.locale === 'zh' ? zh : en}
-        </button>
-      ))}
+    <div className="grid grid-cols-4 gap-x-2 gap-y-3">
+      {READER_THEMES.map(theme => {
+        const active = settings.theme === theme.id;
+        return (
+          <button
+            key={theme.id}
+            type="button"
+            data-testid={`reader-theme-${theme.id}`}
+            aria-pressed={active}
+            title={zh ? theme.labelZh : theme.labelEn}
+            onClick={() => void updateSettings({ theme: theme.id })}
+            className="flex flex-col items-center gap-1.5 py-1 rounded-sm cursor-pointer"
+          >
+            <span
+              aria-hidden
+              className="block size-8 rounded-full transition-transform"
+              style={{
+                backgroundColor: theme.bg,
+                outline: active ? '2px solid var(--folio-accent)' : '1px solid var(--folio-border-strong)',
+                outlineOffset: active ? '3px' : '0px',
+                boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.06)',
+              }}
+            />
+            <span className={`text-[11px] leading-none ${active ? 'text-[var(--folio-accent)] font-medium' : 'text-[var(--folio-muted)]'}`}>
+              {zh ? theme.labelZh : theme.labelEn}
+            </span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -96,6 +113,12 @@ export function TitleBar({ searchInputRef }: { searchInputRef: React.RefObject<H
         </form>
       )}
       <div className="h-full app-no-drag flex items-center">
+        <span className="md:hidden flex items-center">
+          <button type="button" data-testid="open-browse-btn" className="folio-tool"
+            onClick={() => setView('browse')} aria-current={view === 'browse' ? 'page' : undefined}>
+            {zh ? '分类' : 'Browse'}
+          </button>
+        </span>
         <div ref={ref} className="relative">
           <button className="folio-tool" onClick={() => setOpen(!open)} aria-expanded={open}>
             <Palette size={14} />{t(settings.locale, 'appearance')}

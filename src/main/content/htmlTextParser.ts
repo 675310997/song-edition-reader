@@ -63,8 +63,292 @@ function trimLeadingRules(html: string): string {
   return heading ? heading + clean.slice(heading.length).replace(rules, '') : clean;
 }
 
+const CJK_WORD_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const HAN_CHAR = /\p{Script=Han}/gu;
+
+function plainFragmentText(fragment: string): string {
+  return decode(fragment.replace(/<[^>]*>/g, '')).replace(/\u00a0/g, ' ').trim();
+}
+
+function codePoints(text: string): string[] {
+  return Array.from(text);
+}
+
+function joinWrappedHtml(left: string, right: string): string {
+  const a = codePoints(plainFragmentText(left));
+  const b = codePoints(plainFragmentText(right));
+  const last = a[a.length - 1] ?? '';
+  const first = b[0] ?? '';
+  if (!last || !first) return left.trim() + right.trim();
+  const tightAfter = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}「『“‘（《【〈〔［｛—–-]/u;
+  const tightBefore = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}」』”’）》，。！？；：、》】〉〕］｝,.!?;:%]/u;
+  const joiner = tightAfter.test(last) || tightBefore.test(first) ? '' : ' ';
+  return left.trimEnd() + joiner + right.trimStart();
+}
+
+/** Short classical poem/couplet lines (or short <br> verse stanzas) keep their line breaks. */
+function looksLikeVerseLines(lines: Array<{ html: string; prevSep: 'none' | 'nl' | 'br' }>): boolean {
+  if (lines.length < 2) return false;
+  const texts = lines.map(l => plainFragmentText(l.html)).filter(Boolean);
+  if (texts.length < 2) return false;
+  const cjkLines = texts.filter(t => CJK_WORD_CHAR.test(t)).length;
+  if (cjkLines < Math.ceil(texts.length * 0.8)) {
+    // Short Latin verse stanzas separated by explicit <br> keep their lineation.
+    const allBr = lines.slice(1).every(l => l.prevSep === 'br');
+    const lens = texts.map(t => t.length);
+    const avg = lens.reduce((a, b) => a + b, 0) / lens.length;
+    return allBr && lines.length >= 3 && avg <= 42 && Math.max(...lens) <= 64;
+  }
+  const lens = texts.map(t => (t.match(HAN_CHAR) ?? []).length || t.length);
+  const maxLen = Math.max(...lens);
+  const minLen = Math.min(...lens);
+  const punctuated = texts.filter(t => /[，。！？；：、][」』”’"]*$/u.test(t) || /[，。！？；：][,.!?;:]?$/u.test(t)).length;
+  const brSeparated = lines.slice(1).every(l => l.prevSep === 'br');
+  if (maxLen <= 11 && maxLen - minLen <= 2 && (texts.length >= 4 || brSeparated) && punctuated >= Math.ceil(texts.length * 0.75)) return true;
+  // Unpunctuated uniform meter (e.g. 诗经四言 or 五言/七言联句).
+  if (minLen >= 3 && maxLen <= 9 && maxLen - minLen <= 1) {
+    if (texts.length >= 3 || lines.slice(1).every(l => l.prevSep === 'br')) return true;
+  }
+  return false;
+}
+
+const NOISE_LINE_RE = /^[\s\u00a0[\]［］()（）·•|↑↩\uFE0E\uFE0F]*$/u;
+
+/** Cleans one plain-prose chunk (already split on paragraph breaks) into <p> inner HTML. */
+function cleanProseChunkInner(chunk: string, preserveBreaks: boolean): string {
+  const sepRe = /(?:\s*<br\s*\/?>\s*)|\r?\n/gi;
+  const pieces: string[] = [];
+  const exactSeps: Array<'none' | 'nl' | 'br'> = ['none'];
+  let cursor = 0;
+  for (const m of chunk.matchAll(sepRe)) {
+    const idx = m.index ?? 0;
+    pieces.push(chunk.slice(cursor, idx));
+    exactSeps.push(m[0].includes('<') ? 'br' : 'nl');
+    cursor = idx + m[0].length;
+  }
+  pieces.push(chunk.slice(cursor));
+  const lines: Array<{ html: string; prevSep: 'none' | 'nl' | 'br' }> = [];
+  for (let i = 0; i < pieces.length; i += 1) {
+    const html = pieces[i].trim();
+    if (!html) continue;
+    const text = plainFragmentText(html);
+    // Drop orphan back-link / bracket-only lines and pure non-breaking-space lines.
+    if (!text && !/<img\b/i.test(html)) continue;
+    if (/[↑↩]/u.test(text) && NOISE_LINE_RE.test(text)) continue;
+    if (NOISE_LINE_RE.test(text) && text.length > 0 && !/[0-9]/.test(text)) continue;
+    lines.push({ html, prevSep: i === 0 ? 'none' : (exactSeps[i] ?? 'nl') });
+  }
+  if (!lines.length) return '';
+  if (preserveBreaks || looksLikeVerseLines(lines)) {
+    return lines.map(l => l.html).join('<br>');
+  }
+  const clauseEnd = /[。！？!?…，,；;：:、—…][」』”’"]*$/u;
+  let out = lines[0].html;
+  let prevText = plainFragmentText(lines[0].html);
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const curText = plainFragmentText(line.html);
+    if (!curText) {
+      out += line.html;
+      continue;
+    }
+    // Raw source newlines collapse to spaces in HTML anyway — always rejoin them in prose.
+    // Explicit <br> is kept only when it follows sentence/clause-ending punctuation.
+    const merge = line.prevSep === 'nl' || !clauseEnd.test(prevText);
+    if (merge) out = joinWrappedHtml(out, line.html);
+    else out = out + '<br>' + line.html;
+    prevText = plainFragmentText(out);
+  }
+  return out;
+}
+
+function stripProseNoise(raw: string): string {
+  let s = raw;
+  // [编辑] / [編輯] / [edit] including spans/brackets split across tags.
+  s = s.replace(/[\[［]\s*(?:<[^>]+>\s*)*(?:编辑|編輯|edit)(?:\s*<[^>]+>)*\s*[\]］]/gi, '');
+  // Footnote back-link anchors (<a>↑</a>) and nested <sup>/<span> wrappers containing only back arrows.
+  s = s.replace(/<a\b[^>]*>(?:(?!<\/a\s*>)[\s\S])*?[↑↩][\s\S]*?<\/a\s*>/gi, (whole) => {
+    const text = plainFragmentText(whole);
+    return /^[\s\u00a0[\]［］(（]*[↑↩][\uFE0E\uFE0F]?[\s\u00a0[\]［］)）]*$/u.test(text) ? '' : whole;
+  });
+  for (let i = 0; i < 3; i += 1) {
+    s = s.replace(/<(sup|span|sub)\b[^>]*>\s*(?:<[^>]+>\s*)*[↑↩][\uFE0E\uFE0F]?(?:\s*<[^>]+>)*\s*<\/\1\s*>/gi, '');
+    s = s.replace(/<(sup|span|sub)>\s*<\/\1\s*>/gi, '');
+  }
+  // Standalone backlink arrows between tags or on their own line.
+  s = s.replace(/>\s*[↑↩][\uFE0E\uFE0F]?\s*</g, '><');
+  s = s.replace(/(^|\n)\s*[↑↩][\uFE0E\uFE0F]?\s*(?=\n|$)/g, '$1');
+  // MediaWiki behavior switches and leftover category links.
+  s = s.replace(/__(?:NOTOC|TOC|FORCETOC|NOEDITSECTION|INDEX|NOINDEX|NEWSECTIONLINK|NONEWSECTIONLINK)__/gi, '');
+  s = s.replace(/\[\[(?:Category|分类|分類):[^\]]*\]\]/gi, '');
+  return s;
+}
+
+function protectedBlockRanges(html: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  const tagRe = /<(\/?)(blockquote|li)\b[^>]*>/gi;
+  const stack: Array<{ tag: string; start: number }> = [];
+  for (const m of html.matchAll(tagRe)) {
+    const closing = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const pos = m.index ?? 0;
+    if (!closing) stack.push({ tag, start: pos });
+    else {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].tag === tag) {
+          const open = stack.splice(i, 1)[0];
+          ranges.push({ start: open.start, end: pos + m[0].length });
+          break;
+        }
+      }
+    }
+  }
+  return ranges;
+}
+
+const BLOCK_TAGS = new Set('p div section article aside main h1 h2 h3 h4 h5 h6 br hr b strong i em u s del sub sup small span blockquote pre code ol ul li dl dt dd table thead tbody tfoot tr td th figure figcaption ruby rt rp a img'.split(' '));
+const WRAPPABLE_CONTAINERS = new Set(['div', 'section', 'article', 'aside', 'main', 'figure']);
+const TEXT_OR_SPECIAL_CONTAINERS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'ul', 'ol', 'dl', 'li', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'figcaption', 'tfoot']);
+const VOID_BLOCK_TAGS = new Set(['hr']);
+
+/**
+ * Unified Song-Edition prose cleanup (100% isomorphic — pure string processing, no DOM/node APIs):
+ * removes empty paragraphs, [编辑]/back-link/MediaWiki crumbs, merges hard-wrapped prose lines while
+ * keeping poetry/<pre>/<blockquote>/<li> lineation, and wraps loose top-level text into <p>.
+ */
+export function cleanBookProseHtml(html: string): string {
+  if (!html) return '';
+  const preBlocks: string[] = [];
+  let s = html.replace(/<pre\b[^>]*>[\s\S]*?<\/pre\s*>/gi, (block) => {
+    preBlocks.push(block);
+    return `\uE000${preBlocks.length - 1}\uE001`;
+  });
+
+  s = stripProseNoise(s);
+
+  // Collapse empty <p> (whitespace, &nbsp;, or <br> only) and excessive standalone <br> runs.
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = s.replace(/<p\b[^>]*>(?:\s|&nbsp;|\u00a0|<br\s*\/?>)*<\/p\s*>/gi, '');
+    if (next === s) break;
+    s = next;
+  }
+
+  const protectedRanges = protectedBlockRanges(s);
+  s = s.replace(/<p\b[^>]*>([\s\S]*?)<\/p\s*>/gi, (full, inner: string, offset: number) => {
+    const inProtected = protectedRanges.some(r => offset > r.start && offset < r.end);
+    const trimmed = inner.replace(/^(?:\s|<br\s*\/?>)+|(?:\s|<br\s*\/?>)+$/gi, '');
+    if (!trimmed) return '';
+    if (inProtected) {
+      const preserved = cleanProseChunkInner(trimmed, true);
+      return preserved ? `<p>${preserved}</p>` : '';
+    }
+    // Double <br> runs split a prose <p> into separate paragraphs.
+    const chunks = trimmed.split(/(?:\s*<br\s*\/?>){2,}/gi);
+    const out: string[] = [];
+    for (const chunk of chunks) {
+      const body = cleanProseChunkInner(chunk, false);
+      if (body && (plainFragmentText(body) || /<img\b/i.test(body))) out.push(`<p>${body}</p>`);
+    }
+    return out.join('');
+  });
+
+  // Wrap loose text runs at top level (or directly inside flow containers like <div>/<section>) into <p>.
+  const out: string[] = [];
+  const openBlocks: string[] = [];
+  let pending = '';
+  let pendingInline: string[] = [];
+
+  const canWrapNow = () => openBlocks.every(t => WRAPPABLE_CONTAINERS.has(t));
+  const flushPending = () => {
+    let buf = pending;
+    pending = '';
+    for (let i = pendingInline.length - 1; i >= 0; i -= 1) buf += `</${pendingInline[i]}>`;
+    pendingInline = [];
+    buf = buf.replace(/^(?:\s|&nbsp;|\u00a0|<br\s*\/?>)+|(?:\s|&nbsp;|\u00a0|<br\s*\/?>)+$/gi, '');
+    if (!buf) return;
+    for (const piece of buf.split(/(?:\s*<br\s*\/?>){2,}/gi)) {
+      const cleaned = cleanProseChunkInner(piece, false);
+      if (cleaned && (plainFragmentText(cleaned) || /<img\b/i.test(cleaned))) out.push(`<p>${cleaned}</p>`);
+    }
+  };
+
+  const emitTextOutsidePre = (text: string) => {
+    const parts = text.split(/(\uE000\d+\uE001)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (/^\uE000\d+\uE001$/.test(part)) {
+        flushPending();
+        out.push(part);
+      } else if (canWrapNow()) {
+        pending += part;
+      } else {
+        out.push(part);
+      }
+    }
+  };
+
+  const tokenRe = /(<\/?[a-z][a-z0-9]*\b[^>]*>|<br\s*\/?>|\uE000\d+\uE001)|([^<]+|<)/gi;
+  for (const m of s.matchAll(tokenRe)) {
+    const tagToken = m[1];
+    const textToken = m[2];
+    if (textToken !== undefined) {
+      emitTextOutsidePre(textToken);
+      continue;
+    }
+    if (!tagToken) continue;
+    if (/^\uE000/.test(tagToken)) {
+      flushPending();
+      out.push(tagToken);
+      continue;
+    }
+    const tagMatch = /^<(\/?)([a-z0-9]+)/i.exec(tagToken);
+    if (!tagMatch) { emitTextOutsidePre(tagToken); continue; }
+    const closing = tagMatch[1] === '/';
+    const name = tagMatch[2].toLowerCase();
+    const isInlineTag = !TEXT_OR_SPECIAL_CONTAINERS.has(name) && !WRAPPABLE_CONTAINERS.has(name) && name !== 'hr';
+
+    if (canWrapNow() && isInlineTag) {
+      pending += tagToken;
+      if (!closing && name !== 'img' && !/\/\s*>$/.test(tagToken)) pendingInline.push(name);
+      else if (closing) {
+        const idx = pendingInline.lastIndexOf(name);
+        if (idx >= 0) pendingInline.splice(idx, 1);
+      }
+      continue;
+    }
+
+    // Block or container boundary: flush loose text first.
+    flushPending();
+    if (closing) {
+      for (let i = openBlocks.length - 1; i >= 0; i -= 1) {
+        if (openBlocks[i] === name) {
+          openBlocks.splice(i, 1);
+          break;
+        }
+      }
+    } else if (BLOCK_TAGS.has(name) && !isInlineTag) {
+      if (!VOID_BLOCK_TAGS.has(name) && !/\/\s*>$/.test(tagToken)) openBlocks.push(name);
+    }
+    out.push(tagToken);
+  }
+  flushPending();
+  s = out.join('');
+
+  // Final tidy: 3+ <br> -> 2 <br>, drop stray <br> hugging block boundaries and trailing empty paragraphs.
+  s = s.replace(/(?:\s*<br\s*\/?>){3,}\s*/gi, '<br><br>');
+  s = s.replace(/(?:<br\s*\/?>\s*)+(?=<\/(?:p|div|section|blockquote|li|h[1-6])>|<(?:p|h[1-6]|hr|ul|ol|blockquote|pre|table)\b)/gi, '');
+  s = s.replace(/(<\/(?:p|h[1-6]|blockquote|li|div|section)>)\s*(?:<br\s*\/?>\s*)+/gi, '$1');
+  s = s.replace(/(<(?:p|h[1-6]|blockquote|li)\b[^>]*>)\s*(?:<br\s*\/?>\s*)+/gi, '$1');
+  for (let pass = 0; pass < 3; pass += 1) {
+    s = s.replace(/<p>(?:\s|&nbsp;|\u00a0|<br\s*\/?>)*<\/p>/gi, '');
+  }
+
+  s = s.replace(/\uE000(\d+)\uE001/g, (_, idx: string) => preBlocks[Number(idx)] ?? '');
+  return s.trim();
+}
+
 export function chapterFromHtml(title: string, body: string, index: number): ChapterContent {
-  const html = trimLeadingRules(body);
+  const html = cleanBookProseHtml(trimLeadingRules(body));
   const plainText = htmlToPlainText(html);
   return { id: 'chapter-' + index, index, title, html, plainText, wordCount: countWords(plainText) };
 }

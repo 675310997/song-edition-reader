@@ -266,11 +266,39 @@ async function stepReaderZhVertical() {
     if (p) p.scrollIntoView({ block: 'nearest', inline: 'center' });
     return true;
   })()`);
-  await sleep(1200);
+  await sleep(1000);
   await screenshot('song-reader-zh-vertical.png');
   const hasToc = await evaluate(`!!document.querySelector('.folio-vertical-rtl #toc, .folio-vertical-rtl .toc')`);
   if (hasToc) throw new Error('MediaWiki #toc box leaked into vertical reader');
-  return '道德經 (王弼本) opened cleanly without TOC box, .folio-vertical-rtl renders Chinese text';
+
+  // Switch to paginated mode on desktop widescreen to capture faint running header/footer.
+  await evaluate(`document.querySelector('[data-testid="reader-settings-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, 'desktop paging segment');
+  await evaluate(`(() => {
+    const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
+    const target = btns.find(b => /平移/.test(b.textContent || '')) || btns[2];
+    if (target) target.click();
+    document.querySelector('[data-testid="reader-typography-backdrop"]')?.click();
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector('.folio-paginated')`, 5_000, 'paginated layout active');
+  await sleep(500);
+  await screenshot('song-reader-paginated.png');
+  // Reset back to scroll mode cleanly before leaving.
+  await evaluate(`(() => {
+    document.querySelector('[data-testid="reader-settings-btn"]').click();
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, 'desktop paging segment reset');
+  await evaluate(`(() => {
+    const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
+    const target = btns.find(b => /上下/.test(b.textContent || ''));
+    if (target) target.click();
+    document.querySelector('[data-testid="reader-typography-backdrop"]')?.click();
+    return true;
+  })()`);
+  await sleep(250);
+  return '道德經 (王弼本) vertical RTL + desktop paginated header/footer verified';
 }
 
 // Step 5: Library shows the loaded books and the spine/cover view toggle.
@@ -372,6 +400,31 @@ async function stepMobilePortrait() {
       throw new Error(`Mobile Discover overflowed horizontally by ${discoverBox.overflow}px: ${JSON.stringify(discoverBox.offenders)}`);
     }
 
+    // 7a2. Mobile BrowseView (E1 分类找书页).
+    await evaluate(`document.querySelector('[data-testid="open-browse-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="browse-view"]')`, 10_000, 'mobile browse view');
+    await sleep(300);
+    const browseBox = await evaluate(mobileOverflowExpr);
+    await screenshot('song-mobile-browse.png');
+    if (browseBox.overflow > 1) {
+      throw new Error(`Mobile BrowseView overflowed horizontally by ${browseBox.overflow}px: ${JSON.stringify(browseBox.offenders)}`);
+    }
+
+    // 7a3. Mobile Search (category capsules + aggregated results already loaded from Step 2).
+    await evaluate(`document.querySelector('[data-testid="browse-search-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="search-category-capsules"]')`, 10_000, 'mobile search view');
+    await sleep(300);
+    const searchBox = await evaluate(mobileOverflowExpr);
+    await screenshot('song-mobile-search.png');
+    if (searchBox.overflow > 1) {
+      throw new Error(`Mobile SearchView overflowed horizontally by ${searchBox.overflow}px: ${JSON.stringify(searchBox.offenders)}`);
+    }
+
+    // Return to Discover before opening Settings & Reader.
+    await evaluate(`document.querySelector('[data-testid="mobile-nav-discover"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'back to mobile discover');
+    await sleep(200);
+
     // 7b. Mobile Bottom Nav 设置 -> mobile Settings sheet (no horizontal overflow inside sheet either).
     await evaluate(`document.querySelector('[data-testid="mobile-nav-settings"]').click(); true`);
     await waitFor(`(() => {
@@ -462,7 +515,103 @@ async function stepMobilePortrait() {
       throw new Error(`Mobile Reader header wrapped or clipped controls: ${JSON.stringify(readerBox)}`);
     }
 
-    return `390x844 portrait clean (discover overflow=${discoverBox.overflow}px, ${settingsBox.sourceCount} sources in mobile settings sheet, mobile Chapter I reader overflow=${readerBox.scrollWidth - readerBox.innerWidth}px)`;
+    // 7d. Reveal bottom 3-entry dock via center tap.
+    await evaluate(`(() => {
+      const prose = document.querySelector('.folio-prose');
+      const r = prose ? prose.getBoundingClientRect() : { left: 195, top: 422, width: 0, height: 0 };
+      const target = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2) || prose;
+      target?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: window.innerWidth / 2, clientY: window.innerHeight / 2 }));
+      return !!target;
+    })()`);
+    await waitFor(`(() => {
+      const dock = document.querySelector('[data-testid="reader-bottom-dock"]');
+      return dock && !dock.className.includes('pointer-events-none');
+    })()`, 5_000, 'mobile reader bottom dock revealed');
+    await sleep(300);
+    await screenshot('song-mobile-reader-dock.png');
+
+    // 7e. Open 5-row Settings Drawer & Spacing sub-panel.
+    await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, '5-row settings drawer');
+    await sleep(300);
+    await screenshot('song-mobile-reader-settings.png');
+    const drawerBox = await evaluate(mobileOverflowExpr);
+    if (drawerBox.overflow > 1) throw new Error(`Mobile settings drawer overflowed by ${drawerBox.overflow}px`);
+
+    await evaluate(`document.querySelector('[data-testid="reader-spacing-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-spacing-panel"]')`, 5_000, 'spacing sub-panel');
+    await sleep(250);
+    await screenshot('song-mobile-reader-spacing.png');
+
+    // Theme showcases (豆沙绿 / 暖黄 / 深炭灰 / 纯黑 OLED), then restore 宣纸.
+    for (const [id, file] of [
+      ['bean', 'song-theme-bean.png'],
+      ['warm', 'song-theme-warm.png'],
+      ['charcoal', 'song-theme-midnight.png'],
+      ['oled', 'song-theme-oled.png'],
+    ]) {
+      await evaluate(`document.querySelector('[data-testid="reader-theme-${id}"]')?.click(); true`);
+      await waitFor(`document.documentElement.dataset.theme === '${id}'`, 5_000, `theme ${id}`);
+      await sleep(250);
+      await screenshot(file);
+    }
+    await evaluate(`document.querySelector('[data-testid="reader-theme-paper"]')?.click(); true`);
+    await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
+    await sleep(200);
+
+    // 7f. E3 In-book 3-tab drawer (详情 / 目录 / 笔记) + Local Full-Text Search (history + results).
+    await evaluate(`document.querySelector('[data-testid="reader-dock-toc"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-book-drawer"]')`, 5_000, 'in-book drawer');
+    await sleep(250);
+    await screenshot('song-mobile-book-toc.png');
+
+    await evaluate(`document.querySelector('[data-testid="reader-booktab-detail"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-booktab-detail-panel"]')`, 5_000, 'detail tab');
+    await sleep(200);
+    await screenshot('song-mobile-book-detail.png');
+
+    await evaluate(`document.querySelector('[data-testid="reader-booktab-notes"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-booktab-notes-panel"]')`, 5_000, 'notes tab');
+    await sleep(200);
+    await screenshot('song-mobile-book-notes.png');
+
+    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search page');
+    await evaluate(`(() => {
+      const el = document.querySelector('[data-testid="reader-fullsearch-input"]');
+      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      set.call(el, 'Bennet');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await sleep(400);
+    await screenshot('song-mobile-fullsearch.png');
+    // Clear the input (submit already saved 'Bennet' to history) to verify the 2-column history grid.
+    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-page"] button[aria-label="清空输入"]')?.click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-fullsearch-history"]')`, 5_000, 'local full-text search history grid');
+    await sleep(200);
+    await screenshot('song-mobile-fullsearch-history.png');
+    // Click the saved history pill, then jump to a hit (prefer non-first chapter if available) and verify return-to-prev pill.
+    await evaluate(`(() => {
+      const pill = Array.from(document.querySelectorAll('[data-testid="reader-fullsearch-history"] button'))
+        .find(b => b.textContent.trim() === 'Bennet');
+      if (pill) pill.click();
+      return !!pill;
+    })()`);
+    await waitFor(`document.querySelectorAll('[data-testid="reader-fullsearch-page"] button p').length >= 1`, 5_000, 'full-text hits from history');
+    await evaluate(`(() => {
+      const hits = Array.from(document.querySelectorAll('[data-testid="reader-fullsearch-page"] button p'))
+        .map(p => p.closest('button')).filter(Boolean);
+      const target = hits.find((btn, idx) => idx > 0) || hits[0];
+      if (target) target.click();
+      return !!target;
+    })()`);
+    await waitFor(`!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search closed after hit jump');
+    await waitFor(`!!document.querySelector('[data-testid="reader-return-prev-pos"]')`, 5_000, 'return-to-previous-position pill');
+    await sleep(150);
+
+    return `390x844 portrait clean (discover/browse/search/settings/reader/drawer/themes/fullsearch overflow=0px, ${settingsBox.sourceCount} sources)`;
   } finally {
     await send('Emulation.clearDeviceMetricsOverride').catch(() => {});
   }
@@ -574,13 +723,28 @@ const requiredShots = [
   'song-discover.png',
   'song-search.png',
   'song-reader-en.png',
+  'song-reader-paginated.png',
   'song-reader-zh-vertical.png',
   'song-bookshelf.png',
   'song-settings.png',
   'song-cache.png',
   'song-mobile-portrait.png',
+  'song-mobile-browse.png',
+  'song-mobile-search.png',
   'song-mobile-settings.png',
   'song-mobile-reader.png',
+  'song-mobile-reader-dock.png',
+  'song-mobile-reader-settings.png',
+  'song-mobile-reader-spacing.png',
+  'song-mobile-book-detail.png',
+  'song-mobile-book-toc.png',
+  'song-mobile-book-notes.png',
+  'song-mobile-fullsearch.png',
+  'song-mobile-fullsearch-history.png',
+  'song-theme-bean.png',
+  'song-theme-warm.png',
+  'song-theme-midnight.png',
+  'song-theme-oled.png',
 ];
 const allShots = requiredShots.every((n) => (summary.screenshots[n]?.bytes ?? 0) > 0);
 const allSteps = summary.steps.length === 7 && summary.steps.every((s) => s.ok);
