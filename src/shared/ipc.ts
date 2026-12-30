@@ -6,6 +6,7 @@ import type {
   CacheStats,
   CuratedCatalogResponse,
   CustomRuleSource,
+  CustomSourceImportProgressEvent,
   CustomSourceImportResult,
   CustomSourceTestResult,
   LibraryEntry,
@@ -34,6 +35,8 @@ export const IPC_CHANNELS = {
   OPDS_TEST: 'folio:opds:test',
   CUSTOM_RULE_TEST: 'folio:customRule:test',
   CUSTOM_SOURCE_FETCH_URL: 'folio:customSource:fetchUrl',
+  CUSTOM_SOURCE_FETCH_URL_CANCEL: 'folio:customSource:fetchUrlCancel',
+  CUSTOM_SOURCE_IMPORT_PROGRESS: 'folio:customSource:importProgress',
   CUSTOM_SOURCE_PICK_JSON: 'folio:customSource:pickJson',
   SOURCES_HEALTH_CHECK: 'folio:sources:healthCheck',
   LIBRARY_LIST: 'folio:library:list',
@@ -88,8 +91,10 @@ export interface FolioApi {
   cacheRunCleanup(): Promise<CacheStats>;
   opdsTestFeed(url: string): Promise<OpdsTestResult>;
   testCustomRule?(rule: CustomRuleSource): Promise<CustomSourceTestResult>;
-  fetchCustomSourceUrl?(url: string): Promise<CustomSourceImportResult>;
-  pickCustomSourceJsonFile?(): Promise<{ name: string; content: string } | null>;
+  fetchCustomSourceUrl?(url: string, opts?: { jobId?: string }): Promise<CustomSourceImportResult>;
+  cancelCustomSourceFetch?(jobId: string): Promise<void>;
+  onCustomSourceImportProgress?(cb: (event: CustomSourceImportProgressEvent) => void): () => void;
+  pickCustomSourceJsonFile?(): Promise<{ name: string; content: string; byteLength?: number } | null>;
   checkSourceHealth?(sources?: BookSource[]): Promise<SourceHealthResult[]>;
   libraryList(): Promise<LibraryEntry[]>;
   libraryAdd(book: BookRecord, downloadNow?: boolean): Promise<LibraryEntry>;

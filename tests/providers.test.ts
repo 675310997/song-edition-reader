@@ -22,7 +22,7 @@ import {
   clearOpenStaxCache,
   clearPressbooksCache,
 } from '../src/main/providers/academicProviders';
-import { dedupeAndRankBooks, runFederatedSearch, SOURCE_TIMEOUT_MS, toSourceAlternative } from '../src/main/providers/registry';
+import { cancelSearch, dedupeAndRankBooks, runFederatedSearch, SOURCE_TIMEOUT_MS, toSourceAlternative } from '../src/main/providers/registry';
 import {
   buildDaizhigeCatalog,
   filterDaizhigeCatalog,
@@ -49,7 +49,7 @@ import { loadBookContent } from '../src/main/content/bookLoader';
 import { parseHtmlToChapters, parseStandardEbooksSinglePage, parseMarkdownToChapters, detectStartChapterIndex } from '../src/main/content/htmlTextParser';
 import { DEFAULT_ENABLED_SOURCES, getSourcesForCategory, SOURCE_CATEGORIES, SOURCE_META, ONLINE_SEARCH_SOURCES } from '../src/shared/constants';
 import { IPC_CHANNELS } from '../src/shared/ipc';
-import type { BookRecord } from '../src/shared/types';
+import type { BookRecord, SearchStreamEvent } from '../src/shared/types';
 
 afterEach(() => {
   clearDaizhigeCache();
@@ -1793,5 +1793,79 @@ describe('Source health check engine', () => {
     expect(results[0].source).toBe('opds');
     expect(results[0].state).toBe('ok');
     expect(urls).toEqual(['https://feeds.example.com/opds']);
+  });
+});
+
+describe('多书源队列', () => {
+  const customRuleSources = Array.from({ length: 30 }, (_, i) => ({
+    id: 'synthetic-' + i, name: '样例' + i, baseUrl: 'https://example.org', enabled: true,
+    search: { url: 'https://example.org/' + i + '?q={{query}}', list: '.item', title: 'a@text', bookUrl: 'a@href' },
+    toc: { list: '.chap', title: '.name', url: 'a@href' }, content: { body: '.content' },
+  }));
+
+  it('最多并行十个请求，立即返回第一个命中并合并最后一批', async () => {
+    let active = 0;
+    let peak = 0;
+    const fetch = vi.fn(async (url: string) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 2));
+      active--;
+      const name = new URL(url).pathname.slice(1);
+      return new Response('<div class="item"><a href="/book/' + name + '">样例' + name + '</a></div>');
+    });
+    vi.stubGlobal('fetch', fetch);
+    const events: SearchStreamEvent[] = [];
+    await runFederatedSearch('pool', { query: '样例', sources: ['custom_rule'], customRuleSources }, e => events.push(e));
+    expect(peak).toBe(10);
+    expect(fetch).toHaveBeenCalledTimes(30);
+    expect(events[0].merged).toHaveLength(1);
+    expect(events.length).toBeLessThan(10);
+    expect(events.at(-1)?.merged).toHaveLength(30);
+    expect(events.filter(e => e.done)).toHaveLength(1);
+  });
+
+  it('总时限到达时中止请求、停止出队，只发送一次保留命中的结束事件', async () => {
+    vi.useFakeTimers();
+    const events: SearchStreamEvent[] = [];
+    const signals: AbortSignal[] = [];
+    const fetch = vi.fn((url: string, { signal }: RequestInit) => {
+      if (new URL(url).pathname === '/0') {
+        return Promise.resolve(new Response('<div class="item"><a href="/book">限时样例</a></div>'));
+      }
+      signals.push(signal!);
+      return new Promise<Response>(() => {});
+    });
+    vi.stubGlobal('fetch', fetch);
+    const work = runFederatedSearch('deadline', {
+      query: '限时样例', timeoutMs: 8000, sources: ['custom_rule'], customRuleSources,
+    }, e => events.push(e));
+    try {
+      await vi.advanceTimersByTimeAsync(15_999);
+      expect(events.some(e => e.done)).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(21);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.filter(e => e.done)).toHaveLength(1);
+      expect(events.at(-1)?.merged.map(b => b.title)).toEqual(['限时样例']);
+      expect(signals.every(signal => signal.aborted)).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(21);
+      await work;
+    } finally {
+      cancelSearch('deadline');
+      vi.useRealTimers();
+    }
+  });
+
+  it('取消后排队的二十个书源不会启动', async () => {
+    const fetch = vi.fn((_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const onEvent = vi.fn();
+    const work = runFederatedSearch('stop-pool', { query: '取消', sources: ['custom_rule'], customRuleSources }, onEvent);
+    expect(fetch).toHaveBeenCalledTimes(10);
+    cancelSearch('stop-pool');
+    await work;
+    expect(fetch).toHaveBeenCalledTimes(10);
+    expect(onEvent).not.toHaveBeenCalled();
   });
 });

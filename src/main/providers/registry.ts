@@ -60,6 +60,7 @@ export const SOURCE_TIMEOUT_MS: Record<Exclude<BookSource, 'local'>, number> = {
   custom_rule: 12000,
 };
 
+const MAX_CONCURRENT_SOURCES = 10;
 const active = new Map<string, AbortController>();
 const readable = (b: BookRecord) => b.copyright.readableInApp && ['public_domain', 'open_access'].includes(b.copyright.tier);
 const codes: Record<string, string> = {
@@ -212,12 +213,35 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
   ];
   const all: BookRecord[] = [];
   const chunks: Chunk[] = [];
+  let lastSent = Date.now();
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  function flush() {
+    clearTimeout(pending);
+    pending = undefined;
+    if (controller.signal.aborted) return;
+    lastSent = Date.now();
+    onEvent({ ...chunks[chunks.length - 1], searchId, merged: dedupeAndRankBooks(all, query), done: chunks.length >= jobs.length });
+  }
   function emit(chunk: Chunk) {
     if (controller.signal.aborted) return;
+    const firstHit = !all.length && chunk.items.length > 0;
     chunks.push(chunk);
     all.push(...chunk.items);
-    onEvent({ ...chunk, searchId, merged: dedupeAndRankBooks(all, query), done: chunks.length >= jobs.length });
+    const remaining = 150 - (Date.now() - lastSent);
+    if (firstHit || chunks.length >= jobs.length || remaining <= 0) flush();
+    else pending ??= setTimeout(flush, remaining);
   }
+  let next = 0;
+  const overallTimeoutMs = Math.min(30_000, Math.max(15_000, (query.timeoutMs ?? 12_000) * 2));
+  const deadline = setTimeout(() => {
+    if (controller.signal.aborted || chunks.length >= jobs.length) return;
+    const error = '搜索已达总时限';
+    controller.abort(new Error(error));
+    const source = jobs[next - 1].source;
+    onEvent({ searchId, source, items: [], merged: dedupeAndRankBooks(all, query), done: true,
+      status: { source, state: 'error', count: 0, latencyMs: overallTimeoutMs, error },
+    });
+  }, overallTimeoutMs);
   try {
     if (!jobs.length) {
       emit({ source: 'opds', items: [], status: { source: 'opds', state: 'done', count: 0 } });
@@ -232,23 +256,29 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
         return;
       }
     }
-    await Promise.all(jobs.map(async ({ source, timeoutMs, run }) => {
-      const start = Date.now();
-      let items: BookRecord[] = [];
-      let error: string | undefined;
-      try {
-        const books = await timedSearch(run, controller.signal, timeoutMs);
-        items = books.filter(b => matches(b, query)).slice(0, limit);
-      } catch (err) { error = err instanceof Error ? err.message : String(err); }
-      emit({ source, items,
-        status: { source, state: error ? 'error' : 'done', count: items.length, latencyMs: Date.now() - start, error },
-      });
-    }));
+    async function worker() {
+      while (!controller.signal.aborted && next < jobs.length) {
+        const { source, timeoutMs, run } = jobs[next++];
+        const start = Date.now();
+        let items: BookRecord[] = [];
+        let error: string | undefined;
+        try {
+          const books = await timedSearch(run, controller.signal, timeoutMs);
+          items = books.filter(b => matches(b, query)).slice(0, limit);
+        } catch (err) { error = err instanceof Error ? err.message : String(err); }
+        emit({ source, items,
+          status: { source, state: error ? 'error' : 'done', count: items.length, latencyMs: Date.now() - start, error },
+        });
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(jobs.length, MAX_CONCURRENT_SOURCES) }, worker));
     if (!controller.signal.aborted && chunks.some(c => c.status.state === 'done')) {
       results.set(key, { expires: Date.now() + 90000, chunks });
       if (results.size > 64) results.delete(results.keys().next().value!);
     }
   } finally {
+    clearTimeout(deadline);
+    clearTimeout(pending);
     if (active.get(searchId) === controller) active.delete(searchId);
   }
 }

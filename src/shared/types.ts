@@ -184,6 +184,20 @@ export interface CustomSourceTestResult {
   error?: string;
 }
 
+export type CustomSourceImportStage = 'reading' | 'downloading' | 'parsing' | 'saving' | 'done' | 'error';
+
+export interface CustomSourceImportProgressEvent {
+  jobId: string;
+  stage: CustomSourceImportStage;
+  loadedBytes?: number;
+  totalBytes?: number;
+  processed?: number;
+  total?: number;
+  validCount?: number;
+  errorCount?: number;
+  message?: string;
+}
+
 export interface CustomSourceImportResult {
   opdsFeeds: CustomOpdsFeed[];
   ruleSources: CustomRuleSource[];
@@ -375,6 +389,7 @@ export interface ReaderSettings {
   enabledSources?: BookSource[];
   customOpdsFeeds?: CustomOpdsFeed[];
   customRuleSources?: CustomRuleSource[];
+  customSourcesLoadError?: string;
   googleBooksApiKey?: string;
   cache?: CacheSettings;
 }

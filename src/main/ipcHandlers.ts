@@ -10,7 +10,7 @@ import { createLibraryStore, hashBookId, validSetting } from './store/librarySto
 import { createCacheManager } from './store/cacheManager';
 import { testOpdsFeed } from './providers/opdsProvider';
 import { fetchCustomSourceFromUrl, testCustomRuleSource } from './providers/customRuleProvider';
-import { isAllowedSourceTemplate, validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
+import { customImportLimitError, isAllowedSourceTemplate, validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
 import { checkSourceHealth } from './providers/healthCheck';
 import { getCuratedCatalog } from './data/curatedCatalog';
 import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
@@ -66,14 +66,14 @@ export function registerIpcHandlers() {
   const booksDir = path.join(userDataDir, 'books');
   const store = createLibraryStore(userDataDir);
   const cacheManager = createCacheManager(booksDir);
-  const startupSettings = store.getSettings().cache;
+  const startupSettings = store.getCacheSettings();
   // 即使处于仅内存模式，启动时仍应清理之前遗留在磁盘上的过期临时缓存。
   void cacheManager.cleanup(startupSettings).catch(() => {});
-  ipcMain.handle(C.CACHE_STATS, () => cacheManager.getStats(store.getSettings().cache));
-  ipcMain.handle(C.CACHE_CLEANUP, () => cacheManager.cleanup(store.getSettings().cache));
+  ipcMain.handle(C.CACHE_STATS, () => cacheManager.getStats(store.getCacheSettings()));
+  ipcMain.handle(C.CACHE_CLEANUP, () => cacheManager.cleanup(store.getCacheSettings()));
   ipcMain.handle(C.CACHE_CLEAR, () => {
     clearOnlineMemoryCache(booksDir);
-    return cacheManager.clearOnlineCache(store.getSettings().cache);
+    return cacheManager.clearOnlineCache(store.getCacheSettings());
   });
   ipcMain.handle(C.OPDS_TEST, (_, url) => {
     check(isAllowedSourceTemplate(url));
@@ -84,9 +84,30 @@ export function registerIpcHandlers() {
     check(validated.ok);
     return testCustomRuleSource(validated.rule);
   });
-  ipcMain.handle(C.CUSTOM_SOURCE_FETCH_URL, (_, url) => {
+  const activeImportFetches = new Map<string, AbortController>();
+  ipcMain.handle(C.CUSTOM_SOURCE_FETCH_URL, async ({ sender }, url, opts?: { jobId?: string }) => {
     check(isAllowedSourceTemplate(url));
-    return fetchCustomSourceFromUrl(url);
+    check(opts === undefined || (opts && typeof opts === 'object' && !Array.isArray(opts)));
+    const jobId = opts?.jobId === undefined ? randomUUID() : id(opts.jobId);
+    const controller = new AbortController();
+    activeImportFetches.get(jobId)?.abort();
+    activeImportFetches.set(jobId, controller);
+    const stop = () => controller.abort();
+    sender.once('destroyed', stop);
+    try {
+      return await fetchCustomSourceFromUrl(url, undefined, controller.signal, {
+        onProgress: ev => {
+          if (!sender.isDestroyed() && !controller.signal.aborted) sender.send(C.CUSTOM_SOURCE_IMPORT_PROGRESS, { ...ev, jobId });
+        },
+      });
+    } finally {
+      sender.removeListener('destroyed', stop);
+      if (activeImportFetches.get(jobId) === controller) activeImportFetches.delete(jobId);
+    }
+  });
+  ipcMain.handle(C.CUSTOM_SOURCE_FETCH_URL_CANCEL, (_, jobId) => {
+    activeImportFetches.get(id(jobId))?.abort();
+    activeImportFetches.delete(jobId);
   });
   ipcMain.handle(C.CUSTOM_SOURCE_PICK_JSON, async () => {
     const result = await dialog.showOpenDialog({
@@ -97,10 +118,11 @@ export function registerIpcHandlers() {
     const filePath = result.filePaths[0];
     check(path.isAbsolute(filePath) && /\.json$/i.test(filePath));
     const stat = await fs.stat(filePath);
-    check(stat.isFile() && stat.size <= MAX_CUSTOM_IMPORT_BYTES);
+    check(stat.isFile());
+    if (stat.size > MAX_CUSTOM_IMPORT_BYTES) throw new Error(customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file'));
     const content = await fs.readFile(filePath, 'utf8');
-    check(Buffer.byteLength(content, 'utf8') <= MAX_CUSTOM_IMPORT_BYTES);
-    return { name: path.basename(filePath), content };
+    if (Buffer.byteLength(content, 'utf8') > MAX_CUSTOM_IMPORT_BYTES) throw new Error(customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file'));
+    return { name: path.basename(filePath), content, byteLength: stat.size };
   });
   ipcMain.handle(C.SOURCES_HEALTH_CHECK, (_, sources) => {
     check(sources === undefined || validSetting('enabledSources', sources));
@@ -165,10 +187,10 @@ export function registerIpcHandlers() {
   ipcMain.handle(C.CATALOG_GET, () => getCuratedCatalog());
   ipcMain.handle(C.BOOK_LOAD, async ({ sender }, input) => {
     const book = trustedBook(input);
-    const settings = store.getSettings();
-    const cacheSettings = settings.cache;
+    const cacheSettings = store.getCacheSettings();
     const result = await loadBookContent(book, booksDir, undefined, {
-      cacheSettings, cacheManager, customRuleSources: settings.customRuleSources,
+      cacheSettings, cacheManager,
+      customRuleSources: book.source === 'custom_rule' ? store.getSettings().customRuleSources : undefined,
       onProgress: progress => {
         if (!sender.isDestroyed()) sender.send(C.BOOK_LOAD_PROGRESS, progress);
       },
@@ -186,9 +208,11 @@ export function registerIpcHandlers() {
   ipcMain.handle(C.LIBRARY_ADD, async (_, input, download = false) => {
     const book = trustedBook(input);
     check(typeof download === 'boolean');
-    const settings = store.getSettings();
-    const cacheSettings = settings.cache;
-    if (download) await loadBookContent(book, booksDir, undefined, { cacheSettings, cacheManager, customRuleSources: settings.customRuleSources });
+    const cacheSettings = store.getCacheSettings();
+    if (download) await loadBookContent(book, booksDir, undefined, {
+      cacheSettings, cacheManager,
+      customRuleSources: book.source === 'custom_rule' ? store.getSettings().customRuleSources : undefined,
+    });
     return store.addBook(book, download && !cacheSettings?.memoryOnly);
   });
   ipcMain.handle(C.LIBRARY_REMOVE, (_, key) => store.removeBook(id(key)));
@@ -224,7 +248,13 @@ export function registerIpcHandlers() {
     return { canceled, filePath, markdown };
   });
   ipcMain.handle(C.SETTINGS_GET, () => store.getSettings());
-  ipcMain.handle(C.SETTINGS_UPDATE, (_, patch) => { validateSettings(patch); return store.updateSettings(patch); });
+  ipcMain.handle(C.SETTINGS_UPDATE, async (_, patch) => {
+    validateSettings(patch);
+    const settings = await store.updateSettingsAsync(patch);
+    if (patch.customOpdsFeeds !== undefined || patch.customRuleSources !== undefined) return settings;
+    const { customOpdsFeeds, customRuleSources, ...light } = settings;
+    return light;
+  });
   ipcMain.handle(C.LOCAL_IMPORT_DIALOG, async () => {
     const result = await dialog.showOpenDialog({ properties: ['openFile', 'multiSelections'],
       filters: [{ name: '电子书', extensions: ['epub', 'pdf', 'txt', 'md'] }] });

@@ -8,7 +8,8 @@ import {
 import { updateEntryMetadata, withMissingBundledBooks } from '../../shared/bundledBooks';
 import type { BookAnnotation, BookRecord, CacheSettings, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats, UpdateBookMetaInput } from '../../shared/types';
 import { isAllowedExternalUrl } from '../net/httpClient';
-import { validateCustomRuleSource } from '../../shared/customSourceParser';
+import { createCustomSourceStore, type CustomSources } from './customSourceStore';
+import { isAllowedSourceTemplate, validateCustomRuleSource } from '../../shared/customSourceParser';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 
 export function hashBookId(bookId: string) {
@@ -24,7 +25,7 @@ export function validSetting(key: string, value: unknown): boolean {
       return Array.isArray(value) && value.every(s => s === 'opds' || s === 'custom_rule' || ONLINE_SEARCH_SOURCES.includes(s));
     case 'customOpdsFeeds':
       return Array.isArray(value) && value.every(feed => feed && nonempty(feed.id) && nonempty(feed.name) &&
-        typeof feed.enabled === 'boolean' && isAllowedExternalUrl(feed.url) &&
+        typeof feed.enabled === 'boolean' && isAllowedExternalUrl(feed.url) && isAllowedSourceTemplate(feed.url) &&
         (feed.group === undefined || (typeof feed.group === 'string' && feed.group.trim().length <= 64 && !feed.group.includes('\0'))));
     case 'customRuleSources':
       return Array.isArray(value) && value.every(rule => validateCustomRuleSource(rule).ok);
@@ -53,6 +54,28 @@ export function validSetting(key: string, value: unknown): boolean {
       Number.isFinite(value) && value >= 0 && value <= 5000;
   }
 }
+function splitSettings({ customOpdsFeeds, customRuleSources, ...light }: SettingsPatch) {
+  const sources: Partial<CustomSources> = {};
+  if (customOpdsFeeds !== undefined) sources.customOpdsFeeds = customOpdsFeeds;
+  if (customRuleSources !== undefined) sources.customRuleSources = customRuleSources;
+  return { sources: Object.keys(sources).length ? sources : undefined, light };
+}
+function validateSources(sources: CustomSources) {
+  return validSetting('customOpdsFeeds', sources.customOpdsFeeds) && validSetting('customRuleSources', sources.customRuleSources);
+}
+function partitionLegacySources(legacy: Partial<CustomSources>) {
+  const accepted: CustomSources = { customOpdsFeeds: [], customRuleSources: [] };
+  const rejected: CustomSources = { customOpdsFeeds: [], customRuleSources: [] };
+  function partition<T>(key: keyof CustomSources, entries: T[] = [], valid: T[], invalid: T[]) {
+    if (!Array.isArray(entries)) throw new Error('旧版书源列表格式错误');
+    for (const entry of entries) {
+      (validSetting(key, [entry]) ? valid : invalid).push(entry);
+    }
+  }
+  partition('customOpdsFeeds', legacy.customOpdsFeeds, accepted.customOpdsFeeds, rejected.customOpdsFeeds);
+  partition('customRuleSources', legacy.customRuleSources, accepted.customRuleSources, rejected.customRuleSources);
+  return { accepted, rejected };
+}
 function mergeSettings(base: ReaderSettings, patch: SettingsPatch): ReaderSettings {
   return structuredClone({
     ...base, ...patch, cache: { ...DEFAULT_CACHE_SETTINGS, ...base.cache, ...patch.cache },
@@ -67,6 +90,7 @@ export function formatAnnotationsMarkdown(notes: BookAnnotation[]) {
 interface State {
   library: LibraryEntry[];
   bundledSeeded?: boolean;
+  customSourcesMigrated?: boolean;
   annotations: BookAnnotation[];
   settings: ReaderSettings;
   minutes: number;
@@ -78,15 +102,20 @@ function day(date: Date) {
 export function createLibraryStore(userDataDir: string) {
   mkdirSync(userDataDir, { recursive: true });
   const file = path.join(userDataDir, 'folio-state.json');
+  const sourceStore = createCustomSourceStore(userDataDir, validateSources);
+  let loadError = sourceStore.loadError;
+  const defaults = splitSettings(DEFAULT_READER_SETTINGS).light as ReaderSettings;
+  let legacy: Partial<CustomSources> | undefined;
   const emptyState = (): State => ({
-    library: [], annotations: [], settings: structuredClone(DEFAULT_READER_SETTINGS), minutes: 0, dates: [],
+    library: [], annotations: [], settings: structuredClone(defaults), minutes: 0, dates: [],
   });
   let state: State = emptyState();
   let shouldSeed = !existsSync(file);
   if (!shouldSeed) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
-      const rawSettings = { ...(parsed.settings ?? {}) };
+      const { sources, light: rawSettings } = splitSettings(parsed.settings ?? {});
+      legacy = sources;
       if (Array.isArray(rawSettings.enabledSources)) {
         // 先识别旧预设，避免合并默认值时掩盖缺失的版本号。
         rawSettings.sourcesPresetVersion ??= 0;
@@ -104,8 +133,9 @@ export function createLibraryStore(userDataDir: string) {
       state = {
         library: Array.isArray(parsed.library) ? parsed.library : [],
         bundledSeeded: parsed.bundledSeeded === true,
+        customSourcesMigrated: parsed.customSourcesMigrated === true,
         annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
-        settings: mergeSettings(DEFAULT_READER_SETTINGS, Object.fromEntries(
+        settings: mergeSettings(defaults, Object.fromEntries(
           Object.entries(rawSettings).filter(([k, v]) => validSetting(k, v)),
         )),
         minutes: typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) ? parsed.minutes : 0,
@@ -121,8 +151,11 @@ export function createLibraryStore(userDataDir: string) {
   }
   function commit(patch: Partial<State>) {
     const next = { ...state, ...patch };
+    // 迁移失败后，后续进度或轻设置保存仍须带上原始书源，留待下次重试。
+    const saved = legacy && !patch.customSourcesMigrated
+      ? { ...next, settings: { ...next.settings, ...legacy } } : next;
     const temp = file + '.' + randomUUID() + '.tmp';
-    writeFileSync(temp, JSON.stringify(next), { flag: 'wx', flush: true });
+    writeFileSync(temp, JSON.stringify(saved), { flag: 'wx', flush: true });
     renameSync(temp, file);
     state = next;
   }
@@ -130,7 +163,51 @@ export function createLibraryStore(userDataDir: string) {
     commit({ library: withMissingBundledBooks(state.library), bundledSeeded: true });
     return state.library.slice();
   }
-  if (shouldSeed) restoreBundledBooks();
+  if (legacy && !loadError) {
+    try {
+      if (!state.customSourcesMigrated && !sourceStore.exists()) {
+        const { accepted, rejected } = partitionLegacySources(legacy);
+        sourceStore.saveRejected(rejected);
+        sourceStore.saveSync(accepted);
+      }
+      commit({ customSourcesMigrated: true });
+      legacy = undefined;
+    } catch (error) {
+      loadError = new Error('旧版书源迁移失败，已保留原设置', { cause: error });
+    }
+  }
+  if (shouldSeed && !legacy) restoreBundledBooks();
+
+  function getSettings(): ReaderSettings {
+    if (loadError) return {
+      ...structuredClone(state.settings), customOpdsFeeds: [], customRuleSources: [], customSourcesLoadError: loadError.message,
+    };
+    const { data } = sourceStore.load();
+    return {
+      ...structuredClone(state.settings),
+      customOpdsFeeds: [...data.customOpdsFeeds],
+      customRuleSources: [...data.customRuleSources],
+    };
+  }
+  function checkedPatch(patch: SettingsPatch) {
+    if (loadError && (patch.customOpdsFeeds !== undefined || patch.customRuleSources !== undefined)) throw loadError;
+    if (!Object.entries(patch).every(([key, value]) => validSetting(key, value))) throw new TypeError('无效的设置');
+    return splitSettings(patch);
+  }
+  function saveLight(light: SettingsPatch) {
+    if (Object.keys(light).length) commit({ settings: mergeSettings(state.settings, light) });
+    return getSettings();
+  }
+  let settingsQueue = Promise.resolve();
+  function updateSettingsAsync(patch: SettingsPatch): Promise<ReaderSettings> {
+    const work = settingsQueue.then(async () => {
+      const { sources, light } = checkedPatch(patch);
+      if (sources) await sourceStore.saveAsync(sources);
+      return saveLight(light);
+    });
+    settingsQueue = work.then(() => {}, () => {});
+    return work;
+  }
 
   function addBook(book: BookRecord, cached = false, opened = false) {
     const old = state.library.find(e => e.book.id === book.id);
@@ -184,11 +261,13 @@ export function createLibraryStore(userDataDir: string) {
     },
     deleteAnnotation(id: string) { commit({ annotations: state.annotations.filter(n => n.id !== id) }); },
     formatAnnotationsMarkdown: (id?: string) => formatAnnotationsMarkdown(listAnnotations(id)),
-    getSettings: () => structuredClone(state.settings),
+    getSettings,
+    getCacheSettings: (): CacheSettings => ({ ...DEFAULT_CACHE_SETTINGS, ...state.settings.cache }),
+    updateSettingsAsync,
     updateSettings(patch: SettingsPatch) {
-      if (!Object.entries(patch).every(([key, value]) => validSetting(key, value))) throw new TypeError('无效的设置');
-      commit({ settings: mergeSettings(state.settings, patch) });
-      return structuredClone(state.settings);
+      const { sources, light } = checkedPatch(patch);
+      if (sources) sourceStore.saveSync(sources);
+      return saveLight(light);
     },
     getStats(): ReadingStats {
       const dates = new Set(state.dates);

@@ -1,3 +1,15 @@
+import { customImportLimitError, MAX_CUSTOM_IMPORT_BYTES, utf8ByteLength } from '../../shared/customSourceParser';
+
+export interface LargeTextRequestOptions {
+  signal?: AbortSignal;
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  maxBytes?: number;
+  headers?: Record<string, string>;
+  onProgress?: (p: { loadedBytes: number; totalBytes?: number }) => void;
+}
+
 export interface HttpRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -8,6 +20,7 @@ export interface HttpRequestOptions {
 }
 
 export interface HttpTransport {
+  fetchLargeText?(url: string, opts: LargeTextRequestOptions): Promise<{ text: string; byteLength: number }>;
   fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string>;
   fetchBytes(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number, maxBytes: number): Promise<Uint8Array>;
 }
@@ -132,4 +145,101 @@ export function prewarmConnections() {
     'https://zh.wikisource.org/w/api.php?action=query&list=search&srsearch=a&srlimit=1&format=json',
     'https://export.arxiv.org/api/query?search_query=all:a&max_results=1',
   ]) void fetchText(url).catch(() => undefined);
+}
+
+/** 仅导入书源使用，普通正文和二进制下载沿用原有策略。 */
+export async function fetchLargeText(url: string, opts: LargeTextRequestOptions = {}): Promise<{ text: string; byteLength: number }> {
+  opts.signal?.throwIfAborted();
+  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
+  const { connectTimeoutMs = 15_000, idleTimeoutMs = 30_000, totalTimeoutMs = 180_000 } = opts;
+  const maxBytes = Number.isFinite(opts.maxBytes) ? Math.min(opts.maxBytes!, MAX_CUSTOM_IMPORT_BYTES) : MAX_CUSTOM_IMPORT_BYTES;
+  if (customTransport?.fetchLargeText) {
+    return customTransport.fetchLargeText(url, { ...opts, maxBytes, connectTimeoutMs, idleTimeoutMs, totalTimeoutMs });
+  }
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const abort = () => controller.abort(opts.signal?.reason);
+  opts.signal?.addEventListener('abort', abort, { once: true });
+  const timeout = (ms: number, message: string) =>
+    setTimeout(() => controller.abort(new DOMException(message, 'TimeoutError')), ms);
+  const total = timeout(totalTimeoutMs, '下载总时间超时');
+  let stage = timeout(connectTimeoutMs, '连接超时');
+  const resetIdle = () => {
+    clearTimeout(stage);
+    stage = timeout(idleTimeoutMs, '下载等待超时');
+  };
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const checkSize = (bytes: number) => {
+    if (bytes > maxBytes) throw new Error(customImportLimitError(maxBytes, 'content'));
+  };
+  const finish = (text: string, byteLength: number, totalBytes?: number) => {
+    signal.throwIfAborted();
+    checkSize(byteLength);
+    opts.onProgress?.({ loadedBytes: byteLength, totalBytes });
+    signal.throwIfAborted();
+    return { text, byteLength };
+  };
+  async function download() {
+    if (customTransport) {
+      // 兼容仅实现普通文本接口的旧传输层。
+      clearTimeout(stage);
+      const text = await customTransport.fetchText(url, { signal, headers: opts.headers, cache: false }, totalTimeoutMs);
+      return finish(text, utf8ByteLength(text));
+    }
+    const response = await fetch(url, { signal, headers: { ...opts.headers, 'User-Agent': USER_AGENT } });
+    if (!signal.aborted) resetIdle();
+    const length = Number(response.headers?.get('content-length'));
+    const totalBytes = Number.isFinite(length) && length > 0 ? length : undefined;
+    if (signal.aborted || !response.ok || (totalBytes && totalBytes > maxBytes)) {
+      void response.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+      checkSize(totalBytes ?? 0);
+      throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+    }
+    const decoder = new TextDecoder('utf-8');
+    if (!response.body) {
+      if (response.arrayBuffer) {
+        const bytes = await response.arrayBuffer();
+        checkSize(bytes.byteLength);
+        return finish(decoder.decode(bytes), bytes.byteLength, totalBytes);
+      }
+      const text = await response.text();
+      return finish(text, utf8ByteLength(text), totalBytes);
+    }
+    reader = response.body.getReader();
+    const parts: string[] = [];
+    let loadedBytes = 0;
+    let last = -Infinity;
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      resetIdle();
+      loadedBytes += value.byteLength;
+      checkSize(loadedBytes);
+      parts.push(decoder.decode(value, { stream: true }));
+      const now = Date.now();
+      if (now - last >= 100) {
+        last = now;
+        opts.onProgress?.({ loadedBytes, totalBytes });
+      }
+    }
+    parts.push(decoder.decode());
+    return finish(parts.join(''), loadedBytes, totalBytes);
+  }
+  // 某些传输层不会响应 signal，仍要让等待者立即退出。
+  const aborted = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  try {
+    return await Promise.race([download(), aborted]);
+  } catch (error) {
+    void reader?.cancel().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(stage);
+    clearTimeout(total);
+    opts.signal?.removeEventListener('abort', abort);
+  }
 }

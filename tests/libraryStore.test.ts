@@ -1,11 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promises as fs, statSync, utimesSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createLibraryStore, hashBookId, formatAnnotationsMarkdown } from '../src/main/store/libraryStore';
 import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, LEGACY_DEFAULT_ENABLED_SOURCES, LEGACY_V2_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
 import type { BookAnnotation, BookRecord } from '../src/shared/types';
+
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), writeFileSync: vi.fn(actual.writeFileSync) };
+});
 
 const makeBook = (id: string, title = 'Test Book'): BookRecord => ({
   id,
@@ -62,6 +67,172 @@ describe('createLibraryStore', () => {
 
   afterEach(() => {
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const feed = { id: 'fixture', name: '样例', url: 'https://example.org/feed', enabled: true };
+  const rule = (i: number) => ({
+    id: 'rule-' + i, name: '样例' + i, baseUrl: 'https://example.org', enabled: true,
+    search: { url: 'https://example.org/search?q={{query}}', list: '.item', title: '.title', bookUrl: 'a@href' },
+    toc: { list: '.chap', title: '.name', url: 'a@href' }, content: { body: '.content' },
+  });
+  const sourcesFile = () => path.join(tempDir, 'custom-sources.json');
+  const stateFile = () => path.join(tempDir, 'folio-state.json');
+  const legacy = () => JSON.stringify({ settings: { theme: 'oled', customOpdsFeeds: [feed], customRuleSources: [rule(1)] } });
+
+  it('三千条书源独立保存，进度、批注和轻设置不重写书源', async () => {
+    const store = createLibraryStore(tempDir);
+    utimesSync(stateFile(), 100, 100);
+    const rules = Array.from({ length: 3000 }, (_, i) => rule(i));
+    await store.updateSettingsAsync({ customRuleSources: rules, customOpdsFeeds: [feed] });
+    expect(statSync(stateFile()).mtimeMs).toBe(100000);
+    const data = JSON.parse(readFileSync(sourcesFile(), 'utf8'));
+    expect(data).toMatchObject({ version: 1, updatedAt: expect.any(String), customOpdsFeeds: [feed] });
+    expect(data.customRuleSources).toHaveLength(3000);
+    utimesSync(sourcesFile(), 100, 100);
+    const [entry] = store.listLibrary();
+    store.saveProgress({ ...entry.progress!, percent: 12 });
+    store.saveAnnotation(annotationInput);
+    await store.updateSettingsAsync({ theme: 'oled' });
+    store.getSettings().customRuleSources!.pop();
+    expect(store.getSettings().customRuleSources).toHaveLength(3000);
+    expect(statSync(sourcesFile()).mtimeMs).toBe(100000);
+    expect(readFileSync(stateFile(), 'utf8')).not.toMatch(/customRuleSources|customOpdsFeeds/);
+    const reloaded = createLibraryStore(tempDir).getSettings();
+    expect(reloaded.customRuleSources?.[2999]).toEqual(rule(2999));
+    expect(reloaded.theme).toBe('oled');
+  });
+
+  it('迁移后重复启动不重写，模拟迁移中断时专用空文件优先', () => {
+    writeFileSync(stateFile(), legacy());
+    const store = createLibraryStore(tempDir);
+    expect(store.getSettings()).toMatchObject({ customOpdsFeeds: [feed], customRuleSources: [rule(1)] });
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8')).customSourcesMigrated).toBe(true);
+    expect(readFileSync(stateFile(), 'utf8')).not.toMatch(/customRuleSources|customOpdsFeeds/);
+    utimesSync(sourcesFile(), 100, 100);
+    expect(createLibraryStore(tempDir).getSettings().theme).toBe('oled');
+    expect(statSync(sourcesFile()).mtimeMs).toBe(100000);
+    store.updateSettings({ customOpdsFeeds: [], customRuleSources: [] });
+    writeFileSync(stateFile(), legacy());
+    for (let i = 0; i < 2; i++) {
+      expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ customOpdsFeeds: [], customRuleSources: [] });
+    }
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8')).customSourcesMigrated).toBe(true);
+  });
+
+  it('按条迁移旧书源，局域网地址和无效规则单独隔离', () => {
+    const lan = { ...feed, id: 'lan', url: 'http://192.168.1.10:8080/opds' };
+    const invalid = { ...rule(2), content: {} };
+    writeFileSync(stateFile(), JSON.stringify({ settings: {
+      customOpdsFeeds: [lan, feed], customRuleSources: [rule(1), invalid],
+    } }));
+    const store = createLibraryStore(tempDir);
+    expect(store.getSettings()).not.toHaveProperty('customSourcesLoadError');
+    expect(JSON.parse(readFileSync(sourcesFile(), 'utf8'))).toMatchObject({
+      customOpdsFeeds: [feed], customRuleSources: [rule(1)],
+    });
+    expect(JSON.parse(readFileSync(path.join(tempDir, 'custom-sources.rejected.json'), 'utf8'))).toMatchObject({
+      customOpdsFeeds: [lan], customRuleSources: [invalid],
+    });
+    expect(readFileSync(stateFile(), 'utf8')).not.toContain('customOpdsFeeds');
+  });
+
+  it('迁移写入失败仍能访问原书架，保留旧设置并在重启时重试', () => {
+    const entry = createLibraryStore(tempDir).addBook(makeBook('gutenberg:17'));
+    const original = JSON.stringify({ ...JSON.parse(legacy()), library: [entry] });
+    writeFileSync(stateFile(), original);
+    vi.mocked(writeFileSync).mockImplementationOnce(() => { throw new Error('空间不足'); });
+    const failed = createLibraryStore(tempDir);
+    expect(failed.listLibrary()).toEqual([entry]);
+    expect(failed.getSettings().customSourcesLoadError).toMatch(/迁移失败/);
+    expect(readFileSync(stateFile(), 'utf8')).toBe(original);
+    expect(() => failed.updateSettings({ customOpdsFeeds: [] })).toThrow(/书源/);
+    failed.updateSettings({ fontSize: 20 });
+    const settings = createLibraryStore(tempDir).getSettings();
+    expect(settings).toMatchObject({ fontSize: 20, customOpdsFeeds: [feed], customRuleSources: [rule(1)] });
+    expect(settings).not.toHaveProperty('customSourcesLoadError');
+  });
+
+  it('主文件被占用时重试，持续失败也不回退到旧备份', () => {
+    const store = createLibraryStore(tempDir);
+    store.updateSettings({ customOpdsFeeds: [] });
+    store.updateSettings({ customOpdsFeeds: [feed] });
+    const busy = () => { throw Object.assign(new Error('文件被占用'), { code: 'EBUSY' }); };
+    vi.mocked(readFileSync).mockImplementationOnce(busy);
+    expect(createLibraryStore(tempDir).getSettings().customOpdsFeeds).toEqual([feed]);
+    for (let i = 0; i < 5; i++) vi.mocked(readFileSync).mockImplementationOnce(busy);
+    const blocked = createLibraryStore(tempDir);
+    expect(blocked.getSettings().customSourcesLoadError).toMatch(/书源/);
+    expect(() => blocked.updateSettings({ customOpdsFeeds: [] })).toThrow(/书源/);
+    expect(createLibraryStore(tempDir).getSettings().customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('主文件损坏且无备份仍可读取缓存设置、调整字号，禁止覆盖书源', async () => {
+    writeFileSync(sourcesFile(), '{');
+    const store = createLibraryStore(tempDir);
+    expect(store.getCacheSettings()).toEqual(DEFAULT_READER_SETTINGS.cache);
+    expect(store.updateSettings({ fontSize: 20 })).toMatchObject({
+      fontSize: 20, customRuleSources: [], customOpdsFeeds: [], customSourcesLoadError: expect.stringMatching(/书源/),
+    });
+    await store.updateSettingsAsync({ cache: { memoryOnly: true } });
+    expect(store.getCacheSettings().memoryOnly).toBe(true);
+    expect(() => store.updateSettings({ customOpdsFeeds: [] })).toThrow(/书源/);
+    await expect(store.updateSettingsAsync({ customRuleSources: [] })).rejects.toThrow(/书源/);
+    expect(readFileSync(sourcesFile(), 'utf8')).toBe('{');
+    expect(createLibraryStore(tempDir).getSettings().fontSize).toBe(20);
+  });
+
+  it('读取损坏主文件时使用备份，后续保存保留完好的备份', async () => {
+    const store = createLibraryStore(tempDir);
+    store.updateSettings({ customOpdsFeeds: [feed] });
+    await store.updateSettingsAsync({ customOpdsFeeds: [] });
+    writeFileSync(sourcesFile(), '{');
+    const recovered = createLibraryStore(tempDir);
+    expect(recovered.getSettings().customOpdsFeeds).toEqual([feed]);
+    recovered.updateSettings({ customRuleSources: [rule(1)] });
+    expect(JSON.parse(readFileSync(sourcesFile() + '.bak', 'utf8')).customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('主文件和备份都损坏时阻止覆盖，迁移失败也保留旧设置', async () => {
+    writeFileSync(sourcesFile(), '{');
+    writeFileSync(sourcesFile() + '.bak', '{}');
+    const store = createLibraryStore(tempDir);
+    expect(store.getSettings().customSourcesLoadError).toMatch(/书源/);
+    expect(() => store.updateSettings({ customRuleSources: [] })).toThrow(/书源/);
+    await expect(store.updateSettingsAsync({ customOpdsFeeds: [] })).rejects.toThrow(/书源/);
+    expect(readFileSync(sourcesFile(), 'utf8')).toBe('{');
+    writeFileSync(stateFile(), legacy());
+    const failed = createLibraryStore(tempDir);
+    expect(failed.getSettings().customSourcesLoadError).toMatch(/书源/);
+    expect(readFileSync(stateFile(), 'utf8')).toBe(legacy());
+    failed.updateSettings({ fontSize: 20 });
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8')).settings).toMatchObject({
+      fontSize: 20, customOpdsFeeds: [feed], customRuleSources: [rule(1)],
+    });
+  });
+
+  it('替换失败保留内存和磁盘，队列恢复后并发更新不丢字段', async () => {
+    const store = createLibraryStore(tempDir);
+    store.updateSettings({ customOpdsFeeds: [feed] });
+    const before = readFileSync(sourcesFile(), 'utf8');
+    const original = fs.rename;
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === sourcesFile()) throw new Error('模拟替换失败');
+      await original(from, to);
+    });
+    try {
+      await expect(store.updateSettingsAsync({ theme: 'oled', customOpdsFeeds: [] })).rejects.toThrow('模拟替换失败');
+    } finally { rename.mockRestore(); }
+    expect(store.getSettings()).toMatchObject({ theme: 'paper', customOpdsFeeds: [feed] });
+    expect(readFileSync(sourcesFile(), 'utf8')).toBe(before);
+    expect(readdirSync(tempDir).filter(name => name.includes('.tmp'))).toEqual([]);
+    await Promise.all([
+      store.updateSettingsAsync({ customRuleSources: [rule(2)] }),
+      store.updateSettingsAsync({ customOpdsFeeds: [] }),
+      store.updateSettingsAsync({ theme: 'oled' }),
+    ]);
+    expect(createLibraryStore(tempDir).getSettings()).toMatchObject({
+      theme: 'oled', customOpdsFeeds: [], customRuleSources: [rule(2)],
+    });
   });
 
   it('首次启动写入三本离线书，清空后重启不再补书', () => {

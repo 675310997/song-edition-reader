@@ -1,8 +1,7 @@
-import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import { FilePicker, type PickedFile } from '@capawesome/capacitor-file-picker';
-import { Encoding, Filesystem } from '@capacitor/filesystem';
+import { createCustomSourceStorage, type MobileSources } from './customSourceStorage';
 import { getBundledBookContent, isBundledPath, updateEntryMetadata, withMissingBundledBooks } from '../shared/bundledBooks';
 import {
   DEFAULT_CACHE_SETTINGS,
@@ -31,6 +30,7 @@ import type {
   ChapterContent,
   CustomOpdsFeed,
   CustomRuleSource,
+  CustomSourceImportProgressEvent,
   LibraryEntry,
   LoadedBookContent,
   ReaderSettings,
@@ -44,7 +44,10 @@ import { fetchBuffer, isAllowedExternalUrl, setHttpTransport } from '../main/net
 import { cancelSearch, runFederatedSearch } from '../main/providers/registry';
 import { testOpdsFeed } from '../main/providers/opdsProvider';
 import { fetchCustomRuleChapters, fetchCustomSourceFromUrl, testCustomRuleSource } from '../main/providers/customRuleProvider';
-import { MAX_CUSTOM_IMPORT_BYTES, sanitizeCustomRuleSources, validateCustomRuleSource } from '../shared/customSourceParser';
+import {
+  customImportLimitError, isAllowedSourceTemplate, MAX_CUSTOM_IMPORT_BYTES,
+  sanitizeCustomRuleSources, utf8ByteLength, validateCustomRuleSource,
+} from '../shared/customSourceParser';
 import { fetchWikisourceChapters } from '../main/providers/wikisource';
 import { fetchCtextChapters } from '../main/providers/chineseProviders';
 import { fetchDaizhigeMarkdown } from '../main/providers/daizhigeProvider';
@@ -62,10 +65,11 @@ import {
   splitHtmlSectionByChapterHeadings,
 } from '../main/content/htmlTextParser';
 import { createCapacitorCache } from './capacitorCache';
-import { createCapacitorHttpTransport, isCapacitorNative } from './capacitorHttp';
+import { createCapacitorHttpTransport, isCapacitorNative, readMobileText, sweepStaleImportTemps } from './capacitorHttp';
 
 const PREF_KEYS = {
   SETTINGS: 'folio:settings:v1',
+  CUSTOM_SOURCES_MIGRATED: 'folio:customSourcesMigrated:v1',
   LIBRARY: 'folio:library:v1',
   BUNDLED_SEEDED: 'folio:bundledSeeded:v1',
   ANNOTATIONS: 'folio:annotations:v1',
@@ -113,8 +117,6 @@ function defaultReaderSettings(): ReaderSettings {
   return {
     ...DEFAULT_READER_SETTINGS,
     enabledSources: [...DEFAULT_ENABLED_SOURCES],
-    customOpdsFeeds: [],
-    customRuleSources: [],
     cache: { ...DEFAULT_CACHE_SETTINGS },
   };
 }
@@ -137,7 +139,7 @@ function isValidOpdsFeed(value: unknown): value is CustomOpdsFeed {
     typeof value.id === 'string' && !!value.id.trim() &&
     typeof value.name === 'string' && !!value.name.trim() &&
     typeof value.enabled === 'boolean' &&
-    typeof value.url === 'string' && isAllowedExternalUrl(value.url);
+    typeof value.url === 'string' && isAllowedExternalUrl(value.url) && isAllowedSourceTemplate(value.url);
 }
 
 function sanitizeCustomOpdsFeeds(value: unknown): CustomOpdsFeed[] {
@@ -198,16 +200,28 @@ function sanitizeReaderSettings(raw: unknown, base: ReaderSettings): ReaderSetti
     enabledSources: src.enabledSources === undefined
       ? [...(base.enabledSources ?? DEFAULT_ENABLED_SOURCES)]
       : sanitizeEnabledSources(src.enabledSources),
-    customOpdsFeeds: src.customOpdsFeeds === undefined
-      ? (base.customOpdsFeeds ?? []).map((f) => ({ ...f }))
-      : sanitizeCustomOpdsFeeds(src.customOpdsFeeds),
-    customRuleSources: src.customRuleSources === undefined
-      ? sanitizeCustomRuleSources(base.customRuleSources ?? [])
-      : sanitizeCustomRuleSources(src.customRuleSources),
     googleBooksApiKey: typeof src.googleBooksApiKey === 'string' && !src.googleBooksApiKey.includes('\0')
       ? src.googleBooksApiKey
       : (base.googleBooksApiKey ?? ''),
     cache: sanitizeCacheSettings(src.cache, base.cache ?? DEFAULT_CACHE_SETTINGS),
+  };
+}
+
+// 只在导入或首次加载时冻结新对象，读取时只需复制数组。
+function freezeSource<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freezeSource(child);
+  }
+  return value;
+}
+
+function validatedSources(raw: Partial<MobileSources>, base?: MobileSources): MobileSources {
+  return {
+    customOpdsFeeds: raw.customOpdsFeeds === undefined ? (base?.customOpdsFeeds ?? [])
+      : sanitizeCustomOpdsFeeds(raw.customOpdsFeeds).map(freezeSource),
+    customRuleSources: raw.customRuleSources === undefined ? (base?.customRuleSources ?? [])
+      : sanitizeCustomRuleSources(raw.customRuleSources).map(freezeSource),
   };
 }
 
@@ -374,6 +388,7 @@ function parseBookBytes(bytes: Uint8Array, format: string, title: string): Promi
 export function createCapacitorAdapter(): PlatformAdapter {
   if (isCapacitorNative()) {
     setHttpTransport(createCapacitorHttpTransport());
+    void sweepStaleImportTemps();
   }
 
   const cache = createCapacitorCache();
@@ -381,21 +396,87 @@ export function createCapacitorAdapter(): PlatformAdapter {
   const progressListeners = new Set<(event: BookLoadProgressEvent) => void>();
   let searchSeq = 0;
 
-  async function loadSettings(): Promise<ReaderSettings> {
-    const stored = await readPref<unknown>(PREF_KEYS.SETTINGS, {});
+  const importListeners = new Set<(event: CustomSourceImportProgressEvent) => void>();
+  const imports = new Map<string, AbortController>();
+  const storage = createCustomSourceStorage();
+  let settingsQueue = Promise.resolve();
+  let initialization: Promise<void> | undefined;
+  let cachedSettings: ReaderSettings;
+  let cachedSources: MobileSources = { customOpdsFeeds: [], customRuleSources: [] };
+  let customSourcesLoadError: string | undefined;
+  let preservedLegacy: Record<string, unknown> | undefined;
+  let malformed = false;
+
+  async function initializeSettings() {
+    const { value } = await Preferences.get({ key: PREF_KEYS.SETTINGS });
+    let stored: Record<string, unknown> = {};
+    if (value !== null) {
+      try {
+        const parsed = JSON.parse(value);
+        if (!isPlainObject(parsed)) throw new Error('设置格式错误');
+        stored = parsed;
+      } catch {
+        // 允许用默认设置阅读，但禁止用默认值覆盖仍可能含有旧书源的坏文件。
+        malformed = true;
+      }
+    }
     const loaded = sanitizeReaderSettings(stored, defaultReaderSettings());
-    if (isPlainObject(stored) && Array.isArray(stored.enabledSources)) {
+    if (Array.isArray(stored.enabledSources)) {
       if (stored.sourcesPresetVersion == null) loaded.sourcesPresetVersion = 0;
       if ((loaded.sourcesPresetVersion ?? 0) < SOURCES_PRESET_VERSION && isLegacyDefaultSources(stored.enabledSources)) {
         loaded.enabledSources = [...DEFAULT_ENABLED_SOURCES];
         loaded.sourcesPresetVersion = SOURCES_PRESET_VERSION;
       }
     }
-    return loaded;
+    cachedSettings = loaded;
+    try {
+      const dedicated = await storage.load();
+      let sources = validatedSources(dedicated ?? {});
+      if ('customOpdsFeeds' in stored || 'customRuleSources' in stored) {
+        const { value: migrated } = await Preferences.get({ key: PREF_KEYS.CUSTOM_SOURCES_MIGRATED });
+        if (migrated !== 'true' && !dedicated) {
+          if ([stored.customOpdsFeeds, stored.customRuleSources].some(v => v !== undefined && !Array.isArray(v))) {
+            throw new Error('旧版书源设置格式错误，已保留原设置');
+          }
+          sources = validatedSources(stored);
+          await storage.save(sources);
+        }
+        if (migrated !== 'true') await writePref(PREF_KEYS.CUSTOM_SOURCES_MIGRATED, true);
+        await writePref(PREF_KEYS.SETTINGS, loaded);
+      }
+      cachedSources = sources;
+    } catch (error) {
+      customSourcesLoadError = '自定义书源加载失败：' + (error instanceof Error ? error.message : String(error));
+      // 迁移未完成时，轻设置仍可保存，但须原样带回旧书源。
+      preservedLegacy = { customOpdsFeeds: stored.customOpdsFeeds, customRuleSources: stored.customRuleSources };
+    }
   }
 
-  // Silent TTL/LRU disk cleanup on startup; cache.cleanup also sweeps legacy disk entries when memoryOnly is true.
-  void loadSettings().then((s) => cache.cleanup(s.cache)).catch(() => {});
+  function snapshot(): ReaderSettings {
+    return {
+      ...cachedSettings, enabledSources: [...cachedSettings.enabledSources ?? []], cache: { ...cachedSettings.cache! },
+      customOpdsFeeds: [...cachedSources.customOpdsFeeds], customRuleSources: [...cachedSources.customRuleSources],
+      ...(customSourcesLoadError ? { customSourcesLoadError } : {}),
+    };
+  }
+
+  function withSettings<T>(task: () => T | Promise<T>): Promise<T> {
+    const work = settingsQueue.then(async () => {
+      await (initialization ??= initializeSettings());
+      return task();
+    });
+    settingsQueue = work.then(() => {}, () => {});
+    return work;
+  }
+
+  function loadSettings() {
+    return withSettings(snapshot);
+  }
+
+  function getCacheSettings() {
+    return withSettings(() => cachedSettings.cache ?? DEFAULT_CACHE_SETTINGS);
+  }
+  void getCacheSettings().then(settings => cache.cleanup(settings)).catch(() => {});
 
   let seeding: Promise<void> | undefined;
   function ensureBundledSeeded(): Promise<void> {
@@ -472,7 +553,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
     async searchStart(query: SearchQuery) {
       searchSeq += 1;
       const searchId = `cap-search-${searchSeq}`;
-      const settings = await loadSettings();
+      const settings = await withSettings(() => ({ ...cachedSettings, ...cachedSources }));
       const enriched: SearchQuery = {
         ...query,
         sources: query.sources ?? settings.enabledSources ?? [],
@@ -509,8 +590,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
         if (!content) throw new Error('未找到内置示例书内容');
         return { ...content, title: book.title, authors: [...book.authors] };
       }
-      const settings = await loadSettings();
-      const cacheSettings = settings.cache ?? DEFAULT_CACHE_SETTINGS;
+      const cacheSettings = await getCacheSettings();
       const progress = (stage: BookLoadProgressEvent['stage'], message: string, percent?: number) =>
         emitProgress({ bookId: book.id, stage, message, percent });
 
@@ -565,7 +645,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
           beginParsing();
           chapters = fetched.map((c, i) => chapterFromHtml(c.title, sanitizeBookHtml(c.html), i));
         } else if (book.source === 'custom_rule') {
-          const rule = (settings.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
+          const rule = cachedSources.customRuleSources.find((item) => item.id === book.customSourceId);
           if (!rule) throw new Error('未找到对应的自定义规则');
           beginParsing();
           chapters = await fetchCustomRuleChapters(book, rule);
@@ -623,18 +703,15 @@ export function createCapacitorAdapter(): PlatformAdapter {
     },
 
     async cacheGetStats() {
-      const settings = await loadSettings();
-      return cache.getStats(settings.cache);
+      return cache.getStats(await getCacheSettings());
     },
 
     async cacheClear() {
-      const settings = await loadSettings();
-      return cache.clearOnlineCache(settings.cache);
+      return cache.clearOnlineCache(await getCacheSettings());
     },
 
     async cacheRunCleanup() {
-      const settings = await loadSettings();
-      return cache.cleanup(settings.cache);
+      return cache.cleanup(await getCacheSettings());
     },
 
     async opdsTestFeed(url: string) {
@@ -659,14 +736,38 @@ export function createCapacitorAdapter(): PlatformAdapter {
       return testCustomRuleSource(validated.rule);
     },
 
-    async fetchCustomSourceUrl(url: string) {
-      return fetchCustomSourceFromUrl(url);
+    async fetchCustomSourceUrl(url, opts) {
+      const jobId = opts?.jobId ?? crypto.randomUUID();
+      if (typeof jobId !== 'string' || !jobId.trim() || jobId.includes('\0') || jobId.length > 2048) {
+        throw new TypeError('无效的任务编号');
+      }
+      imports.get(jobId)?.abort();
+      const controller = new AbortController();
+      imports.set(jobId, controller);
+      try {
+        return await fetchCustomSourceFromUrl(url, undefined, controller.signal, {
+          onProgress: ev => {
+            if (!controller.signal.aborted) importListeners.forEach(cb => cb({ ...ev, jobId }));
+          },
+        });
+      } finally {
+        if (imports.get(jobId) === controller) imports.delete(jobId);
+      }
+    },
+
+    async cancelCustomSourceFetch(jobId) {
+      imports.get(jobId)?.abort();
+      imports.delete(jobId);
+    },
+
+    onCustomSourceImportProgress(cb) {
+      importListeners.add(cb);
+      return () => importListeners.delete(cb);
     },
 
     async pickCustomSourceJsonFile() {
-      const readUtf8 = async (bytes: Uint8Array) => {
-        if (bytes.byteLength > MAX_CUSTOM_IMPORT_BYTES) throw new Error('导入内容超过 2 MB 上限');
-        return new TextDecoder().decode(bytes);
+      const checkSize = (size: number) => {
+        if (size > MAX_CUSTOM_IMPORT_BYTES) throw new Error(customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file'));
       };
       if (!isCapacitorNative()) {
         if (typeof document === 'undefined' || typeof window === 'undefined') return null;
@@ -688,8 +789,8 @@ export function createCapacitorAdapter(): PlatformAdapter {
           input.click();
         });
         if (!file) return null;
-        if (file.size > MAX_CUSTOM_IMPORT_BYTES) throw new Error('导入内容超过 2 MB 上限');
-        return { name: file.name, content: await file.text() };
+        checkSize(file.size);
+        return { name: file.name, content: await file.text(), byteLength: file.size };
       }
       try {
         const result = await FilePicker.pickFiles({
@@ -698,27 +799,15 @@ export function createCapacitorAdapter(): PlatformAdapter {
         });
         const file = result.files[0];
         if (!file) return null;
-        if (typeof file.size === 'number' && file.size > MAX_CUSTOM_IMPORT_BYTES) {
-          throw new Error('导入内容超过 2 MB 上限');
-        }
-        let content = '';
-        if (file.path) {
-          try {
-            const read = await Filesystem.readFile({ path: file.path, encoding: Encoding.UTF8 });
-            content = typeof read.data === 'string' ? read.data : await read.data.text();
-          } catch {
-            const response = await fetch(Capacitor.convertFileSrc(file.path));
-            content = await readUtf8(new Uint8Array(await response.arrayBuffer()));
-          }
-        } else if (file.blob) {
-          content = await readUtf8(new Uint8Array(await file.blob.arrayBuffer()));
-        } else {
-          return null;
-        }
-        if (new TextEncoder().encode(content).byteLength > MAX_CUSTOM_IMPORT_BYTES) {
-          throw new Error('导入内容超过 2 MB 上限');
-        }
-        return { name: file.name, content };
+        checkSize(file.size);
+        if (!file.path && !file.blob) return null;
+        if (file.blob) checkSize(file.blob.size);
+        const content = file.path
+          ? await readMobileText(file.path, undefined, undefined, MAX_CUSTOM_IMPORT_BYTES)
+          : await file.blob!.text();
+        const byteLength = file.size > 0 ? file.size : utf8ByteLength(content);
+        checkSize(byteLength);
+        return { name: file.name, content, byteLength };
       } catch (error) {
         const message = isPlainObject(error) ? error.message : error;
         if (/cancel|dismiss|abort/i.test(String(message))) return null;
@@ -830,17 +919,22 @@ export function createCapacitorAdapter(): PlatformAdapter {
     },
 
     async settingsUpdate(patch: Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> }) {
-      const current = await loadSettings();
-      const safePatch: Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> } =
-        isPlainObject(patch) ? patch : {};
-      const merged = {
-        ...current,
-        ...safePatch,
-        cache: { ...current.cache, ...(isPlainObject(safePatch.cache) ? safePatch.cache : {}) },
-      } as Record<string, unknown>;
-      const sanitized = sanitizeReaderSettings(merged, current);
-      await writePref(PREF_KEYS.SETTINGS, sanitized);
-      return sanitized;
+      return withSettings(async () => {
+        if (malformed) throw new Error('原设置文件损坏，已阻止覆盖');
+        const { customOpdsFeeds, customRuleSources, ...light } = isPlainObject(patch) ? patch : {};
+        if (customOpdsFeeds !== undefined || customRuleSources !== undefined) {
+          if (customSourcesLoadError) throw new Error(customSourcesLoadError);
+          const sources = validatedSources({ customOpdsFeeds, customRuleSources }, cachedSources);
+          await storage.save(sources);
+          cachedSources = sources;
+        }
+        if (Object.keys(light).length) {
+          const next = sanitizeReaderSettings(light, cachedSettings);
+          await writePref(PREF_KEYS.SETTINGS, { ...next, ...preservedLegacy });
+          cachedSettings = next;
+        }
+        return snapshot();
+      });
     },
 
     async importLocalBooks() {

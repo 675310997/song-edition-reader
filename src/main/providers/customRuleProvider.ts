@@ -6,7 +6,7 @@ import {
   isPublicSourceUrl,
   isSafeRegexPattern,
   MAX_CUSTOM_IMPORT_BYTES,
-  parseCustomSourceImport,
+  parseCustomSourceImportAsync,
   resolveSourceTemplate,
 } from '../../shared/customSourceParser';
 import type {
@@ -14,10 +14,11 @@ import type {
   ChapterContent,
   CustomRuleSource,
   CustomSourceImportResult,
+  CustomSourceImportProgressEvent,
   CustomSourceTestResult,
 } from '../../shared/types';
 import { chapterFromHtml, sanitizeBookHtml } from '../content/htmlTextParser';
-import { fetchText } from '../net/httpClient';
+import { fetchLargeText, fetchText } from '../net/httpClient';
 import {
   extractHtmlValue,
   extractJsonValue,
@@ -386,18 +387,27 @@ export async function fetchCustomSourceFromUrl(
   url: string,
   defaultGroup?: string,
   signal?: AbortSignal,
+  opts?: { maxBytes?: number; onProgress?: (event: Omit<CustomSourceImportProgressEvent, 'jobId'>) => void },
 ): Promise<CustomSourceImportResult> {
   try {
+    signal?.throwIfAborted();
     const trimmed = url?.trim() ?? '';
     if (!isAllowedSourceTemplate(trimmed)) throw new Error('无效网址：仅支持不含凭据的公网 http(s) 地址');
     const target = fillOpdsTemplate(trimmed, 'test');
     if (!isPublicSourceUrl(target)) throw new Error('无效网址');
-    const body = await fetchText(target, { signal, timeoutMs: 12000, cache: false });
-    if (new TextEncoder().encode(body).byteLength > MAX_CUSTOM_IMPORT_BYTES) {
-      return { opdsFeeds: [], ruleSources: [], errors: ['导入内容超过 2 MB 上限'] };
-    }
-    return parseCustomSourceImport(body, defaultGroup, trimmed);
+    const maxBytes = opts?.maxBytes ?? MAX_CUSTOM_IMPORT_BYTES;
+    opts?.onProgress?.({ stage: 'downloading', loadedBytes: 0 });
+    const { text, byteLength } = await fetchLargeText(target, {
+      signal, maxBytes, onProgress: p => opts?.onProgress?.({ stage: 'downloading', ...p }),
+    });
+    signal?.throwIfAborted();
+    opts?.onProgress?.({ stage: 'parsing', processed: 0 });
+    return await parseCustomSourceImportAsync(text, {
+      defaultGroup, sourceUrl: trimmed, knownByteLength: byteLength, maxBytes, signal,
+      onProgress: p => opts?.onProgress?.({ stage: 'parsing', ...p }),
+    });
   } catch (err) {
+    if (signal?.aborted) throw new DOMException('已取消导入', 'AbortError');
     return {
       opdsFeeds: [],
       ruleSources: [],

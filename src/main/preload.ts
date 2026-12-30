@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS as C, type FolioApi } from '../shared/ipc';
-import type { BookLoadProgressEvent, SearchStreamEvent } from '../shared/types';
+import type { BookLoadProgressEvent, CustomSourceImportProgressEvent, SearchStreamEvent } from '../shared/types';
 
 const api: FolioApi = {
   searchStart: q => ipcRenderer.invoke(C.SEARCH_START, q),
@@ -22,7 +22,13 @@ const api: FolioApi = {
   cacheRunCleanup: () => ipcRenderer.invoke(C.CACHE_CLEANUP),
   opdsTestFeed: url => ipcRenderer.invoke(C.OPDS_TEST, url),
   testCustomRule: rule => ipcRenderer.invoke(C.CUSTOM_RULE_TEST, rule),
-  fetchCustomSourceUrl: url => ipcRenderer.invoke(C.CUSTOM_SOURCE_FETCH_URL, url),
+  fetchCustomSourceUrl: (url, opts) => ipcRenderer.invoke(C.CUSTOM_SOURCE_FETCH_URL, url, opts),
+  cancelCustomSourceFetch: jobId => ipcRenderer.invoke(C.CUSTOM_SOURCE_FETCH_URL_CANCEL, jobId),
+  onCustomSourceImportProgress(cb) {
+    const listener = (_: IpcRendererEvent, event: CustomSourceImportProgressEvent) => cb(event);
+    ipcRenderer.on(C.CUSTOM_SOURCE_IMPORT_PROGRESS, listener);
+    return () => { ipcRenderer.removeListener(C.CUSTOM_SOURCE_IMPORT_PROGRESS, listener); };
+  },
   pickCustomSourceJsonFile: () => ipcRenderer.invoke(C.CUSTOM_SOURCE_PICK_JSON),
   checkSourceHealth: sources => ipcRenderer.invoke(C.SOURCES_HEALTH_CHECK, sources),
   readPdfBytes: id => ipcRenderer.invoke(C.BOOK_READ_PDF, id),

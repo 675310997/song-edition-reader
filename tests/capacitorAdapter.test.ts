@@ -45,7 +45,9 @@ const fsImpl = vi.hoisted(() => {
   return {
     files,
     dirs,
+    failNextRename: false,
     reset() {
+      this.failNextRename = false;
       files.clear();
       dirs.clear();
     },
@@ -162,13 +164,40 @@ vi.mock('@capacitor/filesystem', async (importOriginal) => {
   return {
     ...actual,
     Filesystem: {
-      copy: vi.fn(async ({ to }: { to: string }) => ({ uri: 'mock://DATA/' + to })),
+      copy: vi.fn(async ({ from, to, directory }: { from: string; to: string; directory?: string }) => {
+        if (directory === 'DATA' && from.startsWith('folio-sources/')) {
+          const source = fsImpl.files.get('DATA:' + from);
+          if (!source) throw new Error('File does not exist');
+          fsImpl.seedFile(to, source.bytes, directory);
+        }
+        return { uri: 'mock://DATA/' + to };
+      }),
+      appendFile: vi.fn(async (opts: WriteFileOpts) => {
+        const old = await fsImpl.readFile(opts);
+        await fsImpl.writeFile({ ...opts, data: old.data + opts.data });
+      }),
+      rename: vi.fn(async ({ from, to, directory }: { from: string; to: string; directory: string }) => {
+        const source = fsImpl.files.get(directory + ':' + from);
+        if (!source) throw new Error('File does not exist');
+        // Android 先删除目标，再调用可能失败的 renameTo。
+        await fsImpl.deleteFile({ path: to, directory });
+        if (fsImpl.failNextRename) {
+          fsImpl.failNextRename = false;
+          throw new Error('renameTo failed');
+        }
+        fsImpl.seedFile(to, source.bytes, directory);
+        await fsImpl.deleteFile({ path: from, directory });
+      }),
       readFile: vi.fn(fsImpl.readFile),
       writeFile: vi.fn(fsImpl.writeFile),
       mkdir: vi.fn(fsImpl.mkdir),
       readdir: vi.fn(fsImpl.readdir),
       rmdir: vi.fn(fsImpl.rmdir),
-      stat: vi.fn(async () => { throw new Error('not implemented in mock'); }),
+      stat: vi.fn(async ({ path, directory }: PathOpts) => {
+        const file = fsImpl.files.get(directory + ':' + path);
+        if (!file) throw new Error('File does not exist');
+        return { size: file.bytes.length, type: 'file', mtime: file.mtime, ctime: file.ctime, uri: 'mock://' + path };
+      }),
       deleteFile: vi.fn(fsImpl.deleteFile),
     },
   };
@@ -207,6 +236,8 @@ import { FilePicker } from '@capawesome/capacitor-file-picker';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { setHttpTransport } from '../src/main/net/httpClient';
 import { DEFAULT_ENABLED_SOURCES, LEGACY_DEFAULT_ENABLED_SOURCES, LEGACY_V2_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
+import * as customParser from '../src/shared/customSourceParser';
+import { sliceUtf16Safe } from '../src/mobile/customSourceStorage';
 import { createCapacitorAdapter } from '../src/mobile/capacitorAdapter';
 import { createCapacitorCache, mobileBookKey } from '../src/mobile/capacitorCache';
 import { createCapacitorHttpTransport } from '../src/mobile/capacitorHttp';
@@ -650,6 +681,315 @@ describe('createCapacitorAdapter', () => {
     expect(await createCapacitorAdapter().libraryList()).toEqual([]);
   });
 
+  const sourcePath = 'folio-sources/custom-sources.json';
+  const backupPath = 'folio-sources/custom-sources.bak.json';
+  const migratedKey = 'folio:customSourcesMigrated:v1';
+  const feed = { id: 'feed', name: '样例', url: 'https://example.org/feed', enabled: true };
+  const makeRule = (i: number) => ({
+    id: 'fixture-' + i, name: '样例📚' + i, baseUrl: 'https://example.org', enabled: false,
+    search: { url: 'https://example.org/search?q={{query}}', list: '.item', title: '.title', bookUrl: 'a@href' },
+    toc: { list: '.chap', title: '.name', url: 'a@href' }, content: { body: '.content' },
+  });
+
+  it('浏览器只用 IndexedDB 存书源，事务失败保留旧缓存', async () => {
+    capMock.nativePlatform = false;
+    let stored: string | undefined;
+    let abort = false;
+    const open = vi.fn(() => {
+      const request = {
+        onsuccess: () => {},
+        result: {
+          close: vi.fn(),
+          transaction(name: string, mode: string) {
+            expect(name).toBe('custom_sources');
+            let pending: string | undefined;
+            const tx = {
+              error: new Error('模拟配额不足'),
+              oncomplete: () => {}, onabort: () => {},
+              objectStore: () => ({
+                get(key: string) { expect(key).toBe('v1'); return { result: stored }; },
+                put(value: string, key: string) { expect(key).toBe('v1'); pending = value; return {}; },
+              }),
+            };
+            queueMicrotask(() => {
+              if (mode === 'readwrite' && abort) return tx.onabort();
+              if (pending) stored = pending;
+              tx.oncomplete();
+            });
+            return tx;
+          },
+        },
+      };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    });
+    vi.stubGlobal('indexedDB', { open });
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({ customOpdsFeeds: [feed] });
+    expect(open).toHaveBeenCalledWith('lumina-folio-custom-sources', 1);
+    expect(JSON.parse(stored!).customOpdsFeeds).toEqual([feed]);
+    expect(prefStore.has(SETTINGS_KEY)).toBe(false);
+    expect(fsImpl.files.has('DATA:' + sourcePath)).toBe(false);
+    abort = true;
+    await expect(adapter.settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow('配额不足');
+    expect((await adapter.settingsGet()).customOpdsFeeds).toEqual([feed]);
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('按 UTF-16 安全切分，即使块长为一也不拆开代理对', () => {
+    for (const n of [1, 2, 3, 4, 5]) {
+      const parts = sliceUtf16Safe('a📚𠮷好📚', n);
+      expect(parts.join('')).toBe('a📚𠮷好📚');
+      for (const part of parts) expect(part).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+    }
+  });
+
+  it('三千条规则写入 Data 并分块追加，轻设置和清缓存不重写书源，搜索复用缓存', async () => {
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsGet();
+    vi.mocked(Preferences.set).mockClear();
+    const rules = Array.from({ length: 3000 }, (_, i) => makeRule(i));
+    await adapter.settingsUpdate({ customRuleSources: rules });
+    expect(Preferences.set).not.toHaveBeenCalled();
+    expect(Filesystem.appendFile).toHaveBeenCalledWith(expect.objectContaining({ directory: Directory.Data }));
+    const file = fsImpl.files.get('DATA:' + sourcePath)!;
+    expect(file.bytes.length).toBeGreaterThan(256 * 1024);
+    const normalize = vi.spyOn(customParser, 'sanitizeCustomRuleSources');
+    vi.mocked(Filesystem.readFile).mockClear();
+    const snapshot = await adapter.settingsGet();
+    snapshot.customRuleSources!.length = 0;
+    expect((await adapter.settingsGet()).customRuleSources).toHaveLength(3000);
+    await adapter.searchStart({ query: 'cached', sources: ['custom_rule'] });
+    await adapter.settingsUpdate({ theme: 'oled' });
+    expect(normalize).not.toHaveBeenCalled();
+    expect(vi.mocked(Filesystem.readFile).mock.calls.filter(([o]) => o.path === sourcePath)).toHaveLength(0);
+    expect(prefStore.get(SETTINGS_KEY)).not.toMatch(/customOpdsFeeds|customRuleSources/);
+    await adapter.cacheClear();
+    expect(fsImpl.files.get('DATA:' + sourcePath)).toBe(file);
+    expect((await createCapacitorAdapter().settingsGet()).customRuleSources?.[2999].name).toBe('样例📚2999');
+  });
+
+  it('旧设置先存新文件，迁移中断后空文件仍优先，清空后不复活', async () => {
+    const legacy = JSON.stringify({ theme: 'oled', customOpdsFeeds: [feed] });
+    prefStore.set(SETTINGS_KEY, legacy);
+    const adapter = createCapacitorAdapter();
+    expect((await adapter.settingsGet()).customOpdsFeeds).toEqual([feed]);
+    expect(prefStore.get(migratedKey)).toBe('true');
+    expect(prefStore.get(SETTINGS_KEY)).not.toContain('customOpdsFeeds');
+    expect(fsImpl.files.has('DATA:' + sourcePath)).toBe(true);
+    await adapter.settingsUpdate({ customOpdsFeeds: [] });
+    prefStore.set(SETTINGS_KEY, legacy);
+    prefStore.delete(migratedKey);
+    for (let i = 0; i < 2; i++) {
+      expect(await createCapacitorAdapter().settingsGet()).toMatchObject({ theme: 'oled', customOpdsFeeds: [] });
+    }
+    expect(prefStore.get(migratedKey)).toBe('true');
+    expect(prefStore.get(SETTINGS_KEY)).not.toContain('customOpdsFeeds');
+  });
+
+  it('写入失败不丢失旧偏好，成功后损坏的主文件可由备份恢复', async () => {
+    const legacy = JSON.stringify({ customOpdsFeeds: [feed] });
+    prefStore.set(SETTINGS_KEY, legacy);
+    vi.mocked(Filesystem.writeFile).mockRejectedValueOnce(new Error('空间不足'));
+    const failed = createCapacitorAdapter();
+    expect((await failed.settingsGet()).customSourcesLoadError).toContain('空间不足');
+    expect(prefStore.get(SETTINGS_KEY)).toBe(legacy);
+    await failed.settingsUpdate({ fontSize: 20 });
+    expect(JSON.parse(prefStore.get(SETTINGS_KEY)!)).toMatchObject({ fontSize: 20, customOpdsFeeds: [feed] });
+    expect(prefStore.has(migratedKey)).toBe(false);
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({ customOpdsFeeds: [] });
+    fsImpl.seedFile(sourcePath, '{', 'DATA');
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+    fsImpl.seedFile(backupPath, '{', 'DATA');
+    await expect(createCapacitorAdapter().settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow(/书源/);
+    expect((await fsImpl.readFile({ directory: 'DATA', path: sourcePath, encoding: 'utf8' })).data).toBe('{');
+  });
+
+  it('并发操作依次合并，重命名失败不更新内存，旧设备可借助备份替换', async () => {
+    const adapter = createCapacitorAdapter();
+    await Promise.all([
+      adapter.settingsUpdate({ customOpdsFeeds: [feed] }),
+      adapter.settingsUpdate({ customRuleSources: [makeRule(3)] }),
+      adapter.settingsUpdate({ theme: 'oled' }),
+    ]);
+    vi.mocked(Filesystem.rename).mockRejectedValueOnce(new Error('磁盘错误'));
+    await expect(adapter.settingsUpdate({ theme: 'paper', customOpdsFeeds: [] })).rejects.toThrow('磁盘错误');
+    expect(fsImpl.files.has('DATA:folio-sources/custom-sources.tmp.json')).toBe(false);
+    for (const current of [adapter, createCapacitorAdapter()]) {
+      expect(await current.settingsGet()).toMatchObject({ theme: 'oled', customOpdsFeeds: [feed], customRuleSources: [{ id: 'fixture-3' }] });
+    }
+    vi.mocked(Filesystem.rename).mockRejectedValueOnce(new Error('destination already exists'));
+    await adapter.settingsUpdate({ customOpdsFeeds: [] });
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([]);
+  });
+
+  it('无法覆盖旧备份时只替换备份，备份失败时保留主文件', async () => {
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({ customOpdsFeeds: [feed] });
+    await adapter.settingsUpdate({ customOpdsFeeds: [] });
+    vi.mocked(Filesystem.copy).mockRejectedValueOnce(Object.assign(new Error('目标存在'), { code: 'EEXIST' }));
+    await adapter.settingsUpdate({ customOpdsFeeds: [feed] });
+    const backup = await fsImpl.readFile({ path: backupPath, directory: 'DATA', encoding: 'utf8' });
+    expect(JSON.parse(backup.data).customOpdsFeeds).toEqual([]);
+    vi.mocked(Filesystem.copy).mockRejectedValueOnce(new Error('空间不足'));
+    vi.mocked(Filesystem.rename).mockClear();
+    await expect(adapter.settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow(/备份/);
+    expect(Filesystem.rename).not.toHaveBeenCalled();
+    expect(fsImpl.files.has('DATA:' + sourcePath)).toBe(true);
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('首次重命名失败且没有主文件或备份，重启从完整临时文件恢复', async () => {
+    const adapter = createCapacitorAdapter();
+    fsImpl.failNextRename = true;
+    await expect(adapter.settingsUpdate({ customOpdsFeeds: [feed] })).rejects.toThrow('renameTo failed');
+    expect(fsImpl.files.has('DATA:' + sourcePath)).toBe(false);
+    expect(fsImpl.files.has('DATA:' + backupPath)).toBe(false);
+    expect(fsImpl.files.has('DATA:folio-sources/custom-sources.tmp.json')).toBe(true);
+    const recovered = createCapacitorAdapter();
+    expect(await recovered.settingsGet()).toMatchObject({ customOpdsFeeds: [feed] });
+    await recovered.settingsUpdate({ customRuleSources: [makeRule(1)] });
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('Android 删除主文件后重命名失败，保留临时文件并优先读取备份', async () => {
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({ customOpdsFeeds: [feed] });
+    fsImpl.failNextRename = true;
+    await expect(adapter.settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow('renameTo failed');
+    expect(fsImpl.files.has('DATA:' + sourcePath)).toBe(false);
+    expect(fsImpl.files.has('DATA:folio-sources/custom-sources.tmp.json')).toBe(true);
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+  });
+
+  it('书源损坏仍可打开本地文件、使用缓存及轻设置，禁止写入书源', async () => {
+    fsImpl.seedFile(sourcePath, '{', 'DATA');
+    const adapter = createCapacitorAdapter();
+    const file = 'folio-local/aaaabbbbccccdddd/source.txt';
+    fsImpl.seedFile(file, '第一章 本地藏书\n\n这里是本地正文。', 'DATA');
+    const book = makeBook('local:aaaabbbbccccdddd', 'local', { localPath: file, formats: { txt: file } });
+    expect((await adapter.loadBook(book)).chapters.length).toBeGreaterThan(0);
+    await expect(adapter.cacheGetStats()).resolves.toBeDefined();
+    expect(await adapter.settingsUpdate({ fontSize: 20 })).toMatchObject({
+      fontSize: 20, customOpdsFeeds: [], customRuleSources: [], customSourcesLoadError: expect.stringMatching(/书源/),
+    });
+    await expect(adapter.settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow(/书源/);
+    await expect(adapter.settingsUpdate({ customRuleSources: [] })).rejects.toThrow(/书源/);
+    expect((await fsImpl.readFile({ directory: 'DATA', path: sourcePath, encoding: 'utf8' })).data).toBe('{');
+  });
+
+  it('短暂读取失败重试主文件，持续占用时禁止用旧备份替代', async () => {
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({ customOpdsFeeds: [] });
+    await adapter.settingsUpdate({ customOpdsFeeds: [feed] });
+    const busy = Object.assign(new Error('文件被占用'), { code: 'EAGAIN' });
+    vi.mocked(Filesystem.readFile).mockRejectedValueOnce(busy);
+    expect((await createCapacitorAdapter().settingsGet()).customOpdsFeeds).toEqual([feed]);
+    for (let i = 0; i < 5; i++) vi.mocked(Filesystem.readFile).mockRejectedValueOnce(busy);
+    const failed = createCapacitorAdapter();
+    expect((await failed.settingsGet()).customSourcesLoadError).toMatch(/书源/);
+    await expect(failed.settingsUpdate({ customOpdsFeeds: [] })).rejects.toThrow(/书源/);
+  });
+
+  it('启动仅清理缓存根目录超过五分钟的导入临时文件', async () => {
+    for (const path of ['folio-import-old.tmp', 'other.tmp', 'nested/folio-import-old.tmp']) {
+      fsImpl.seedFile(path, '旧文件');
+      fsImpl.files.get('CACHE:' + path)!.mtime -= 600_000;
+    }
+    fsImpl.seedFile('folio-import-new.tmp', '正在导入');
+    await createCapacitorAdapter().settingsGet();
+    expect(fsImpl.files.has('CACHE:folio-import-old.tmp')).toBe(false);
+    for (const path of ['other.tmp', 'nested/folio-import-old.tmp', 'folio-import-new.tmp']) {
+      expect(fsImpl.files.has('CACHE:' + path)).toBe(true);
+    }
+  });
+
+  it('原生下载允许超过 60 MB 的书源，超限时提前拒绝，两种路径均清理临时文件', async () => {
+    const url = 'https://example.org/synthetic.json';
+    const large = 65 * 1024 * 1024;
+    const remove = vi.fn(async () => {});
+    type Event = { url: string; contentLength: number; bytes: number };
+    let notify: (e: Event) => void;
+    let bytes = large;
+    const downloadFile = vi.fn(async ({ path, directory }: PathOpts) => {
+      notify({ url: url + 'other', contentLength: 1e9, bytes: 1e9 });
+      notify({ url, contentLength: bytes, bytes });
+      if (bytes > large) return new Promise(() => {});
+      fsImpl.seedFile(path, '[]', directory);
+      return { path };
+    });
+    const plugin = Object.assign(Filesystem, {
+      addListener: vi.fn(async (_: string, cb: typeof notify) => { notify = cb; return { remove }; }),
+      downloadFile,
+    });
+    try {
+      const transport = createCapacitorHttpTransport();
+      const onProgress = vi.fn();
+      vi.mocked(Filesystem.stat).mockResolvedValueOnce({ size: large } as Awaited<ReturnType<typeof Filesystem.stat>>);
+      await expect(transport.fetchLargeText!(url, { onProgress })).resolves.toEqual({ text: '[]', byteLength: large });
+      expect(onProgress).toHaveBeenCalledWith({ loadedBytes: large, totalBytes: large });
+      bytes = customParser.MAX_CUSTOM_IMPORT_BYTES + 1;
+      await expect(transport.fetchLargeText!(url, {})).rejects.toThrow('256 MB');
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(downloadFile).toHaveBeenCalledTimes(2);
+      for (const [temp] of downloadFile.mock.calls) {
+        expect(temp.directory).toBe(Directory.Cache);
+        expect(Filesystem.deleteFile).toHaveBeenCalledWith({ path: temp.path, directory: Directory.Cache });
+        expect(fsImpl.files.has('CACHE:' + temp.path)).toBe(false);
+      }
+    } finally {
+      Reflect.deleteProperty(plugin, 'addListener');
+      Reflect.deleteProperty(plugin, 'downloadFile');
+    }
+  });
+
+  it('原生下载取消先退出，后台写入晚到的临时文件也会被清理', async () => {
+    const signal = new AbortController();
+    let finish!: () => void;
+    const downloadFile = vi.fn(({ path, directory }: PathOpts) => new Promise<void>(resolve => {
+      finish = () => { fsImpl.seedFile(path, '[]', directory); resolve(); };
+    }));
+    const remove = vi.fn(async () => {});
+    const plugin = Object.assign(Filesystem, { addListener: async () => ({ remove }), downloadFile });
+    try {
+      const work = createCapacitorHttpTransport().fetchLargeText!('https://example.org/fixture.json', { signal: signal.signal });
+      await vi.waitFor(() => expect(downloadFile).toHaveBeenCalledOnce());
+      signal.abort();
+      await expect(work).rejects.toMatchObject({ name: 'AbortError' });
+      expect(remove).toHaveBeenCalledOnce();
+      finish();
+      await Promise.resolve();
+      expect(fsImpl.files.has('CACHE:' + downloadFile.mock.calls[0][0].path)).toBe(false);
+    } finally {
+      Reflect.deleteProperty(plugin, 'addListener');
+      Reflect.deleteProperty(plugin, 'downloadFile');
+    }
+  });
+
+  it('原生文件选择按字节限制，URL 导入反馈进度并可按编号取消', async () => {
+    const adapter = createCapacitorAdapter();
+    const pick = vi.mocked(FilePicker.pickFiles);
+    pick.mockResolvedValueOnce({ files: [{ name: 'sample.json', size: customParser.MAX_CUSTOM_IMPORT_BYTES + 1, mimeType: 'application/json' }] });
+    await expect(adapter.pickCustomSourceJsonFile!()).rejects.toThrow(customParser.customImportLimitError(undefined, 'file'));
+    pick.mockResolvedValueOnce({ files: [{ name: 'sample.json', size: 2, mimeType: 'application/json', path: 'content://fixture' }] });
+    vi.stubGlobal('fetch', async () => new Response('[]'));
+    expect(await adapter.pickCustomSourceJsonFile!()).toEqual({ name: 'sample.json', content: '[]', byteLength: 2 });
+    const cb = vi.fn();
+    const unsubscribe = adapter.onCustomSourceImportProgress!(cb);
+    capMock.get.mockResolvedValueOnce({ status: 200, data: JSON.stringify([makeRule(1)]) });
+    const url = 'https://example.org/fixture.json';
+    expect((await adapter.fetchCustomSourceUrl!(url, { jobId: 'a' })).ruleSources).toHaveLength(1);
+    expect(cb).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'a', stage: 'parsing', processed: 1 }));
+    unsubscribe();
+    cb.mockClear();
+    capMock.get.mockReturnValueOnce(new Promise(() => {}));
+    const work = adapter.fetchCustomSourceUrl!(url, { jobId: 'b' });
+    await adapter.cancelCustomSourceFetch!('b');
+    await expect(work).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cb).not.toHaveBeenCalled();
+  });
+
   it('限定搜索范围时不访问范围外的自定义 OPDS', async () => {
     prefStore.set(SETTINGS_KEY, JSON.stringify({
       customOpdsFeeds: [{ id: 'library', name: '书库', url: 'https://example.org/feed', enabled: true }],
@@ -683,13 +1023,13 @@ describe('createCapacitorAdapter', () => {
   });
 
   it('保留自选书源及旧版本，允许关闭全部，已升级的旧六源保持不变', async () => {
-    const adapter = createCapacitorAdapter();
     for (const settings of [
       { enabledSources: ['open_library', 'loc'], sourcesPresetVersion: 1 },
       { enabledSources: [] },
       { enabledSources: LEGACY_DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION },
     ]) {
       prefStore.set(SETTINGS_KEY, JSON.stringify(settings));
+      const adapter = createCapacitorAdapter();
       expect(await adapter.settingsUpdate({ fontSize: 20 })).toMatchObject({ sourcesPresetVersion: 0, ...settings });
     }
   });
@@ -717,17 +1057,18 @@ describe('createCapacitorAdapter', () => {
       enabledSources: ['feedbooks', 'manybooks', 'gutenberg', 'opds', 'gutenberg', 123, 'bogus_source'],
       cache: { ttlDays: 14, memoryOnly: true },
     }));
-    const adapter = createCapacitorAdapter();
+    let adapter = createCapacitorAdapter();
     const loaded = await adapter.settingsGet();
     expect(loaded.enabledSources).toEqual(['gutenberg', 'opds']);
     expect(loaded.cache).toEqual({ ttlDays: 14, maxSizeMb: 300, memoryOnly: true });
 
-    // All-legacy / invalid inputs fall back to DEFAULT_ENABLED_SOURCES.
+    // 外部替换偏好后，重启适配器以重新读取磁盘。
     prefStore.set(SETTINGS_KEY, JSON.stringify({ enabledSources: ['feedbooks', 'manybooks'] }));
-    expect((await adapter.settingsGet()).enabledSources).toEqual(DEFAULT_ENABLED_SOURCES);
+    expect((await createCapacitorAdapter().settingsGet()).enabledSources).toEqual(DEFAULT_ENABLED_SOURCES);
     prefStore.set(SETTINGS_KEY, JSON.stringify({ enabledSources: 'gutenberg' }));
-    expect((await adapter.settingsGet()).enabledSources).toEqual(DEFAULT_ENABLED_SOURCES);
+    expect((await createCapacitorAdapter().settingsGet()).enabledSources).toEqual(DEFAULT_ENABLED_SOURCES);
 
+    adapter = createCapacitorAdapter();
     // saveSettings (settingsUpdate) strips legacy IDs before persisting.
     const legacyPatch1 = { enabledSources: ['manybooks', 'arxiv', 'feedbooks', 'arxiv'] } as unknown as Partial<ReaderSettings>;
     const legacyPatch2 = { enabledSources: ['feedbooks', 'manybooks'] } as unknown as Partial<ReaderSettings>;

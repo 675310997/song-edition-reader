@@ -1,19 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ENABLED_SOURCES, getSourcesForCategory } from '../src/shared/constants';
 import {
+  customImportLimitError,
   fillOpdsTemplate,
+  formatImportByteSize,
   isSafeRegexPattern,
+  LARGE_CUSTOM_IMPORT_WARN_BYTES,
   MAX_CUSTOM_IMPORT_BYTES,
+  MAX_CUSTOM_IMPORT_COUNT,
   mergeCustomSources,
   parseCustomSourceImport,
+  parseCustomSourceImportAsync,
   sanitizeHeaders,
+  utf8ByteLength,
   validateCustomRuleSource,
 } from '../src/shared/customSourceParser';
+import { IPC_CHANNELS, type FolioApi } from '../src/shared/ipc';
 import type { CustomOpdsFeed, CustomRuleSource } from '../src/shared/types';
-import { fetchText, setHttpTransport } from '../src/main/net/httpClient';
+import { fetchLargeText, fetchText, setHttpTransport } from '../src/main/net/httpClient';
 import { searchOpdsFeed, testOpdsFeed } from '../src/main/providers/opdsProvider';
 import {
   extractHtmlValue,
@@ -97,6 +105,17 @@ describe('custom source defaults and import parser', () => {
     expect(fromJson.opdsFeeds[0]).toMatchObject({ name: 'JSON Feed', url: 'https://example.org/opds.json' });
   });
 
+  it('畸形 XML 的重复未闭合标题快速回退到域名，只识别前 64 KiB 的目录和标题', () => {
+    const url = 'https://example.org/feed';
+    const xml = '<feed>' + '<title>'.repeat(20_480);
+    const start = performance.now();
+    expect(parseCustomSourceImport(xml, '', url).opdsFeeds[0].name).toBe('example.org');
+    expect(performance.now() - start).toBeLessThan(500);
+    const padding = '<!--' + 'x'.repeat(65_536) + '-->';
+    expect(parseCustomSourceImport('<feed>' + padding + '<title>太晚</title>', '', url).opdsFeeds[0].name).toBe('example.org');
+    expect(parseCustomSourceImport(padding + '<feed>', '', url).opdsFeeds).toEqual([]);
+  });
+
   it('imports clean declarative JSON and Legado-style aliases including POST searchUrl', () => {
     const clean = parseCustomSourceImport(JSON.stringify(cleanRule));
     expect(clean.errors).toEqual([]);
@@ -136,7 +155,11 @@ describe('custom source defaults and import parser', () => {
     expect(validateCustomRuleSource({ ...cleanRule, baseUrl: 'file:///tmp/x' }).ok).toBe(false);
     expect(validateCustomRuleSource({ ...cleanRule, baseUrl: 'javascript:alert(1)' }).ok).toBe(false);
     expect(parseCustomSourceImport('').errors).toEqual(['导入内容为空']);
-    expect(parseCustomSourceImport('x'.repeat(MAX_CUSTOM_IMPORT_BYTES + 1)).errors).toEqual(['导入内容超过 2 MB 上限']);
+    expect(parseCustomSourceImport('[]', undefined, undefined, {
+      knownByteLength: MAX_CUSTOM_IMPORT_BYTES + 1,
+    }).errors).toEqual(['导入内容超过 256 MB 上限']);
+    expect(parseCustomSourceImport('x'.repeat(1025), undefined, undefined, { maxBytes: 1024 }).errors)
+      .toEqual(['导入内容超过 1 KB 上限']);
     expect(parseCustomSourceImport('{not json').errors[0]).toMatch(/无法解析/);
     expect(isSafeRegexPattern('(a+)+')).toBe(false);
     expect(validateCustomRuleSource({
@@ -175,6 +198,250 @@ describe('custom source defaults and import parser', () => {
     expect(overwritten.opdsFeeds[0].group).toBe('默认组');
     expect(overwritten.ruleSources[0].id).toBe('rule-1');
     expect(overwritten.ruleSources[0].baseUrl).toBe('https://example.org/mirror');
+  });
+});
+
+describe('桌面端导入通信', () => {
+  it('主进程转发进度，支持主动取消及窗口销毁，并返回文件字节数', async () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), 'folio-ipc-'));
+    const file = path.join(tmp, 'fixture.json');
+    writeFileSync(file, '"样例"');
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    vi.doMock('electron', () => ({
+      app: { getPath: () => tmp },
+      ipcMain: { handle: handlers.set.bind(handlers) },
+      dialog: { showOpenDialog: async () => ({ filePaths: [file] }) },
+    }));
+    vi.doMock('../src/main/store/cacheManager', () => ({
+      createCacheManager: () => ({ cleanup: async () => {} }),
+    }));
+    try {
+      const { registerIpcHandlers } = await import('../src/main/ipcHandlers');
+      registerIpcHandlers();
+      const update = handlers.get(IPC_CHANNELS.SETTINGS_UPDATE)!;
+      const feeds = [{ id: 'fixture', name: '样例', url: 'https://example.org/feed', enabled: true }];
+      expect(await update({}, { customOpdsFeeds: feeds })).toMatchObject({ customOpdsFeeds: feeds, customRuleSources: [] });
+      const light = await update({}, { brightness: 75 });
+      expect(light).toMatchObject({ brightness: 75 });
+      expect(light).not.toHaveProperty('customOpdsFeeds');
+      expect(light).not.toHaveProperty('customRuleSources');
+      expect(await handlers.get(IPC_CHANNELS.SETTINGS_GET)!()).toMatchObject({ customOpdsFeeds: feeds });
+      const start = handlers.get(IPC_CHANNELS.CUSTOM_SOURCE_FETCH_URL)!;
+      const cancel = handlers.get(IPC_CHANNELS.CUSTOM_SOURCE_FETCH_URL_CANCEL)!;
+      const sender = Object.assign(new EventEmitter(), { send: vi.fn(), isDestroyed: () => false });
+      vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+      const url = 'https://example.org/fixture.json';
+      await expect(start({ sender }, url, { jobId: '' })).rejects.toThrow('无效');
+      for (const jobId of ['cancel', 'close']) {
+        const work = start({ sender }, url, { jobId });
+        expect(sender.send).toHaveBeenCalledWith(IPC_CHANNELS.CUSTOM_SOURCE_IMPORT_PROGRESS, {
+          stage: 'downloading', loadedBytes: 0, jobId,
+        });
+        if (jobId === 'close') sender.emit('destroyed');
+        else cancel({}, jobId);
+        await expect(work).rejects.toMatchObject({ name: 'AbortError' });
+        expect(sender.listenerCount('destroyed')).toBe(0);
+      }
+      expect(await handlers.get(IPC_CHANNELS.CUSTOM_SOURCE_PICK_JSON)!()).toEqual({
+        name: 'fixture.json', content: '"样例"', byteLength: 8,
+      });
+    } finally {
+      vi.doUnmock('electron');
+      vi.doUnmock('../src/main/store/cacheManager');
+      rmSync(tmp, { recursive: true });
+    }
+  });
+
+  it('按任务编号传递下载和取消请求，只转发进度数据并可解除监听', async () => {
+    const ipcRenderer = { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn() };
+    const exposeInMainWorld = vi.fn();
+    vi.doMock('electron', () => ({ contextBridge: { exposeInMainWorld }, ipcRenderer }));
+    try {
+      await import('../src/main/preload');
+      const api: FolioApi = exposeInMainWorld.mock.calls[0][1];
+      const url = 'https://example.org/rules.json';
+      const jobId = 'test-job';
+      await api.fetchCustomSourceUrl!(url, { jobId });
+      await api.cancelCustomSourceFetch!(jobId);
+      expect(ipcRenderer.invoke.mock.calls).toEqual([
+        [IPC_CHANNELS.CUSTOM_SOURCE_FETCH_URL, url, { jobId }],
+        ['folio:customSource:fetchUrlCancel', jobId],
+      ]);
+      const progress = vi.fn();
+      const unsubscribe = api.onCustomSourceImportProgress!(progress);
+      const [channel, listener] = ipcRenderer.on.mock.calls[0];
+      expect(channel).toBe('folio:customSource:importProgress');
+      const event = { jobId, stage: 'downloading', loadedBytes: 100 };
+      listener({}, event);
+      expect(progress.mock.calls).toEqual([[event]]);
+      unsubscribe();
+      expect(ipcRenderer.removeListener).toHaveBeenCalledWith(channel, listener);
+    } finally {
+      vi.doUnmock('electron');
+    }
+  });
+});
+
+describe('大批量书源导入', () => {
+  it('区分提示阈值、导入上限和文件大小单位', () => {
+    expect(MAX_CUSTOM_IMPORT_BYTES).toBe(256 * 1024 * 1024);
+    expect(LARGE_CUSTOM_IMPORT_WARN_BYTES).toBe(50 * 1024 * 1024);
+    expect(MAX_CUSTOM_IMPORT_COUNT).toBe(100_000);
+    expect([0, NaN, Infinity, -1, 800, 512 * 1024, 12.4 * 1024 ** 2, MAX_CUSTOM_IMPORT_BYTES]
+      .map(formatImportByteSize)).toEqual(['0 B', '0 B', '0 B', '0 B', '800 B', '512 KB', '12.4 MB', '256 MB']);
+    expect(customImportLimitError()).toBe('导入内容超过 256 MB 上限');
+    expect(customImportLimitError(1024, 'file')).toBe('导入文件超过 1 KB 上限');
+    expect(customImportLimitError(800)).toBe('导入内容超过 800 B 上限');
+    expect(customImportLimitError(12.6 * 1024 ** 2, 'file')).toBe('导入文件超过 13 MB 上限');
+  });
+
+  it('逐字符计数与 UTF-8 编码一致，包括孤立代理项', () => {
+    for (const text of ['', 'abc\0', '汉字あ한', 'éΩ', '🙂🚀', '\ud800', '\udfff', '\ud800x\udc00', 'aΩ中\ud800😀']) {
+      expect(utf8ByteLength(text)).toBe(Buffer.byteLength(text, 'utf8'));
+    }
+  });
+
+  it('只信任有限且非负的已知字节数，缺失或无效时重新计数', async () => {
+    for (const knownByteLength of [undefined, -1, NaN, Infinity]) {
+      const opts = { maxBytes: 5, knownByteLength };
+      const text = '["中"]';
+      const expected = ['导入内容超过 5 B 上限'];
+      expect(parseCustomSourceImport(text, undefined, undefined, opts).errors).toEqual(expected);
+      expect((await parseCustomSourceImportAsync(text, opts)).errors).toEqual(expected);
+    }
+    const opts = { maxBytes: 1, knownByteLength: 0 };
+    expect(parseCustomSourceImport('[]', undefined, undefined, opts).errors).toEqual([]);
+    expect((await parseCustomSourceImportAsync('[]', opts)).errors).toEqual([]);
+    expect((await parseCustomSourceImportAsync('[]', { knownByteLength: LARGE_CUSTOM_IMPORT_WARN_BYTES + 1 })).errors)
+      .toEqual([]);
+  });
+
+  it.each(['数组', '分段对象'])('%s 导入超过 3 MB 的一万多条规则，保留顺序和最后一条', async format => {
+    const rules = Array.from({ length: 10_001 }, (_, i) => ({
+      ...cleanRule, id: `r-${i}`, name: `测试 ${i}`, baseUrl: `https://example.org/${i}`,
+    }));
+    const feed = 'https://example.org/feed';
+    const text = JSON.stringify(format === '数组' ? [feed, ...rules] : {
+      opds: [feed], rules: rules.slice(0, 5000), sources: rules.slice(5000),
+    });
+    expect(Buffer.byteLength(text)).toBeGreaterThan(3 * 1024 * 1024);
+    const result = format === '数组'
+      ? parseCustomSourceImport(text, '测试组')
+      : await parseCustomSourceImportAsync(text, { defaultGroup: '测试组' });
+    expect(result.errors).toEqual([]);
+    expect(result.opdsFeeds).toHaveLength(1);
+    expect(result.ruleSources).toHaveLength(rules.length);
+    expect(result.ruleSources.map(rule => rule.id)).toEqual(rules.map(rule => rule.id));
+    expect(result.ruleSources.at(-1)?.group).toBe('测试组');
+  });
+
+  it('三段合计只处理前十万条，并明确提示超限', () => {
+    const text = JSON.stringify({
+      opds: Array(MAX_CUSTOM_IMPORT_COUNT - 1).fill('https://example.org/feed'),
+      rules: [cleanRule], sources: ['https://example.org/overflow'],
+    });
+    const result = parseCustomSourceImport(text);
+    expect(result.errors).toEqual(['一次最多导入 100000 条书源']);
+    expect(result.opdsFeeds).toHaveLength(1);
+    expect(result.ruleSources).toHaveLength(1);
+  });
+
+  it('跨批去重，按处理条数汇报进度，错误和有效条数分别累计', async () => {
+    const feed = { id: 'f', url: 'https://example.org/feed' };
+    const text = JSON.stringify({
+      opds: [feed, { ...feed, id: 'g' }],
+      rules: [cleanRule, { ...cleanRule, comment: '@js:bad' }],
+      sources: [cleanRule, { ...feed, url: 'https://example.org/other' }, 'https://example.org/other'],
+    });
+    const onProgress = vi.fn();
+    const result = await parseCustomSourceImportAsync(text, { batchSize: 3, onProgress });
+    expect(result).toEqual(parseCustomSourceImport(text));
+    expect(result.errors[0]).toContain('规则第 4 项');
+    expect(onProgress.mock.calls.map(([p]) => p)).toEqual([
+      { processed: 3, total: 7, validCount: 2, errorCount: 0 },
+      { processed: 6, total: 7, validCount: 2, errorCount: 1 },
+      { processed: 7, total: 7, validCount: 3, errorCount: 1 },
+    ]);
+  });
+
+  it('批次间允许定时器取消，取消后不再汇报进度或返回部分结果', async () => {
+    const controller = new AbortController();
+    const onProgress = vi.fn(() => { setTimeout(() => controller.abort(), 0); });
+    await expect(parseCustomSourceImportAsync(JSON.stringify([cleanRule, cleanRule]), {
+      signal: controller.signal, batchSize: 1, onProgress,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    const stopped = new AbortController();
+    stopped.abort(new Error('任务已替换'));
+    await expect(parseCustomSourceImportAsync('bad', { signal: stopped.signal })).rejects.toBe(stopped.signal.reason);
+  });
+
+  it.each([[cleanRule], { rules: [cleanRule] }].map(data => JSON.stringify(data)))(
+    '指定来源网址时同步和异步各只解析一次普通 JSON %#', async text => {
+      const sourceUrl = 'https://example.org/rules.json';
+      const parse = vi.spyOn(JSON, 'parse');
+      const sync = parseCustomSourceImport(text, undefined, sourceUrl);
+      expect(parse).toHaveBeenCalledTimes(1);
+      parse.mockClear();
+      const asyncResult = await parseCustomSourceImportAsync(text, { sourceUrl });
+      expect(parse).toHaveBeenCalledTimes(1);
+      expect(asyncResult).toEqual(sync);
+      expect(asyncResult.ruleSources).toHaveLength(1);
+    },
+  );
+
+  it('网址、XML、OPDS JSON、单条规则和错误在两个入口结果一致', async () => {
+    const sourceUrl = 'https://example.org/feed';
+    for (const text of [sourceUrl, '<feed><title>目录</title></feed>', '{"navigation":[]}',
+      '\uFEFF' + JSON.stringify(cleanRule), '[]', '', '{bad']) {
+      expect(await parseCustomSourceImportAsync(text, { sourceUrl, defaultGroup: '组' }))
+        .toEqual(parseCustomSourceImport(text, '组', sourceUrl));
+    }
+  });
+});
+
+describe('书源索引合并', () => {
+  it('合并十万条以上不截断，批量添加与覆盖都能命中索引', () => {
+    const feed = (i: number) => ({ id: `f${i}`, name: `目录${i}`, url: `https://example.org/${i}`, enabled: true });
+    const existing = Array.from({ length: 90_000 }, (_, i) => feed(i));
+    const incoming = Array.from({ length: 20_001 }, (_, i) => feed(i + 80_000));
+    const start = performance.now();
+    const result = mergeCustomSources(existing, [], incoming, [], { overwriteSameName: true });
+    expect(performance.now() - start).toBeLessThan(5000);
+    expect(result.opdsFeeds).toHaveLength(100_001);
+    expect(result.opdsFeeds.at(-1)).toEqual(feed(100_000));
+    expect(result).toMatchObject({ added: 10_001, updated: 10_000, skipped: 0 });
+  });
+
+  it('重复名称和网址优先匹配最早下标，覆盖后按新键继续匹配并移除旧键', () => {
+    const feed = (id: string, name: string, path: string, enabled = true): CustomOpdsFeed =>
+      ({ id, name, url: `https://example.org/${path}`, enabled });
+    const existing = [feed('a', 'Old', 'a', false), feed('b', ' Dup ', 'b'), feed('c', 'DUP', 'b')];
+    const incoming = [
+      feed('c', 'dup', 'a', false),
+      feed('x', ' DUP ', 'b', false),
+      feed('y', 'Next', 'b', false),
+      { ...feed('z', ' next ', 'd'), enabled: undefined } as unknown as CustomOpdsFeed,
+      feed('u', 'dup', 'e', false),
+      feed('v', 'Last', 'b'),
+      feed('w', 'Old', 'a'),
+    ];
+    const result = mergeCustomSources(existing, [], incoming, [], { overwriteSameName: true });
+    expect(result).toMatchObject({ added: 1, updated: 6, skipped: 0 });
+    expect(result.opdsFeeds).toEqual([
+      feed('a', ' next ', 'd', false), feed('b', 'dup', 'e', false), feed('c', 'Last', 'b'), feed('w', 'Old', 'a'),
+    ]);
+    expect(existing[0]).toEqual(feed('a', 'Old', 'a', false));
+  });
+
+  it('规则按最早的名称或基址覆盖，保留原 ID 并更新新基址索引', () => {
+    const first = validatedRule({ id: 'a', name: ' Example ' });
+    const second = validatedRule({ id: 'b', name: 'EXAMPLE', baseUrl: 'https://example.org/b' });
+    const changed = { ...second, name: '  example  ', baseUrl: 'https://example.org/new', enabled: false };
+    const last = { ...changed, id: 'c', name: '新名' };
+    const result = mergeCustomSources([], [first, second], [], [changed, last], { overwriteSameName: true });
+    expect(result.ruleSources).toEqual([{ ...last, id: 'a' }, second]);
+    expect(result.updated).toBe(2);
   });
 });
 
@@ -254,6 +521,10 @@ describe('记住手动选择的布局', () => {
 
   it('手机端重新创建适配器后保留布尔标记，忽略无效值', async () => {
     const values = new Map<string, string>();
+    vi.doMock('@capacitor/filesystem', () => ({
+      Directory: { Data: 'DATA', Cache: 'CACHE' }, Encoding: { UTF8: 'utf8' },
+      Filesystem: { readFile: async () => { throw new Error('File does not exist'); } },
+    }));
     vi.doMock('@capacitor/preferences', () => ({
       Preferences: {
         get: async ({ key }: { key: string }) => ({ value: values.get(key) ?? null }),
@@ -271,6 +542,7 @@ describe('记住手动选择的布局', () => {
       expect((await createCapacitorAdapter().settingsGet()).layoutUserSelected).toBe(false);
     } finally {
       vi.doUnmock('@capacitor/preferences');
+      vi.doUnmock('@capacitor/filesystem');
     }
   });
 });
@@ -493,5 +765,74 @@ describe('health check and isomorphic boundaries', () => {
     await expect(fetchText('https://example.org/post', { method: 'POST', body: 'q=1', cache: true })).resolves.toBe('posted');
     await expect(fetchText('https://example.org/post', { method: 'POST', body: 'q=1', cache: true })).resolves.toBe('posted');
     expect(fetchMock.mock.calls.filter((call) => (call[1] as RequestInit | undefined)?.method === 'POST')).toHaveLength(2);
+  });
+});
+
+describe('大文件书源下载', () => {
+  const url = 'https://example.org/synthetic.json';
+  it('先检查响应头，超限时取消正文且不创建读取器', async () => {
+    const body = { getReader: vi.fn(), cancel: vi.fn(async () => {}) };
+    vi.stubGlobal('fetch', async () => ({
+      ok: true, headers: new Headers({ 'content-length': String(MAX_CUSTOM_IMPORT_BYTES + 1) }), body,
+    }));
+    await expect(fetchLargeText(url)).rejects.toThrow(customImportLimitError());
+    expect(body.cancel).toHaveBeenCalledOnce();
+    expect(body.getReader).not.toHaveBeenCalled();
+  });
+
+  it('没有响应头时逐块限流，超出立即取消且不解析', async () => {
+    const cancel = vi.fn();
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array(4)); c.enqueue(new Uint8Array(2)); }, cancel,
+    })));
+    const events: string[] = [];
+    const result = await fetchCustomSourceFromUrl(url, undefined, undefined, {
+      maxBytes: 5, onProgress: p => events.push(p.stage),
+    });
+    expect(result.errors).toEqual([customImportLimitError(5)]);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(events).not.toContain('parsing');
+  });
+
+  it('按字节分块解码表情，报告初始、最终和解析进度', async () => {
+    const text = JSON.stringify([{ ...cleanRule, name: '样例📚' }]);
+    const bytes = new TextEncoder().encode(text);
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(c) { for (const byte of bytes) c.enqueue(Uint8Array.of(byte)); c.close(); },
+    }), { headers: { 'Content-Length': String(bytes.length) } }));
+    const onProgress = vi.fn();
+    const result = await fetchCustomSourceFromUrl(url, '样例', undefined, { onProgress });
+    expect(result.ruleSources[0]).toMatchObject({ name: '样例📚', group: '样例' });
+    const events = onProgress.mock.calls.map(([p]) => p);
+    expect(events[0]).toEqual({ stage: 'downloading', loadedBytes: 0 });
+    expect(events.filter(p => p.stage === 'downloading').length).toBeLessThan(10);
+    expect(events).toContainEqual({ stage: 'downloading', loadedBytes: bytes.length, totalBytes: bytes.length });
+    expect(events.at(-1)).toMatchObject({ stage: 'parsing', processed: 1, validCount: 1 });
+  });
+
+  it('没有流时按 UTF-8 字节计数并保留限制', async () => {
+    vi.stubGlobal('fetch', async () => ({ ok: true, body: null, text: async () => '📚' }));
+    await expect(fetchLargeText(url, { maxBytes: 4 })).resolves.toEqual({ text: '📚', byteLength: 4 });
+    await expect(fetchLargeText(url, { maxBytes: 3 })).rejects.toThrow(customImportLimitError(3));
+  });
+
+  it.each(['connectTimeoutMs', 'idleTimeoutMs', 'totalTimeoutMs'] as const)('%s 到期后不再等待读取', async key => {
+    const cancel = vi.fn();
+    vi.stubGlobal('fetch', () => key === 'connectTimeoutMs' ? new Promise(() => {}) :
+      Promise.resolve(new Response(new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(1)); }, cancel }))));
+    await expect(fetchLargeText(url, { [key]: 12 })).rejects.toMatchObject({ name: 'TimeoutError' });
+    if (key !== 'connectTimeoutMs') expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('用户取消时中止读取并抛出 AbortError', async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(c) { c.enqueue(Uint8Array.of(1)); }, cancel,
+    })));
+    await expect(fetchCustomSourceFromUrl(url, undefined, controller.signal, {
+      onProgress: p => { if (p.loadedBytes) controller.abort(); },
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });
