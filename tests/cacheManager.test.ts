@@ -70,6 +70,19 @@ describe('createCacheManager', () => {
     expect(stats.bookCount).toBe(1);
     expect(stats.evictedCount).toBe(1);
     expect(stats.lastCleanupAt).toBeTruthy();
+
+    // Even when memoryOnly is enabled, startup cleanup still evicts pre-existing expired disk caches.
+    const expiredLaterDir = writeOnlineBookDir(booksDir, 'gutenberg:legacy-expired', 512);
+    writeFileSync(
+      path.join(booksDir, 'cache-index.json'),
+      JSON.stringify({
+        [hashBookId('gutenberg:legacy-expired')]: { bookId: 'gutenberg:legacy-expired', lastAccessedAt: oldMs, sizeBytes: 512, isLocal: false },
+      }),
+      'utf8',
+    );
+    const memStats = await manager.cleanup({ ttlDays: 7, maxSizeMb: 300, memoryOnly: true });
+    expect(existsSync(expiredLaterDir)).toBe(false);
+    expect(memStats.evictedCount).toBe(1);
   });
 
   it('evicts least-recently-used books first when exceeding maxSizeMb', async () => {

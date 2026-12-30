@@ -267,6 +267,7 @@ export function parseOpds20Json(data: unknown, baseUrl: string, feedName?: strin
     const formats: BookFormats = {};
     let coverUrl: string | undefined;
     let attributionUrl = resolveUrl(identifier, baseUrl) || baseUrl;
+    let htmlSelfUrl: string | undefined;
     const images = asArray(pub.images as Record<string, unknown> | Record<string, unknown>[] | undefined);
     for (const image of images) {
       const href = textOf(image.href);
@@ -285,12 +286,19 @@ export function parseOpds20Json(data: unknown, baseUrl: string, feedName?: strin
       const type = textOf(link.type);
       if (!coverUrl && isCoverRel(rels, type)) coverUrl = resolved;
       if (relList(link.rel).includes('alternate') || rels.toLowerCase().includes('alternate')) {
-        attributionUrl = resolved;
+        if (!type.toLowerCase().startsWith('application/epub') || !isAcquisitionRel(rels)) attributionUrl = resolved;
+      }
+      if (type.toLowerCase().split(';')[0].trim() === 'text/html' && !isAcquisitionRel(rels)) {
+        const rList = relList(link.rel).map((r) => r.toLowerCase());
+        if (rList.includes('self')) htmlSelfUrl = htmlSelfUrl ?? resolved;
       }
       const format = mimeFormat(type, resolved);
       if (format && (isAcquisitionRel(rels) || format !== 'html' || rels.toLowerCase().includes('acquisition'))) {
         if (!formats[format]) formats[format] = resolved;
       }
+    }
+    if (htmlSelfUrl && (!/^https?:\/\//i.test(attributionUrl) || attributionUrl === baseUrl)) {
+      attributionUrl = htmlSelfUrl;
     }
     const readable = Boolean(formats.epub || formats.pdf || formats.html || formats.txt);
     books.push({

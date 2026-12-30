@@ -1,11 +1,8 @@
 import type { BookRecord, SearchQuery } from '../../shared/types';
 import { pickCoverAccent } from '../../shared/constants';
 import { fetchJson, fetchText } from '../net/httpClient';
-import { parseOpds12Xml } from './opdsProvider';
 
 const SE_ROOT = 'https://standardebooks.org';
-const MB_ROOT = 'https://manybooks.net';
-const FB_SEARCH = 'https://catalog.feedbooks.com/publicdomain/search.atom?query=';
 const LOC_ROOT = 'https://www.loc.gov';
 
 function decodeEntities(value: string): string {
@@ -41,12 +38,6 @@ function limitOf(query: SearchQuery): number {
   return Math.max(1, query.limitPerSource ?? 20);
 }
 
-function isManyBooksChallenge(html: string): boolean {
-  return /just a moment|cf-browser-verification|challenges\.cloudflare\.com|enable javascript and cookies to continue|attention required/i.test(
-    html,
-  );
-}
-
 export function parseStandardEbooksHtml(html: string, limit = 20): BookRecord[] {
   const books: BookRecord[] = [];
   const seen = new Set<string>();
@@ -62,7 +53,7 @@ export function parseStandardEbooksHtml(html: string, limit = 20): BookRecord[] 
       stripTags(/<p>\s*<a\b[^>]*>[\s\S]*?<\/a>/i.exec(body)?.[0] ?? '');
     if (!title) continue;
     const authors = [...body.matchAll(/<p\b[^>]*class=["'][^"']*author[^"']*["'][^>]*>([\s\S]*?)<\/p>/gi)]
-      .map((item) => stripTags(item[1]))
+      .map((item) => stripTags(item[1]).replace(/^by\s+/i, '').trim())
       .filter(Boolean);
     const imgTag = /<img\b[^>]*>/i.exec(body)?.[0];
     const coverSrc = imgTag ? attr(imgTag, 'src') : '';
@@ -79,15 +70,16 @@ export function parseStandardEbooksHtml(html: string, limit = 20): BookRecord[] 
       language: 'en',
       coverUrl,
       coverAccent: pickCoverAccent(sourceId),
-      formats: {},
+      // Official in-browser single-page HTML full text (CC0 / public-domain edition).
+      formats: { html: attributionUrl + '/text/single-page' },
       copyright: {
-        tier: 'open_access',
-        readableInApp: false,
-        label: '精排官网',
+        tier: 'public_domain',
+        readableInApp: true,
+        label: '精排全文',
         licenseName: 'Standard Ebooks CC0 / Public Domain Dedication',
         attributionUrl,
         notice:
-          'Standard Ebooks 提供志愿者精排的公版作品。请打开官方页面阅读或下载，本应用不提供非官方直链。',
+          'Standard Ebooks 志愿者精排的公版作品，应用内通过官方 /text/single-page 阅读全文，亦可打开官方页面下载电子书。',
       },
     });
     if (books.length >= limit) break;
@@ -98,133 +90,16 @@ export function parseStandardEbooksHtml(html: string, limit = 20): BookRecord[] 
 export async function searchStandardEbooks(query: SearchQuery, signal?: AbortSignal): Promise<BookRecord[]> {
   const q = query.query?.trim() ?? '';
   if (!q) return [];
-  const html = await fetchText(SE_ROOT + '/ebooks?query=' + encodeURIComponent(q), {
+  const limit = limitOf(query);
+  // Standard Ebooks 的 /opds 接口现需付费 Patreon 授权（返回 401），不可把 401 当作空结果吞掉；
+  // 官网 /ebooks?query=... 站内检索开放可用，若未来尝试 OPDS 遇 401 亦必须回退到此站内检索。
+  const perPage = limit <= 12 ? 12 : limit <= 24 ? 24 : 48;
+  const html = await fetchText(SE_ROOT + '/ebooks?query=' + encodeURIComponent(q) + '&per-page=' + perPage, {
     signal,
     timeoutMs: query.timeoutMs,
+    cache: false,
   });
-  return parseStandardEbooksHtml(html, limitOf(query));
-}
-
-export function parseManyBooksHtml(html: string, limit = 20): BookRecord[] {
-  const books: BookRecord[] = [];
-  const seen = new Set<string>();
-  const blocks = html.split(/<(?:article|div|li)\b/i);
-  const consider = (chunk: string) => {
-    const link = /<a\b([^>]*href=["']([^"']*\/titles\/[^"']+)["'][^>]*)>([\s\S]*?)<\/a>/i.exec(chunk);
-    if (!link) return;
-    const href = absUrl(link[2], MB_ROOT);
-    if (!href || seen.has(href)) return;
-    const title = stripTags(link[3]) || stripTags(attr(link[1], 'title'));
-    if (!title || /^(download|read more|by)$/i.test(title)) return;
-    const authors: string[] = [];
-    const byLine = /(?:^|>|\b)by\b([\s\S]{0,240}?)(?:download|read more|<div|<article|$)/i.exec(chunk);
-    if (byLine) {
-      for (const name of stripTags(byLine[1]).split(/\s{2,}|\n| and |,/)) {
-        const cleaned = name.replace(/^by\s+/i, '').trim();
-        if (cleaned && !/^(download|read more)$/i.test(cleaned)) authors.push(cleaned);
-      }
-    }
-    const imgTag = /<img\b[^>]*>/i.exec(chunk)?.[0];
-    const coverSrc = imgTag ? attr(imgTag, 'src') || attr(imgTag, 'data-src') : '';
-    const sourceId = href.replace(/^https?:\/\/[^/]+/i, '').replace(/^\//, '');
-    seen.add(href);
-    books.push({
-      id: 'manybooks:' + sourceId,
-      source: 'manybooks',
-      sourceId,
-      title,
-      authors,
-      language: 'en',
-      coverUrl: coverSrc ? absUrl(coverSrc, MB_ROOT) : undefined,
-      coverAccent: pickCoverAccent(sourceId),
-      formats: {},
-      copyright: {
-        tier: 'catalog_external',
-        readableInApp: false,
-        label: 'ManyBooks',
-        licenseName: 'ManyBooks catalog listing',
-        attributionUrl: href,
-        notice: 'ManyBooks 同时收录公版与独立作者作品。请在官方页面核对许可以后阅读或下载。',
-      },
-    });
-  };
-  for (const block of blocks) {
-    consider(block);
-    if (books.length >= limit) break;
-  }
-  if (!books.length) {
-    for (const match of html.matchAll(/<a\b([^>]*href=["']([^"']*\/titles\/[^"']+)["'][^>]*)>([\s\S]*?)<\/a>/gi)) {
-      consider(match[0]);
-      if (books.length >= limit) break;
-    }
-  }
-  return books.slice(0, limit);
-}
-
-export async function searchManyBooks(query: SearchQuery, signal?: AbortSignal): Promise<BookRecord[]> {
-  const q = query.query?.trim() ?? '';
-  if (!q) return [];
-  let html: string;
-  try {
-    html = await fetchText(MB_ROOT + '/search-book?search=' + encodeURIComponent(q), {
-      signal,
-      timeoutMs: query.timeoutMs,
-      cache: false,
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (/\bHTTP 403\b|\bHTTP 401\b|\bHTTP 503\b/.test(message)) {
-      throw new Error('ManyBooks 当前需浏览器验证，暂无法直连');
-    }
-    throw err;
-  }
-  if (isManyBooksChallenge(html)) {
-    throw new Error('ManyBooks 当前需浏览器验证，暂无法直连');
-  }
-  return parseManyBooksHtml(html, limitOf(query));
-}
-
-export async function searchFeedbooks(query: SearchQuery, signal?: AbortSignal): Promise<BookRecord[]> {
-  const q = query.query?.trim() ?? '';
-  if (!q) return [];
-  let xml: string;
-  try {
-    xml = await fetchText(FB_SEARCH + encodeURIComponent(q), {
-      signal,
-      timeoutMs: query.timeoutMs,
-      cache: false,
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (/\bHTTP 404\b|\bHTTP 410\b|\bHTTP 403\b/.test(message)) {
-      throw new Error('Feedbooks 公版目录暂不可用');
-    }
-    throw new Error('Feedbooks 公版目录暂不可用');
-  }
-  if (!xml.trim() || /^\s*</.test(xml) === false || /<html[\s>]/i.test(xml) || /404 Not found/i.test(xml)) {
-    throw new Error('Feedbooks 公版目录暂不可用');
-  }
-  return parseOpds12Xml(xml, 'https://catalog.feedbooks.com/', 'Feedbooks')
-    .slice(0, limitOf(query))
-    .map((book) => {
-      const readable = Boolean(book.formats.epub || book.formats.pdf || book.formats.html || book.formats.txt);
-      return {
-        ...book,
-        id: 'feedbooks:' + book.sourceId,
-        source: 'feedbooks' as const,
-        opdsFeedId: undefined,
-        copyright: {
-          tier: readable ? 'public_domain' : 'catalog_external',
-          readableInApp: readable,
-          label: readable ? '公版全文' : '正版书目',
-          licenseName: 'Feedbooks Public Domain',
-          attributionUrl: book.copyright.attributionUrl,
-          notice: readable
-            ? 'Feedbooks 公版目录条目，请核对该作品在所在地区的版权状态。'
-            : 'Feedbooks 条目未提供可直接获取的全文链接。',
-        },
-      };
-    });
+  return parseStandardEbooksHtml(html, limit);
 }
 
 function firstString(value: unknown): string {
@@ -324,6 +199,6 @@ export async function searchLibraryOfCongress(query: SearchQuery, signal?: Abort
     encodeURIComponent(q) +
     '&fa=online-format:online+text&fo=json&c=' +
     limit;
-  const data = await fetchJson<unknown>(url, { signal, timeoutMs: query.timeoutMs ?? 25000 });
+  const data = await fetchJson<unknown>(url, { signal, timeoutMs: query.timeoutMs ?? 12000 });
   return parseLocResponse(data, limit);
 }

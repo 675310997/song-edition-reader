@@ -21,6 +21,7 @@ const api: FolioApi = {
   cacheClear: () => ipcRenderer.invoke(C.CACHE_CLEAR),
   cacheRunCleanup: () => ipcRenderer.invoke(C.CACHE_CLEANUP),
   opdsTestFeed: url => ipcRenderer.invoke(C.OPDS_TEST, url),
+  checkSourceHealth: sources => ipcRenderer.invoke(C.SOURCES_HEALTH_CHECK, sources),
   readPdfBytes: id => ipcRenderer.invoke(C.BOOK_READ_PDF, id),
   libraryList: () => ipcRenderer.invoke(C.LIBRARY_LIST),
   libraryAdd: (book, download) => ipcRenderer.invoke(C.LIBRARY_ADD, book, download),

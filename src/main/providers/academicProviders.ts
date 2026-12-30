@@ -1,13 +1,14 @@
-import type { BookRecord, SearchQuery } from '../../shared/types';
+import type { BookFormats, BookRecord, SearchQuery } from '../../shared/types';
 import { pickCoverAccent } from '../../shared/constants';
 import { fetchJson } from '../net/httpClient';
+import { parseOpds20Json } from './opdsProvider';
 
-const OPENSTAX_URL =
-  'https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&fields=title,slug,book_subjects,webview_rex_link,cover_url&limit=150';
+export const OPENSTAX_URL =
+  'https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&book_state=live&fields=title,slug,book_subjects,webview_rex_link,cover_url&limit=150';
 const OTL_URL = 'https://open.umn.edu/opentextbooks/textbooks.json';
 const DOAB_API = 'https://directory.doabooks.org/rest/search';
 const OAPEN_API = 'https://library.oapen.org/rest/search';
-const PRESSBOOKS_API = 'https://pressbooks.directory/api/books';
+const PRESSBOOKS_OPDS_URL = 'https://pressbooks.directory/opds';
 const GOOGLE_BOOKS_API = 'https://www.googleapis.com/books/v1/volumes';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -47,14 +48,6 @@ function statusOf(err: unknown): number | undefined {
   return undefined;
 }
 
-function isAbort(err: unknown): boolean {
-  return (
-    !!err &&
-    typeof err === 'object' &&
-    ((err as { name?: string }).name === 'AbortError' || (err as { name?: string }).name === 'TimeoutError')
-  );
-}
-
 function stripTags(value: unknown): string {
   if (typeof value !== 'string') return '';
   return value.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -66,11 +59,15 @@ function stripTags(value: unknown): string {
 
 let openstaxCache: { data: unknown; expires: number } | null = null;
 
+export function clearOpenStaxCache(): void {
+  openstaxCache = null;
+}
+
 async function loadOpenStax(signal?: AbortSignal, timeoutMs?: number): Promise<unknown> {
   if (openstaxCache && openstaxCache.expires > Date.now()) return openstaxCache.data;
   const data = await fetchJson<unknown>(OPENSTAX_URL, {
     signal,
-    timeoutMs: timeoutMs ?? 20000,
+    timeoutMs: timeoutMs ?? 12000,
     cache: false,
   });
   openstaxCache = { data, expires: Date.now() + CACHE_TTL_MS };
@@ -121,7 +118,7 @@ export function parseOpenStaxResponse(data: unknown, query: string, limit = 20):
         subjects: subjects.length > 0 ? subjects : undefined,
         coverUrl,
         coverAccent: pickCoverAccent(id),
-        formats: { html: attributionUrl },
+        formats: {},
         copyright: {
           tier: 'open_access',
           readableInApp: false,
@@ -193,7 +190,7 @@ export function parseOpenTextbookLibraryResponse(data: unknown, limit = 20): Boo
         else if (/\.epub(?:[?#]|$)/i.test(u)) epub = epub ?? u;
       }
     }
-    const readable = !!(pdf || epub);
+    const readable = Boolean(pdf || epub);
     const id = `open_textbook_library:${it.id}`;
 
     books.push({
@@ -207,16 +204,16 @@ export function parseOpenTextbookLibraryResponse(data: unknown, limit = 20): Boo
       description: stripTags(it.description) || undefined,
       subjects: subjects.length > 0 ? subjects : undefined,
       coverAccent: pickCoverAccent(id),
-      formats: readable ? { ...(pdf ? { pdf } : {}), ...(epub ? { epub } : {}) } : { html: officialUrl },
+      formats: readable ? { ...(pdf ? { pdf } : {}), ...(epub ? { epub } : {}) } : {},
       copyright: {
         tier: 'open_access',
         readableInApp: readable,
         licenseName: typeof it.license === 'string' && it.license ? it.license : 'Open License',
-        label: '开放教材',
+        label: readable ? '开放教材' : '官网阅览',
         attributionUrl: officialUrl,
         notice: readable
           ? 'Open Textbook Library 开放许可教材，可应用内阅读。'
-          : 'Open Textbook Library 开放许可教材，前往官方页面阅读。',
+          : 'Open Textbook Library 开放许可教材，请前往官方页面免费阅读。',
       },
     });
     if (books.length >= Math.max(1, limit)) break;
@@ -228,8 +225,9 @@ export async function searchOpenTextbookLibrary(query: SearchQuery, signal?: Abo
   const q = query.query?.trim() ?? '';
   if (!q) return [];
   const limit = Math.max(1, query.limitPerSource ?? 20);
-  const url = `${OTL_URL}?term=${encodeURIComponent(q)}`;
-  const data = await fetchJson<unknown>(url, { signal, timeoutMs: query.timeoutMs });
+  // 官方接口有效检索参数为 ?q=（?term= 会被忽略并返回首页默认目录）。
+  const url = `${OTL_URL}?q=${encodeURIComponent(q)}`;
+  const data = await fetchJson<unknown>(url, { signal, timeoutMs: query.timeoutMs ?? 10000 });
   return parseOpenTextbookLibraryResponse(data, limit);
 }
 
@@ -282,7 +280,7 @@ function parseDspaceResponse(
         break;
       }
     }
-    const readable = !!pdf;
+    const readable = Boolean(pdf);
     const sourceId = String(handle || it.uuid || it.id || title);
     const id = `${source}:${sourceId}`;
 
@@ -297,7 +295,7 @@ function parseDspaceResponse(
       description: description || undefined,
       subjects: subjects.length > 0 ? subjects : undefined,
       coverAccent: pickCoverAccent(id),
-      formats: readable ? { pdf } : { html: officialUrl },
+      formats: readable ? { pdf } : {},
       copyright: {
         tier: 'open_access',
         readableInApp: readable,
@@ -350,83 +348,127 @@ export async function searchOapen(query: SearchQuery, signal?: AbortSignal): Pro
 }
 
 /* ------------------------------------------------------------------ */
-/* Pressbooks Directory                                                */
+/* Pressbooks Directory (官方公开 OPDS 2.0 目录)                        */
 /* ------------------------------------------------------------------ */
 
-function pressbooksAuthors(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .map((a: any) => {
-      if (typeof a === 'string') return a.trim();
-      if (a && typeof a === 'object') {
-        return (a.name || [a.first_name, a.last_name].filter(Boolean).join(' ')).trim();
-      }
-      return '';
-    })
-    .filter(Boolean);
+let pressbooksCache: { data: unknown; expires: number } | null = null;
+
+export function clearPressbooksCache(): void {
+  pressbooksCache = null;
+}
+
+function rawPublications(data: unknown): Array<Record<string, any>> {
+  if (!data || typeof data !== 'object') return [];
+  const root = data as Record<string, any>;
+  const pubs = Array.isArray(root.publications) ? [...root.publications] : [];
+  if (Array.isArray(root.groups)) {
+    for (const g of root.groups) {
+      if (Array.isArray(g?.publications)) pubs.push(...g.publications);
+    }
+  }
+  return pubs.filter((p) => p && typeof p === 'object');
+}
+
+async function loadPressbooksOpds(signal?: AbortSignal, timeoutMs?: number): Promise<unknown> {
+  if (pressbooksCache && pressbooksCache.expires > Date.now()) return pressbooksCache.data;
+  const timeout = timeoutMs ?? 10000;
+  // Official root feed is https://pressbooks.directory/opds (20 items/page, 197 pages, no OPDS search link).
+  // Fetch page 1 plus 2 adjacent pages concurrently and merge/dedupe so topic queries find more than 20 books.
+  const [firstRes, ...restRes] = await Promise.allSettled([
+    fetchJson<unknown>(PRESSBOOKS_OPDS_URL, { signal, timeoutMs: timeout, cache: false }),
+    fetchJson<unknown>(`${PRESSBOOKS_OPDS_URL}?page=2`, { signal, timeoutMs: timeout, cache: false }),
+    fetchJson<unknown>(`${PRESSBOOKS_OPDS_URL}?page=3`, { signal, timeoutMs: timeout, cache: false }),
+  ]);
+  if (firstRes.status !== 'fulfilled') throw firstRes.reason;
+  const first = (firstRes.value && typeof firstRes.value === 'object' ? firstRes.value : {}) as Record<string, unknown>;
+  const seen = new Set<string>();
+  const publications: unknown[] = [];
+  for (const r of [firstRes, ...restRes]) {
+    if (r.status !== 'fulfilled') continue;
+    for (const pub of rawPublications(r.value)) {
+      const key = String((pub as Record<string, any>).metadata?.identifier ?? (pub as Record<string, any>).metadata?.title ?? '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      publications.push(pub);
+    }
+  }
+  const merged = { ...first, publications };
+  pressbooksCache = { data: merged, expires: Date.now() + CACHE_TTL_MS };
+  return merged;
+}
+
+export function parsePressbooksOpds(data: unknown, query: string, limit = 20): BookRecord[] {
+  const tokens = tokenize(query ?? '');
+  const parsed = parseOpds20Json(data, PRESSBOOKS_OPDS_URL, 'Pressbooks');
+  const webUrls = new Map<string, string>();
+  for (const pub of rawPublications(data)) {
+    const meta = (pub.metadata ?? {}) as Record<string, any>;
+    const identifier = typeof meta.identifier === 'string' ? meta.identifier : '';
+    if (!identifier || webUrls.has(identifier)) continue;
+    const links = Array.isArray(pub.links) ? pub.links : [];
+    const htmlLinks = links.filter((l: any) => {
+      if (!l || typeof l.href !== 'string' || !l.href.startsWith('http')) return false;
+      if (!String(l.type ?? '').toLowerCase().startsWith('text/html')) return false;
+      const rels = Array.isArray(l.rel) ? l.rel.join(' ') : String(l.rel ?? '');
+      return !rels.toLowerCase().includes('acquisition');
+    });
+    const selfLink = htmlLinks.find((l: any) => {
+      const rels = (Array.isArray(l.rel) ? l.rel.join(' ') : String(l.rel ?? '')).toLowerCase().split(/\s+/);
+      return rels.includes('self') || rels.includes('alternate');
+    }) ?? htmlLinks[0];
+    if (selfLink) webUrls.set(identifier, selfLink.href);
+  }
+
+  const results: BookRecord[] = [];
+  for (const book of parsed) {
+    if (tokens.length > 0) {
+      const haystack = [
+        book.title,
+        ...book.authors,
+        book.description ?? '',
+        ...(book.subjects ?? []),
+      ]
+        .join(' ')
+        .normalize('NFKC')
+        .toLowerCase();
+      if (!tokens.every((token) => haystack.includes(token))) continue;
+    }
+    // Prefer EPUB (plus acquisition HTML/TXT) and strip Pressbooks PDF links which frequently fail with HTTP 500.
+    const formats: BookFormats = {};
+    if (book.formats.epub) formats.epub = book.formats.epub;
+    if (book.formats.html) formats.html = book.formats.html;
+    if (book.formats.txt) formats.txt = book.formats.txt;
+    const readable = Boolean(formats.epub || formats.html || formats.txt);
+    const webUrl = webUrls.get(book.sourceId) ||
+      (/^https?:\/\//i.test(book.copyright.attributionUrl) ? book.copyright.attributionUrl : 'https://pressbooks.directory/');
+    results.push({
+      ...book,
+      id: `pressbooks:${book.sourceId}`,
+      source: 'pressbooks',
+      opdsFeedId: undefined,
+      formats,
+      copyright: {
+        tier: 'open_access',
+        readableInApp: readable,
+        licenseName: 'Pressbooks Open Access (OPDS 2.0)',
+        label: readable ? '开放教材' : '官网阅览',
+        attributionUrl: webUrl,
+        notice: readable
+          ? 'Pressbooks Directory OPDS 2.0 开放教材，优先通过 EPUB 在应用内阅读（已过滤易报错的 PDF 链接）。'
+          : '该教材暂无稳定直链全文格式，请前往官方出版页面在线免费阅读。',
+      },
+    });
+    if (results.length >= Math.max(1, limit)) break;
+  }
+  return results;
 }
 
 export async function searchPressbooks(query: SearchQuery, signal?: AbortSignal): Promise<BookRecord[]> {
   const q = query.query?.trim() ?? '';
   if (!q) return [];
   const limit = Math.max(1, query.limitPerSource ?? 20);
-  const url = `${PRESSBOOKS_API}?search=${encodeURIComponent(q)}`;
-  let data: unknown;
-  try {
-    data = await fetchJson<unknown>(url, { signal, timeoutMs: query.timeoutMs });
-  } catch (err) {
-    if (isAbort(err)) throw err;
-    throw new Error('Pressbooks 公开索引当前不可用');
-  }
-
-  const items = Array.isArray(data)
-    ? data
-    : (data as Record<string, any>)?.books ?? (data as Record<string, any>)?.data ?? (data as Record<string, any>)?.results ?? [];
-  if (!Array.isArray(items)) return [];
-  const books: BookRecord[] = [];
-
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const it = item as Record<string, any>;
-    const title = typeof it.title === 'string' ? it.title.trim() : typeof it.name === 'string' ? it.name.trim() : '';
-    if (!title) continue;
-    const officialUrl = (typeof it.url === 'string' && it.url) || (typeof it.link === 'string' ? it.link : '');
-    const coverUrl =
-      typeof it.cover === 'string' && it.cover.startsWith('https://')
-        ? it.cover
-        : typeof it.image === 'string' && it.image.startsWith('https://')
-          ? it.image
-          : undefined;
-    const subjects: string[] = Array.isArray(it.subjects)
-      ? it.subjects.map((s: any) => (typeof s === 'string' ? s : typeof s?.name === 'string' ? s.name : '')).filter(Boolean)
-      : [];
-    const sourceId = String(it.id ?? it.slug ?? officialUrl ?? title);
-    const id = `pressbooks:${sourceId}`;
-
-    books.push({
-      id,
-      source: 'pressbooks',
-      sourceId,
-      title,
-      authors: pressbooksAuthors(it.authors),
-      language: mapLang(it.language) ?? 'en',
-      description: stripTags(it.description ?? it.summary) || undefined,
-      subjects: subjects.length > 0 ? subjects : undefined,
-      coverUrl,
-      coverAccent: pickCoverAccent(id),
-      formats: { html: officialUrl },
-      copyright: {
-        tier: 'open_access',
-        readableInApp: false,
-        licenseName: typeof it.license === 'string' && it.license ? it.license : 'Open License',
-        label: '开放教材',
-        attributionUrl: officialUrl,
-        notice: 'Pressbooks 开放出版教材，前往官方页面阅读。',
-      },
-    });
-    if (books.length >= limit) break;
-  }
-  return books;
+  const data = await loadPressbooksOpds(signal, query.timeoutMs);
+  return parsePressbooksOpds(data, q, limit);
 }
 
 /* ------------------------------------------------------------------ */
@@ -469,12 +511,12 @@ export function parseGoogleBooksResponse(data: unknown, limit = 20): BookRecord[
       subjects: Array.isArray(vi.categories) ? vi.categories.filter((c: any) => typeof c === 'string') : undefined,
       coverUrl,
       coverAccent: pickCoverAccent(id),
-      formats: { html: link },
+      formats: {},
       copyright: {
         tier: isPublicDomain ? 'public_domain' : 'open_access',
         readableInApp: false,
         licenseName: isPublicDomain ? 'Public Domain' : 'Google Books Free View',
-        label: isPublicDomain ? '公版全文' : '开放获取',
+        label: isPublicDomain ? '公版全文' : '官网阅览',
         attributionUrl: link,
         notice: 'Google Books 免费完整视图，前往官方页面阅读。',
       },

@@ -5,21 +5,59 @@ import { searchOpenLibrary } from './openLibrary';
 import { searchInternetArchive } from './internetArchive';
 import { searchArxiv } from './arxiv';
 import { searchWikisource } from './wikisource';
-
-import { searchFeedbooks, searchLibraryOfCongress, searchManyBooks, searchStandardEbooks } from './classicProviders';
+import { searchLibraryOfCongress, searchStandardEbooks } from './classicProviders';
 import { searchCtext, searchShuge } from './chineseProviders';
 import { searchDoab, searchGoogleBooks, searchOapen, searchOpenStax, searchOpenTextbookLibrary, searchPressbooks } from './academicProviders';
 import { searchOpdsFeed } from './opdsProvider';
+import { searchDaizhige } from './daizhigeProvider';
+import { searchChinesePoetry } from './poetryProvider';
+import { searchFreeProgrammingBooks } from './freeProgBooksProvider';
 
 type BuiltIn = Exclude<BookSource, 'local' | 'opds'>;
 const providers: Record<BuiltIn, (query: SearchQuery, signal: AbortSignal) => Promise<BookRecord[]>> = {
-  standard_ebooks: searchStandardEbooks, manybooks: searchManyBooks, feedbooks: searchFeedbooks,
-  loc: searchLibraryOfCongress, shuge: searchShuge, ctext: searchCtext, openstax: searchOpenStax,
-  open_textbook_library: searchOpenTextbookLibrary, doab: searchDoab, oapen: searchOapen,
-  pressbooks: searchPressbooks, google_books: searchGoogleBooks,
-  gutenberg: searchGutenberg, open_library: searchOpenLibrary, internet_archive: searchInternetArchive,
-  arxiv: searchArxiv, wikisource: searchWikisource,
+  standard_ebooks: searchStandardEbooks,
+  loc: searchLibraryOfCongress,
+  shuge: searchShuge,
+  ctext: searchCtext,
+  openstax: searchOpenStax,
+  open_textbook_library: searchOpenTextbookLibrary,
+  doab: searchDoab,
+  oapen: searchOapen,
+  pressbooks: searchPressbooks,
+  google_books: searchGoogleBooks,
+  gutenberg: searchGutenberg,
+  open_library: searchOpenLibrary,
+  internet_archive: searchInternetArchive,
+  arxiv: searchArxiv,
+  wikisource: searchWikisource,
+  daizhige: searchDaizhige,
+  chinese_poetry: searchChinesePoetry,
+  free_programming_books: searchFreeProgrammingBooks,
 };
+
+// 快源保持 3.5-4 秒严格截断，慢源（LOC / 书格 / OTL / Pressbooks / CText / 自定义 OPDS）单独放宽超时。
+export const SOURCE_TIMEOUT_MS: Record<Exclude<BookSource, 'local'>, number> = {
+  gutenberg: 4000,
+  open_library: 4000,
+  internet_archive: 4000,
+  wikisource: 4000,
+  arxiv: 4000,
+  openstax: 4000,
+  standard_ebooks: 8000,
+  google_books: 4500,
+  doab: 4500,
+  oapen: 4500,
+  shuge: 9000,
+  ctext: 10000,
+  open_textbook_library: 10000,
+  pressbooks: 10000,
+  loc: 11000,
+  daizhige: 12000,
+  chinese_poetry: 10000,
+  free_programming_books: 10000,
+  opds: 10000,
+};
+
 const active = new Map<string, AbortController>();
 const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const readable = (b: BookRecord) => b.copyright.readableInApp && ['public_domain', 'open_access'].includes(b.copyright.tier);
@@ -79,8 +117,10 @@ async function timedSearch(run: (signal: AbortSignal) => Promise<BookRecord[]>, 
   });
   try {
     signal.throwIfAborted();
-    // 即使某个适配器没有响应取消信号，也不会拖住整轮搜索。
-    return await Promise.race([run(signal), aborted]);
+    // 给底层 Promise 挂上静默 catch，避免超时先返回后延迟 reject 触发 unhandledRejection。
+    const work = run(signal);
+    work.catch(() => {});
+    return await Promise.race([work, aborted]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', onAbort!);
@@ -98,11 +138,17 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
   const key = JSON.stringify([
     query.query.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' '), [...selected].sort(),
     query.language ?? 'all', !!query.freeFullTextOnly, feeds.map(f => f.url).sort(), limit,
-    query.googleBooksApiKey, query.timeoutMs ?? 3500,
+    query.googleBooksApiKey, query.timeoutMs ?? 'per-source',
   ]);
-  const jobs: Array<{ source: BookSource; run: (signal: AbortSignal) => Promise<BookRecord[]> }> = [
-    ...selected.map(source => ({ source, run: (signal: AbortSignal) => providers[source](query, signal) })),
-    ...feeds.map(feed => ({ source: 'opds' as const, run: (signal: AbortSignal) => searchOpdsFeed(feed, query, signal) })),
+  const jobs: Array<{ source: Exclude<BookSource, 'local'>; timeoutMs: number; run: (signal: AbortSignal) => Promise<BookRecord[]> }> = [
+    ...selected.map(source => {
+      const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS[source];
+      return { source, timeoutMs, run: (signal: AbortSignal) => providers[source]({ ...query, timeoutMs }, signal) };
+    }),
+    ...feeds.map(feed => {
+      const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS.opds;
+      return { source: 'opds' as const, timeoutMs, run: (signal: AbortSignal) => searchOpdsFeed(feed, { ...query, timeoutMs }, signal) };
+    }),
   ];
   const all: BookRecord[] = [];
   const chunks: Chunk[] = [];
@@ -126,14 +172,14 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
         return;
       }
     }
-    await Promise.all(jobs.map(async ({ source, run }) => {
+    await Promise.all(jobs.map(async ({ source, timeoutMs, run }) => {
       const start = Date.now();
       let items: BookRecord[] = [];
       let error: string | undefined;
       try {
-        const books = await timedSearch(run, controller.signal, query.timeoutMs ?? 3500);
+        const books = await timedSearch(run, controller.signal, timeoutMs);
         items = books.filter(b => matches(b, query)).slice(0, limit);
-      } catch (err) { error = String(err); }
+      } catch (err) { error = err instanceof Error ? err.message : String(err); }
       emit({ source, items,
         status: { source, state: error ? 'error' : 'done', count: items.length, latencyMs: Date.now() - start, error },
       });

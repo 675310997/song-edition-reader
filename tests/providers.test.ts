@@ -1,21 +1,62 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { parseGutenbergOpds } from '../src/main/providers/gutenberg';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseGutenbergOpds, parseGutendexJson, searchGutenberg } from '../src/main/providers/gutenberg';
 import { mapOpenLibraryDoc } from '../src/main/providers/openLibrary';
 import { searchInternetArchive, resolveArchiveDownload } from '../src/main/providers/internetArchive';
-import { cleanWikisourceHtml } from '../src/main/providers/wikisource';
+import { cleanWikisourceHtml, searchWikisource, fetchWikisourceChapters } from '../src/main/providers/wikisource';
 import { parseArxivAtomXml } from '../src/main/providers/arxiv';
 import { parseOpds12Xml, parseOpds20Json } from '../src/main/providers/opdsProvider';
-import { parseStandardEbooksHtml, parseLocResponse } from '../src/main/providers/classicProviders';
-import { parseShugePosts, filterCtextTitles } from '../src/main/providers/chineseProviders';
+import { parseStandardEbooksHtml, searchStandardEbooks, parseLocResponse } from '../src/main/providers/classicProviders';
+import { parseShugePosts, filterCtextTitles, normalizeChineseQuery, toSimplifiedChinese } from '../src/main/providers/chineseProviders';
 import {
   parseOpenStaxResponse,
   parseOpenTextbookLibraryResponse,
+  searchOpenTextbookLibrary,
+  searchOpenStax,
+  searchPressbooks,
+  parsePressbooksOpds,
   parseGoogleBooksResponse,
+  OPENSTAX_URL,
+  clearOpenStaxCache,
+  clearPressbooksCache,
 } from '../src/main/providers/academicProviders';
-import { dedupeAndRankBooks } from '../src/main/providers/registry';
+import { dedupeAndRankBooks, SOURCE_TIMEOUT_MS } from '../src/main/providers/registry';
+import {
+  buildDaizhigeCatalog,
+  filterDaizhigeCatalog,
+  searchDaizhige,
+  fetchDaizhigeMarkdown,
+  cleanDaizhigeMarkdown,
+  clearDaizhigeCache,
+} from '../src/main/providers/daizhigeProvider';
+import {
+  parsePoetryEntries,
+  buildPoetryChapters,
+  searchChinesePoetry,
+  fetchPoetryChapters,
+  clearChinesePoetryCache,
+} from '../src/main/providers/poetryProvider';
+import {
+  parseFreeProgrammingBooksMarkdown,
+  filterFreeProgrammingBooks,
+  searchFreeProgrammingBooks,
+  clearFreeProgrammingBooksCache,
+} from '../src/main/providers/freeProgBooksProvider';
+import { checkSourceHealth } from '../src/main/providers/healthCheck';
+import { loadBookContent } from '../src/main/content/bookLoader';
+import { parseHtmlToChapters, parseStandardEbooksSinglePage, parseMarkdownToChapters, detectStartChapterIndex } from '../src/main/content/htmlTextParser';
+import { SOURCE_META, ONLINE_SEARCH_SOURCES } from '../src/shared/constants';
+import { IPC_CHANNELS } from '../src/shared/ipc';
 import type { BookRecord } from '../src/shared/types';
 
 afterEach(() => {
+  clearDaizhigeCache();
+  clearChinesePoetryCache();
+  clearFreeProgrammingBooksCache();
+  clearOpenStaxCache();
+  clearPressbooksCache();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -595,7 +636,7 @@ describe('Classic, Chinese & Academic open source parsers', () => {
     expect(loc[0].publishYear).toBe(1854);
   });
 
-  it('parseShugePosts attaches readableInApp only for direct shuge.org PDFs and filterCtextTitles ranks matches', () => {
+  it('parseShugePosts attaches readableInApp only for direct shuge.org PDFs and filterCtextTitles supports Simplified/Traditional matching with readableInApp=false', () => {
     const shuge = parseShugePosts([
       {
         id: 101,
@@ -608,24 +649,39 @@ describe('Classic, Chinese & Academic open source parsers', () => {
         id: 102,
         title: { rendered: '世說新語' },
         link: 'https://new.shuge.org/view/shishuo/',
-        content: { rendered: '<p>影像预览页</p>' },
+        content: { rendered: '<p><a href="https://s.shuge.org/xyz">短链下载</a></p>' },
       },
     ]);
     expect(shuge).toHaveLength(2);
     expect(shuge[0].copyright.readableInApp).toBe(true);
     expect(shuge[0].formats.pdf).toBe('https://files.shuge.org/dao.pdf');
     expect(shuge[1].copyright.readableInApp).toBe(false);
+    expect(shuge[1].formats).toEqual({});
+    expect(shuge[1].copyright.attributionUrl).toBe('https://new.shuge.org/view/shishuo/');
 
-    const ctext = filterCtextTitles(
-      { books: [{ title: '論語注疏', urn: 'ctp:lunyu-zs' }, { title: '論語', urn: 'ctp:analects' }] },
-      '論語',
-    );
-    expect(ctext.map(b => b.title)).toEqual(['論語', '論語注疏']);
-    expect(ctext[0].ctextUrn).toBe('ctp:analects');
-    expect(ctext[0].copyright.readableInApp).toBe(true);
+    expect(normalizeChineseQuery('红楼梦')).toBe(normalizeChineseQuery('紅樓夢'));
+    expect(normalizeChineseQuery('道德经')).toBe(normalizeChineseQuery('道德經'));
+    expect(normalizeChineseQuery('论语')).toBe(normalizeChineseQuery('論語'));
+
+    const ctextCatalog = {
+      books: [
+        { title: '論語注疏', urn: 'ctp:lunyu-zs' },
+        { title: '論語', urn: 'ctp:analects' },
+        { title: '紅樓夢', urn: 'ctp:hongloumeng' },
+        { title: '道德經', urn: 'ctp:dao-de-jing' },
+      ],
+    };
+    const ctextLunyu = filterCtextTitles(ctextCatalog, '论语');
+    expect(ctextLunyu.map(b => b.title)).toEqual(['論語', '論語注疏']);
+    expect(ctextLunyu[0].ctextUrn).toBe('ctp:analects');
+    expect(ctextLunyu[0].copyright.readableInApp).toBe(false);
+    expect(ctextLunyu[0].copyright.attributionUrl).toBe('https://ctext.org/analects');
+
+    expect(filterCtextTitles(ctextCatalog, '红楼梦').map(b => b.title)).toEqual(['紅樓夢']);
+    expect(filterCtextTitles(ctextCatalog, '道德经').map(b => b.title)).toEqual(['道德經']);
   });
 
-  it('parseOpenStaxResponse, parseOpenTextbookLibraryResponse, and parseGoogleBooksResponse filter cleanly', () => {
+  it('parseOpenStaxResponse, OTL (?q=), Pressbooks OPDS 2.0, Google Books, and per-source timeouts work cleanly', async () => {
     const openstax = parseOpenStaxResponse(
       { items: [{ title: 'Calculus Volume 1', slug: 'calculus-volume-1', book_subjects: [{ subject_name: 'Math' }] }] },
       'calculus',
@@ -634,17 +690,54 @@ describe('Classic, Chinese & Academic open source parsers', () => {
     expect(openstax[0].id).toBe('openstax:calculus-volume-1');
 
     const otl = parseOpenTextbookLibraryResponse({
-      data: [{
-        id: 55,
-        title: 'Linear Algebra',
-        contributors: [{ first_name: 'Jim', last_name: 'Hefferon' }],
-        formats: [{ url: 'https://open.umn.edu/files/la.pdf' }],
-        copyright_year: 2020,
-      }],
+      data: [
+        {
+          id: 55,
+          title: 'Linear Algebra',
+          contributors: [{ first_name: 'Jim', last_name: 'Hefferon' }],
+          formats: [{ url: 'https://open.umn.edu/files/la.pdf' }],
+          copyright_year: 2020,
+        },
+        {
+          id: 56,
+          title: 'Biology Web Only',
+          url: 'https://open.umn.edu/opentextbooks/textbooks/56',
+          formats: [{ url: 'https://example.edu/biology-web' }],
+        },
+      ],
     });
-    expect(otl).toHaveLength(1);
+    expect(otl).toHaveLength(2);
     expect(otl[0].copyright.readableInApp).toBe(true);
     expect(otl[0].formats.pdf).toBe('https://open.umn.edu/files/la.pdf');
+    expect(otl[1].copyright.readableInApp).toBe(false);
+    expect(otl[1].formats).toEqual({});
+
+    const fetchMock = stubFetchJson({ data: [] });
+    await searchOpenTextbookLibrary({ query: 'biology' });
+    expect(String(fetchMock.mock.calls[0][0])).toContain('?q=biology');
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain('?term=');
+
+    const pb = parsePressbooksOpds(
+      {
+        publications: [
+          {
+            metadata: { title: 'Poetry is Everywhere', identifier: 'pb-1', author: { name: 'Jane Poet' }, language: 'en' },
+            links: [
+              { rel: 'http://opds-spec.org/acquisition', type: 'application/epub+zip', href: 'https://example.pressbooks.pub/open/download?type=epub' },
+            ],
+          },
+          {
+            metadata: { title: 'Organic Chemistry', identifier: 'pb-2', language: 'en' },
+            links: [],
+          },
+        ],
+      },
+      'poetry',
+    );
+    expect(pb).toHaveLength(1);
+    expect(pb[0].source).toBe('pressbooks');
+    expect(pb[0].copyright.readableInApp).toBe(true);
+    expect(pb[0].formats.epub).toBe('https://example.pressbooks.pub/open/download?type=epub');
 
     const gbooks = parseGoogleBooksResponse({
       items: [
@@ -655,5 +748,685 @@ describe('Classic, Chinese & Academic open source parsers', () => {
     expect(gbooks).toHaveLength(1);
     expect(gbooks[0].id).toBe('google_books:pd1');
     expect(gbooks[0].copyright.tier).toBe('public_domain');
+
+    expect(SOURCE_TIMEOUT_MS.gutenberg).toBeLessThanOrEqual(4000);
+    expect(SOURCE_TIMEOUT_MS.shuge).toBeGreaterThanOrEqual(9000);
+    expect(SOURCE_TIMEOUT_MS.loc).toBeGreaterThanOrEqual(10000);
+    expect(SOURCE_TIMEOUT_MS.open_textbook_library).toBeGreaterThanOrEqual(9000);
+    expect(SOURCE_TIMEOUT_MS.pressbooks).toBeGreaterThanOrEqual(9000);
+    expect(SOURCE_TIMEOUT_MS.opds).toBeGreaterThanOrEqual(9000);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Golden Book Sources Upgrade tests                                    */
+/* ------------------------------------------------------------------ */
+
+function httpTextResponse(body: string, status = 200, contentType = 'text/plain'): Response {
+  return new Response(body, { status, headers: { 'Content-Type': contentType } });
+}
+
+describe('Gutenberg OPDS primary + Gutendex fallback', () => {
+  it('parseGutendexJson produces identical canonical gutenberg.org BookRecords and skips copyrighted/duplicate items', () => {
+    const data = {
+      count: 3,
+      results: [
+        {
+          id: 1342,
+          title: 'Pride and Prejudice',
+          authors: [{ name: 'Austen, Jane' }],
+          languages: ['en'],
+          copyright: false,
+          download_count: 12345,
+          subjects: ['Fiction'],
+        },
+        {
+          id: 99999,
+          title: 'Still Copyrighted',
+          authors: [{ name: 'Modern, Author' }],
+          languages: ['en'],
+          copyright: true,
+        },
+        {
+          id: '1342',
+          title: 'Duplicate ID',
+          authors: [{ name: 'Austen, Jane' }],
+          languages: ['en'],
+        },
+      ],
+    };
+    const books = parseGutendexJson(data);
+    expect(books).toHaveLength(1);
+    const [b] = books;
+    expect(b.id).toBe('gutenberg:1342');
+    expect(b.source).toBe('gutenberg');
+    expect(b.authors).toEqual(['Jane Austen']);
+    expect(b.language).toBe('en');
+    expect(b.downloads).toBe(12345);
+    expect(b.formats).toEqual({
+      epub: 'https://www.gutenberg.org/cache/epub/1342/pg1342.epub',
+      html: 'https://www.gutenberg.org/cache/epub/1342/pg1342-images.html',
+      txt: 'https://www.gutenberg.org/cache/epub/1342/pg1342.txt',
+    });
+    expect(b.copyright.readableInApp).toBe(true);
+    expect(b.copyright.tier).toBe('public_domain');
+    expect(b.copyright.label).toBe('公版全文');
+    expect(b.copyright.attributionUrl).toBe('https://www.gutenberg.org/ebooks/1342');
+
+    expect(parseGutendexJson(data, { language: 'fr' })).toHaveLength(0);
+    expect(parseGutendexJson({ results: [{ id: 84, title: 'Frankenstein', authors: [{ name: 'Shelley, Mary' }], languages: ['en'] }] }, { limitPerSource: 1 })).toHaveLength(1);
+  });
+
+  it('uses official Gutenberg OPDS search first without calling Gutendex', async () => {
+    const opds = `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
+      <id>https://www.gutenberg.org/ebooks/1342.opds</id><title>Pride and Prejudice</title><content type="text">Jane Austen</content>
+      </entry></feed>`;
+    const fetchMock = vi.fn(async (_url: unknown) => httpTextResponse(opds, 200, 'application/atom+xml'));
+    vi.stubGlobal('fetch', fetchMock);
+    const books = await searchGutenberg({ query: 'pride primary opds check', timeoutMs: 5000 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain('https://www.gutenberg.org/ebooks/search.opds/?query=');
+    expect(books).toHaveLength(1);
+    expect(books[0].id).toBe('gutenberg:1342');
+  });
+
+  it('falls back to Gutendex when OPDS returns non-2xx, network error, or non-feed content', async () => {
+    const gutendexPayload = {
+      count: 1,
+      results: [{ id: 1342, title: 'Pride and Prejudice', authors: [{ name: 'Austen, Jane' }], languages: ['en'], copyright: false }],
+    };
+    for (const opdsBehavior of [
+      () => httpTextResponse('Bad Gateway', 502),
+      () => Promise.reject(new TypeError('network socket closed')),
+      () => httpTextResponse('<html><body>Rate limit page</body></html>', 200),
+    ]) {
+      const urls: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+        const u = String(input);
+        urls.push(u);
+        if (u.includes('gutendex.com')) return httpTextResponse(JSON.stringify(gutendexPayload), 200, 'application/json');
+        return opdsBehavior();
+      }));
+      const books = await searchGutenberg({ query: 'gutendex fallback case', timeoutMs: 5000 });
+      expect(urls.some(u => u.includes('gutenberg.org/ebooks/search.opds/'))).toBe(true);
+      expect(urls.some(u => u.includes('gutendex.com/books/?search='))).toBe(true);
+      expect(books).toHaveLength(1);
+      expect(books[0].formats.epub).toBe('https://www.gutenberg.org/cache/epub/1342/pg1342.epub');
+      expect(books[0].copyright.readableInApp).toBe(true);
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Standard Ebooks single-page HTML full text & clean chapter splitting', () => {
+  it('attaches official /text/single-page as formats.html with 精排全文 and readableInApp', async () => {
+    const html = `<ul><li typeof="schema:Book" about="/ebooks/henry-david-thoreau/walden">
+      <p><a href="/ebooks/henry-david-thoreau/walden"><span property="schema:name">Walden</span></a></p>
+      <p class="author"><a href="/ebooks/henry-david-thoreau"><span property="schema:name">Henry David Thoreau</span></a></p>
+      <img src="/images/covers/walden.jpg" />
+    </li></ul>`;
+    const parsed = parseStandardEbooksHtml(html);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].formats.html).toBe('https://standardebooks.org/ebooks/henry-david-thoreau/walden/text/single-page');
+    expect(parsed[0].copyright.attributionUrl).toBe('https://standardebooks.org/ebooks/henry-david-thoreau/walden');
+    expect(parsed[0].copyright.readableInApp).toBe(true);
+    expect(parsed[0].copyright.label).toBe('精排全文');
+
+    const fetchMock = vi.fn(async (_url: unknown) => httpTextResponse(html, 200, 'application/xhtml+xml'));
+    vi.stubGlobal('fetch', fetchMock);
+    const searched = await searchStandardEbooks({ query: 'walden onsite search test' });
+    expect(String(fetchMock.mock.calls[0][0])).toContain('https://standardebooks.org/ebooks?query=walden%20onsite%20search%20test');
+    expect(searched[0].formats.html).toContain('/text/single-page');
+  });
+
+  it('never treats 401 (OPDS/paywall auth) as empty results', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => httpTextResponse('Unauthorized', 401)));
+    await expect(searchStandardEbooks({ query: 'walden auth check' })).rejects.toThrow(/401/);
+  });
+
+  it('strips SE chrome (#titlepage, #toc, #imprint, #colophon, #uncopyright, nav/header) and splits bodymatter chapters cleanly', () => {
+    const prose1 = Array.from({ length: 60 }, (_, i) => `simple living sentence ${i}`).join(' ');
+    const prose2 = Array.from({ length: 60 }, (_, i) => `woods and pond sentence ${i}`).join(' ');
+    const raw = `<html><head><style>section { color: red; }</style></head>
+      <body epub:type="bodymatter">
+      <header><nav><ul><li><a href="/">Standard Ebooks</a></li><li><a href="/ebooks/x">Back to ebook</a></li></ul></nav></header>
+      <main>
+        <section id="titlepage" epub:type="frontmatter titlepage"><h1>Walden</h1><p>By <b>Henry David Thoreau</b>.</p></section>
+        <nav id="toc" epub:type="toc"><h2 id="toc-title">Table of Contents</h2><ul><li>Economy</li><li>Conclusion</li></ul></nav>
+        <section id="imprint" epub:type="frontmatter imprint"><h2>Imprint</h2><p>This ebook was produced by volunteers.</p></section>
+        <section id="chapter-1" epub:type="bodymatter chapter"><header role="presentation"><p>Ornamental SVG divider</p></header><h2>Economy</h2><p>${prose1}</p></section>
+        <section id="chapter-2" epub:type="bodymatter chapter z3998:non-fiction"><h2>Where I Lived, and What I Lived For</h2><p>${prose2}</p></section>
+        <section id="colophon" epub:type="backmatter colophon"><header><h2>Colophon</h2></header><p>Standard Ebooks colophon logo text</p></section>
+        <section id="uncopyright" epub:type="backmatter copyright-page"><p>Uncopyright dedication text</p></section>
+      </main></body></html>`;
+
+    const chapters = parseHtmlToChapters(raw, 'Walden');
+    expect(chapters.map(c => c.title)).toEqual(['Economy', 'Where I Lived, and What I Lived For']);
+    const allText = chapters.map(c => c.plainText).join('\n');
+    for (const junk of ['Table of Contents', 'Imprint', 'produced by volunteers', 'Colophon', 'colophon logo', 'Uncopyright', 'By Henry David Thoreau', 'Ornamental SVG', 'Standard Ebooks']) {
+      expect(allText).not.toContain(junk);
+    }
+    expect(chapters[0].plainText).toContain('simple living sentence 0');
+    expect(chapters[1].plainText).toContain('woods and pond sentence 59');
+    expect(chapters[0].wordCount).toBeGreaterThan(50);
+    expect(detectStartChapterIndex(chapters, 'Walden')).toBe(0);
+
+    const direct = parseStandardEbooksSinglePage(raw, 'Walden');
+    expect(direct.map(c => c.title)).toEqual(['Economy', 'Where I Lived, and What I Lived For']);
+  });
+});
+
+describe('Wikisource variant=zh-hans and Simplified display', () => {
+  it('appends variant=zh-hans to search, prefixsearch and parse URLs and shows Simplified titles/snippets/text', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      urls.push(u);
+      if (u.includes('list=search')) {
+        return httpTextResponse(JSON.stringify({
+          query: { search: [{ ns: 0, title: '論語', snippet: '<span class="searchmatch">論語</span> 為政學而' }] },
+        }), 200, 'application/json');
+      }
+      if (u.includes('list=prefixsearch')) {
+        return httpTextResponse(JSON.stringify({
+          query: { prefixsearch: [
+            { ns: 0, title: '論語/學而第一' },
+            { ns: 0, title: '論語/為政第二' },
+          ] },
+        }), 200, 'application/json');
+      }
+      if (u.includes('action=parse')) {
+        const page = decodeURIComponent(u.split('page=')[1].split('&')[0]);
+        return httpTextResponse(JSON.stringify({
+          parse: {
+            title: page,
+            displaytitle: `<span lang="zh-Hans"><span class="mw-page-title-main">${toSimplifiedChinese(page)}</span></span>`,
+            text: { '*': `<div class="mw-parser-output"><p>子曰：“${page.includes('為政') ? '为政以德，譬如北辰' : '学而时习之，不亦说乎'}。”</p></div>` },
+          },
+        }), 200, 'application/json');
+      }
+      throw new Error('unexpected URL ' + u);
+    }));
+
+    const books = await searchWikisource({ query: '論語', language: 'zh' });
+    expect(books).toHaveLength(1);
+    expect(books[0].title).toBe('论语');
+    expect(books[0].description).toContain('论语');
+    expect(books[0].description).toContain('为政学而');
+    expect(books[0].description).not.toContain('論語');
+    expect(books[0].wikisourceTitle).toBe('論語');
+    expect(books[0].copyright.readableInApp).toBe(true);
+
+    const chapters = await fetchWikisourceChapters(books[0]);
+    expect(chapters.map(c => c.title)).toEqual(['学而第一', '为政第二']);
+    expect(chapters.map(c => c.plainText).join('')).toContain('为政以德');
+    expect(urls.length).toBeGreaterThanOrEqual(4);
+    for (const u of urls) {
+      expect(u).toContain('zh.wikisource.org');
+      expect(u).toContain('variant=zh-hans');
+    }
+    expect(urls.some(u => u.includes('action=query'))).toBe(true);
+    expect(urls.some(u => u.includes('action=parse'))).toBe(true);
+  });
+
+  it('does not add variant=zh-hans for non-Chinese languages and toSimplifiedChinese handles more chars cleanly', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      urls.push(String(input));
+      return httpTextResponse(JSON.stringify({ query: { search: [{ ns: 0, title: 'Hamlet', snippet: 'Shakespeare' }] } }), 200, 'application/json');
+    }));
+    await searchWikisource({ query: 'Hamlet', language: 'en' });
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).not.toContain('variant=zh-hans');
+    expect(toSimplifiedChinese('論語 四庫全書 為政 顔氏 鄉關')).toBe('论语 四库全书 为政 颜氏 乡关');
+  });
+});
+
+describe('OpenStax book_state=live, OTL direct formats, and Pressbooks EPUB-only', () => {
+  it('searchOpenStax requests book_state=live and links to official webview_rex_link without PDF downloads', async () => {
+    expect(OPENSTAX_URL).toBe('https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&book_state=live&fields=title,slug,book_subjects,webview_rex_link,cover_url&limit=150');
+    const fetchMock = vi.fn(async (_url: unknown) => httpTextResponse(JSON.stringify({
+      items: [{
+        title: 'Calculus Volume 1',
+        meta: { slug: 'calculus-volume-1' },
+        book_subjects: [{ subject_name: 'Math' }],
+        webview_rex_link: 'https://openstax.org/books/calculus-volume-1/pages/1-introduction',
+      }],
+    }), 200, 'application/json'));
+    vi.stubGlobal('fetch', fetchMock);
+    const books = await searchOpenStax({ query: 'calculus' });
+    expect(String(fetchMock.mock.calls[0][0])).toContain('book_state=live');
+    expect(books).toHaveLength(1);
+    expect(books[0].sourceId).toBe('calculus-volume-1');
+    expect(books[0].copyright.readableInApp).toBe(false);
+    expect(books[0].copyright.attributionUrl).toBe('https://openstax.org/books/calculus-volume-1/pages/1-introduction');
+    expect(books[0].formats.pdf).toBeUndefined();
+  });
+
+  it('Pressbooks OPDS 2.0 keeps EPUB/HTML/TXT and strips 500-prone PDF links, linking to official web pages', () => {
+    const pb = parsePressbooksOpds({
+      publications: [
+        {
+          metadata: { title: 'Fluid Mechanics EPUB', identifier: 'urn:pb:1', language: 'en' },
+          links: [
+            { rel: 'self', type: 'text/html', href: 'https://open.oregonstate.education/fluid/' },
+            { rel: 'http://opds-spec.org/acquisition', type: 'application/epub+zip', href: 'https://open.oregonstate.education/fluid/open/download?type=epub' },
+            { rel: 'http://opds-spec.org/acquisition', type: 'application/pdf', href: 'https://open.oregonstate.education/fluid/open/download?type=pdf' },
+          ],
+        },
+        {
+          metadata: { title: 'Fluid Mechanics PDF Only', identifier: 'urn:pb:2', language: 'en' },
+          links: [
+            { rel: 'self', type: 'text/html', href: 'https://example.pressbooks.pub/pdfonly/' },
+            { rel: 'http://opds-spec.org/acquisition', type: 'application/pdf', href: 'https://example.pressbooks.pub/pdfonly/open/download?type=pdf' },
+          ],
+        },
+      ],
+    }, 'fluid');
+    expect(pb).toHaveLength(2);
+    expect(pb[0].formats.epub).toContain('type=epub');
+    expect(pb[0].formats.pdf).toBeUndefined();
+    expect('pdf' in pb[0].formats).toBe(false);
+    expect(pb[0].copyright.readableInApp).toBe(true);
+    expect(pb[0].copyright.attributionUrl).toBe('https://open.oregonstate.education/fluid/');
+
+    expect(pb[1].formats.pdf).toBeUndefined();
+    expect(pb[1].formats.epub).toBeUndefined();
+    expect(pb[1].copyright.readableInApp).toBe(false);
+    expect(pb[1].copyright.attributionUrl).toBe('https://example.pressbooks.pub/pdfonly/');
+  });
+
+  it('searchPressbooks uses https://pressbooks.directory/opds and caches merged pages for 30 minutes', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      urls.push(u);
+      return httpTextResponse(JSON.stringify({
+        metadata: { title: 'Pressbooks' },
+        publications: [{
+          metadata: { title: 'Poetry is Everywhere ' + u, identifier: 'urn:pb:' + (u.includes('page=') ? u.split('page=')[1] : '1'), language: 'en' },
+          links: [
+            { rel: 'self', type: 'text/html', href: 'https://pb.example/book/' },
+            { rel: 'http://opds-spec.org/acquisition', type: 'application/epub+zip', href: 'https://pb.example/book.epub' },
+          ],
+        }],
+      }), 200, 'application/json');
+    }));
+    const first = await searchPressbooks({ query: 'poetry is everywhere' });
+    expect(urls.some(u => u === 'https://pressbooks.directory/opds')).toBe(true);
+    expect(first.length).toBeGreaterThan(0);
+    expect(first.every(b => b.copyright.readableInApp && b.formats.epub && !b.formats.pdf)).toBe(true);
+    const countAfterFirst = urls.length;
+    await searchPressbooks({ query: 'poetry' });
+    expect(urls.length).toBe(countAfterFirst); // served from memory cache
+  });
+});
+
+describe('Daizhige catalog search, mirror fallback, and bookLoader integration', () => {
+  const tree = {
+    truncated: false,
+    tree: [
+      { path: 'README.md', type: 'blob' },
+      { path: '现代作品/现代小说.md', type: 'blob' },
+      { path: '儒藏/四书/中庸.md', type: 'blob' },
+      { path: '儒藏/四书/論語.md', type: 'blob' },
+      { path: '子藏/道家/道德經.md', type: 'blob' },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        path: `集藏/小说/某小说/第${String(i + 1).padStart(3, '0')}回.md`,
+        type: 'blob',
+      })),
+    ],
+  };
+
+  it('builds classical-only catalog, groups chapter-split books, and matches Simplified & Traditional queries', () => {
+    const catalog = buildDaizhigeCatalog(tree);
+    expect(catalog.some(i => i.title === 'README')).toBe(false);
+    expect(catalog.some(i => i.title === '现代小说')).toBe(false);
+    const grouped = catalog.find(i => i.key === '集藏/小说/某小说');
+    expect(grouped?.paths).toHaveLength(8);
+    const groupedBook = filterDaizhigeCatalog(catalog, '某小说')[0];
+    expect(groupedBook.formats.md).toContain('raw.githubusercontent.com/daizhige-org/daizhigev20/data/');
+    expect(groupedBook.copyright.readableInApp).toBe(true);
+    expect(groupedBook.copyright.tier).toBe('public_domain');
+
+    const zy = filterDaizhigeCatalog(catalog, '中庸')[0];
+    expect(zy.title).toBe('中庸');
+    expect(zy.id).toBe('daizhige:儒藏/四书/中庸.md');
+    expect(zy.formats.md).toContain('raw.githubusercontent.com/daizhige-org/daizhigev20/data/');
+    expect(zy.copyright.label).toBe('公版全文');
+
+    expect(filterDaizhigeCatalog(catalog, '論語')[0].title).toBe('論語');
+    expect(filterDaizhigeCatalog(catalog, '论语')[0].title).toBe('論語');
+    expect(filterDaizhigeCatalog(catalog, '道德經')[0].title).toBe('道德經');
+    expect(filterDaizhigeCatalog(catalog, '道德经')[0].title).toBe('道德經');
+  });
+
+  it('cleans YAML frontmatter + TOC and promotes chapter titles for clean Markdown chapters', () => {
+    const md = [
+      '---', 'title:', '  zh-hans: 论语', 'authors:', '  - name: 孔丘', '---',
+      '论语', '',
+      '　　学而第一  ', '　　为政第二  ', '　　八佾第三  ', '　　里仁第四  ', '',
+      '　　学而第一', '',
+      '　　子曰：“学而时习之，不亦说乎？”  ', '',
+      '　　为政第二  ', '　　子曰：“为政以德，譬如北辰。”  ',
+    ].join('\n');
+    const clean = cleanDaizhigeMarkdown(md, '论语');
+    expect(clean).not.toContain('zh-hans');
+    expect(clean).not.toContain('孔丘');
+    const chapters = parseMarkdownToChapters(clean, '论语');
+    expect(chapters.map(c => c.title)).toEqual(['学而第一', '为政第二']);
+    expect(chapters[0].plainText).toContain('学而时习之');
+    expect(chapters[1].plainText).toContain('为政以德');
+  });
+
+  it('fetchDaizhigeMarkdown falls back from raw.githubusercontent.com to jsDelivr mirror', async () => {
+    const urls: string[] = [];
+    const md = '---\ntitle:\n  zh-hans: 中庸\n---\n\n中庸\n\n　　天命之谓性，率性之谓道，修道之谓教。';
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      urls.push(u);
+      if (u.includes('raw.githubusercontent.com')) return httpTextResponse('Forbidden', 403);
+      if (u.includes('cdn.jsdelivr.net')) return httpTextResponse(md, 200);
+      throw new Error('unexpected host');
+    }));
+    const book = filterDaizhigeCatalog(buildDaizhigeCatalog(tree), '中庸')[0];
+    const result = await fetchDaizhigeMarkdown(book);
+    expect(urls.some(u => u.includes('raw.githubusercontent.com'))).toBe(true);
+    expect(urls.some(u => u.includes('cdn.jsdelivr.net/gh/daizhige-org/daizhigev20@data/'))).toBe(true);
+    expect(result).toContain('天命之谓性');
+    expect(result).not.toContain('zh-hans');
+  });
+
+  it('searchDaizhige and loadBookContent parse 中庸 cleanly and use the temp cache', async () => {
+    const md = '---\ntitle:\n  zh-hans: 中庸\n---\n\n中庸\n\n' +
+      '　　天命之谓性，率性之谓道，修道之谓教。'.repeat(40) + '\n\n' +
+      '　　君子中庸，小人反中庸。'.repeat(40);
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      if (u.includes('api.github.com/repos/daizhige-org/daizhigev20/git/trees/')) {
+        return httpTextResponse(JSON.stringify(tree), 200, 'application/json');
+      }
+      if (u.includes('daizhige') || u.includes('%E4%B8%AD%E5%BA%B8')) {
+        return httpTextResponse(md, 200);
+      }
+      throw new Error('unexpected request ' + u);
+    }));
+
+    const found = await searchDaizhige({ query: '中庸' });
+    expect(found.length).toBeGreaterThan(0);
+    expect(found[0].title).toBe('中庸');
+    expect(found[0].formats.md).toBeTruthy();
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'folio-dzg-test-'));
+    try {
+      const first = await loadBookContent(found[0], tmpDir, undefined, {
+        cacheSettings: { ttlDays: 7, maxSizeMb: 300, memoryOnly: false },
+      });
+      expect(first.source).toBe('daizhige');
+      expect(first.format).toBe('chapters');
+      expect(first.chapters.length).toBeGreaterThan(0);
+      expect(first.chapters[0].plainText).toContain('天命之谓性');
+      expect(first.chapters.map(c => c.plainText).join('')).not.toContain('zh-hans');
+      expect(first.fromCache).toBe(false);
+
+      const second = await loadBookContent(found[0], tmpDir, undefined, {
+        cacheSettings: { ttlDays: 7, maxSizeMb: 300, memoryOnly: false },
+      });
+      expect(second.fromCache).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Chinese Poetry catalog, S/T poet/line search, and semantic chapter builder', () => {
+  const fixtures: Record<string, unknown> = {
+    '全唐诗/唐诗三百首.json': [
+      { title: '靜夜思', author: '李白', paragraphs: ['床前明月光，疑是地上霜。', '舉頭望明月，低頭思故鄉。'] },
+      { title: '望廬山瀑布', author: '李白', paragraphs: ['日照香爐生紫煙，遙看瀑布掛前川。'] },
+      { title: '春望', author: '杜甫', paragraphs: ['國破山河在，城春草木深。'] },
+    ],
+    '宋词/宋词三百首.json': [
+      { author: '苏轼', rhythmic: '水調歌頭', paragraphs: ['明月幾時有，把酒問青天。'] },
+      { author: '李清照', rhythmic: '如夢令', paragraphs: ['常記溪亭日暮，沉醉不知歸路。'] },
+    ],
+    '诗经/shijing.json': [
+      { title: '关雎', chapter: '国风', section: '周南', content: ['关关雎鸠，在河之洲。', '窈窕淑女，君子好逑。'] },
+      { title: '葛覃', chapter: '国风', section: '周南', content: ['葛之覃兮，施于中谷。'] },
+    ],
+    '楚辞/chuci.json': [{ title: '离骚', section: '离骚', author: '屈原', content: ['路漫漫其修远兮，吾将上下而求索。'] }],
+    '曹操诗集/caocao.json': [{ title: '短歌行', paragraphs: ['对酒当歌，人生几何？'] }],
+    '纳兰性德/纳兰性德诗集.json': [{ title: '长相思', para: ['山一程，水一程。'], author: '纳兰性德' }],
+    '水墨唐诗/shuimotangshi.json': [{ title: '山居秋暝', paragraphs: ['空山新雨后，天气晚来秋。'], author: '王维' }],
+    '五代诗词/nantang/poetrys.json': [{ rhythmic: '虞美人', paragraphs: ['春花秋月何时了，往事知多少。'], author: '李煜' }],
+  };
+
+  function stubPoetryFetch() {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      urls.push(u);
+      const decoded = decodeURIComponent(u);
+      for (const [p, data] of Object.entries(fixtures)) {
+        if (decoded.endsWith(p)) {
+          return httpTextResponse(JSON.stringify(data), 200, 'application/json');
+        }
+      }
+      return httpTextResponse('[]', 200, 'application/json');
+    }));
+    return urls;
+  }
+
+  it('normalizes diverse JSON schemas and builds semantic <section>/<h3>/<p> chapters', () => {
+    const song = parsePoetryEntries(fixtures['宋词/宋词三百首.json']);
+    expect(song.length).toBe(2);
+    const songChapters = buildPoetryChapters(song, { id: 'chinese_poetry:song-300', title: '宋词三百首' });
+    expect(songChapters.length).toBe(1);
+    expect(songChapters[0].html).toContain('<section><h3>水調歌頭</h3>');
+    expect(songChapters[0].html).toContain('<p>明月幾時有，把酒問青天。</p>');
+    expect(songChapters[0].html).not.toContain('undefined');
+
+    const shijing = parsePoetryEntries(fixtures['诗经/shijing.json']);
+    const sjChapters = buildPoetryChapters(shijing, { id: 'chinese_poetry:shijing', title: '诗经' });
+    expect(sjChapters).toHaveLength(1);
+    expect(sjChapters[0].title).toBe('国风 · 周南');
+    expect(sjChapters[0].html).toContain('<h3>关雎</h3>');
+    expect(sjChapters[0].plainText).toContain('关关雎鸠');
+    expect(sjChapters[0].wordCount).toBeGreaterThan(0);
+
+    const singleObj = parsePoetryEntries({ chapter: '中庸', paragraphs: ['天命之谓性，率性之谓道。', '率性之谓道。'] });
+    expect(singleObj).toHaveLength(1);
+    const singleCh = buildPoetryChapters(singleObj, { id: 'b1', title: '中庸' });
+    expect(singleCh[0].title).toBe('中庸');
+    expect(singleCh[0].html).toContain('<section><p>天命之谓性，率性之谓道。</p>');
+
+    const escaped = buildPoetryChapters([{ title: '<b>x</b>', author: 'a&b', lines: ['<script>bad()</script>'] }], { id: 't', title: 't' });
+    expect(escaped[0].html).not.toContain('<script>');
+    expect(escaped[0].html).toContain('&lt;b&gt;x&lt;/b&gt;');
+  });
+
+  it('searches by collection (唐诗 / 唐詩), poet (李白 / 杜甫 / 苏轼), and poem line in Simplified & Traditional', async () => {
+    stubPoetryFetch();
+
+    const tang = await searchChinesePoetry({ query: '唐诗' });
+    expect(tang[0].title).toBe('唐诗三百首');
+    expect(tang[0].source).toBe('chinese_poetry');
+    expect(tang[0].copyright.readableInApp).toBe(true);
+
+    const tangTrad = await searchChinesePoetry({ query: '唐詩' });
+    expect(tangTrad.some(b => b.title === '唐诗三百首')).toBe(true);
+
+    const libai = await searchChinesePoetry({ query: '李白' });
+    const poetCard = libai.find(b => b.sourceId.startsWith('poet:'));
+    expect(poetCard).toBeTruthy();
+    expect(poetCard!.authors).toContain('李白');
+    expect(poetCard!.copyright.readableInApp).toBe(true);
+    expect(libai.some(b => b.title === '唐诗三百首')).toBe(true);
+
+    const libaiChapters = await fetchPoetryChapters(poetCard!);
+    expect(libaiChapters.length).toBeGreaterThan(0);
+    const poetText = libaiChapters.map(c => c.plainText).join('\n');
+    expect(poetText).toContain('床前明月光');
+    expect(poetText).not.toContain('國破山河在');
+    expect(libaiChapters[0].html).toContain('<section>');
+    expect(libaiChapters[0].html).toContain('<h3>');
+
+    const byLineSimp = await searchChinesePoetry({ query: '明月几时有' });
+    expect(byLineSimp.some(b => b.title === '宋词三百首')).toBe(true);
+    const byLineTrad = await searchChinesePoetry({ query: '關關雎鳩' });
+    expect(byLineTrad.some(b => b.title === '诗经')).toBe(true);
+
+    const suShi = await searchChinesePoetry({ query: '蘇軾' });
+    expect(suShi.some(b => b.authors.includes('苏轼'))).toBe(true);
+
+    const tangBook = tang.find(b => b.sourceId === 'tang-300')!;
+    const tangChapters = await fetchPoetryChapters(tangBook);
+    expect(tangChapters.map(c => c.plainText).join('')).toContain('床前明月光');
+  });
+});
+
+describe('Free Programming Books Markdown parser & search', () => {
+  const zhMd = [
+    '# 免费的编程中文书籍索引', '', '## 目录', '* [Python](#python)', '* [Rust](#rust)', '',
+    '## Python', '- [Python 入门指南](https://example.com/python-intro) - 张三', '- [A Byte of Python 中文版](https://example.com/byte-zh)',
+    '- [![](badge.svg)](https://example.com/badge)',
+    '', '## Rust', '* [Rust 程序设计语言](https://example.com/rust-book) - Rust 社区',
+  ].join('\n');
+
+  const enMd = [
+    '## BY PROGRAMMING LANGUAGE', '### Python', '* [Automate the Boring Stuff](https://automatetheboringstuff.com) - Al Sweigart (HTML, PDF)',
+    '### Rust', '* [Easy Rust](https://dhghomon.github.io/easy_rust/) - David McLeod (HTML)',
+    '### Index', '* [Python](#python)',
+  ].join('\n');
+
+  it('parses headings and [Title](url) entries, skipping TOC anchor links and badges', () => {
+    const books = parseFreeProgrammingBooksMarkdown(zhMd, { language: 'zh' });
+    expect(books).toHaveLength(3);
+    const py = books.find(b => b.title === 'Python 入门指南')!;
+    expect(py.source).toBe('free_programming_books');
+    expect(py.authors).toEqual(['张三']);
+    expect(py.subjects).toEqual(['Python']);
+    expect(py.formats).toEqual({});
+    expect(py.copyright).toMatchObject({
+      tier: 'open_access',
+      readableInApp: false,
+      label: '开源书目',
+      attributionUrl: 'https://example.com/python-intro',
+    });
+
+    const en = parseFreeProgrammingBooksMarkdown(enMd, { language: 'en' });
+    expect(en).toHaveLength(2);
+    expect(en[0].subjects).toEqual(['Python']);
+  });
+
+  it('searches by keyword/language with 30-minute in-memory cache and mirror fallback', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      urls.push(u);
+      if (u.includes('justjavac/free-programming-books-zh_CN') && u.includes('raw.githubusercontent.com')) {
+        return httpTextResponse('Not Found', 404); // force mirror fallback for zh_CN raw
+      }
+      if (u.includes('justjavac/free-programming-books-zh_CN')) {
+        return httpTextResponse(zhMd, 200, 'text/markdown');
+      }
+      if (u.includes('free-programming-books-langs.md')) {
+        return httpTextResponse(enMd, 200, 'text/markdown');
+      }
+      return httpTextResponse(enMd, 200, 'text/markdown');
+    }));
+
+    const py = await searchFreeProgrammingBooks({ query: 'Python' });
+    expect(py.length).toBeGreaterThan(0);
+    expect(py.every(b => b.copyright.label === '开源书目' && !b.copyright.readableInApp)).toBe(true);
+    const rust = await searchFreeProgrammingBooks({ query: 'Rust' });
+    expect(rust.some(b => b.title.includes('Rust'))).toBe(true);
+
+    const callsAfterLoad = urls.length;
+    expect(urls.some(u => u.includes('cdn.jsdelivr.net') && u.includes('justjavac'))).toBe(true);
+    await searchFreeProgrammingBooks({ query: '算法' });
+    expect(urls.length).toBe(callsAfterLoad); // 30 min cache hit
+
+    expect(filterFreeProgrammingBooks(py, '不存在的书名xyz')).toEqual([]);
+  });
+});
+
+describe('Source health check engine', () => {
+  it('is wired into IPC channels, SOURCE_META, and ONLINE_SEARCH_SOURCES consistently', () => {
+    expect(IPC_CHANNELS.SOURCES_HEALTH_CHECK).toBeTruthy();
+    for (const s of ['daizhige', 'chinese_poetry', 'free_programming_books'] as const) {
+      expect(ONLINE_SEARCH_SOURCES).toContain(s);
+      expect(SOURCE_META[s]).toBeTruthy();
+      expect(SOURCE_TIMEOUT_MS[s]).toBeGreaterThan(0);
+    }
+    expect(SOURCE_META.daizhige.category).toBe('chinese');
+    expect(SOURCE_META.chinese_poetry.category).toBe('chinese');
+    expect(SOURCE_META.free_programming_books.category).toBe('academic');
+    expect(SOURCE_META.standard_ebooks).toBeTruthy();
+    expect(SOURCE_META.pressbooks).toBeTruthy();
+    expect(SOURCE_TIMEOUT_MS.loc).toBe(11000);
+  });
+
+  it('marks a 2xx probe taking >4500ms as slow with exact latencyMs', async () => {
+    const t0 = 1_000_000;
+    vi.spyOn(Date, 'now').mockReturnValueOnce(t0).mockReturnValue(t0 + 5000);
+    vi.stubGlobal('fetch', vi.fn(async () => httpTextResponse('{"items":[]}', 200, 'application/json')));
+    const results = await checkSourceHealth({ sources: ['openstax'] });
+    expect(results).toHaveLength(1);
+    expect(results[0].state).toBe('slow');
+    expect(results[0].latencyMs).toBe(5000);
+    expect(results[0].label).toBe(SOURCE_META.openstax.nameZh);
+    expect(results[0].message).toContain('4.5');
+  });
+
+  it('returns ok, limited (401/403/429), and error states with valid latencyMs and Chinese messages, never throwing', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input);
+      if (u.includes('doabooks.org')) return httpTextResponse('Forbidden', 403);
+      if (u.includes('googleapis.com')) return httpTextResponse('Too Many', 429);
+      if (u.includes('standardebooks.org')) return httpTextResponse('Unauthorized', 401);
+      if (u.includes('pressbooks.directory')) throw new TypeError('socket hang up');
+      return httpTextResponse('ok', 200);
+    }));
+
+    const results = await checkSourceHealth({
+      sources: ['gutenberg', 'doab', 'google_books', 'standard_ebooks', 'pressbooks', 'local'],
+    });
+    const bySource = (s: string) => results.find(r => r.source === s)!;
+    expect(bySource('gutenberg').state).toBe('ok');
+    expect(bySource('doab').state).toBe('limited');
+    expect(bySource('doab').message).toContain('403');
+    expect(bySource('google_books').state).toBe('limited');
+    expect(bySource('google_books').message).toContain('API Key');
+    expect(bySource('standard_ebooks').state).toBe('limited');
+    expect(bySource('pressbooks').state).toBe('error');
+
+    for (const r of results) {
+      expect(Number.isFinite(r.latencyMs)).toBe(true);
+      expect(r.latencyMs).toBeGreaterThanOrEqual(0);
+      expect(r.message.length).toBeGreaterThan(0);
+      expect(Number.isNaN(Date.parse(r.checkedAt))).toBe(false);
+    }
+    expect(bySource('local').state).toBe('ok');
+  });
+
+  it('probes enabled custom OPDS feeds and disabled feeds are skipped', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      urls.push(String(input));
+      return httpTextResponse('{}', 200, 'application/json');
+    }));
+    const results = await checkSourceHealth({
+      sources: [],
+      customOpdsFeeds: [
+        { id: 'f1', name: '自建书源 A', url: 'https://feeds.example.com/opds', enabled: true },
+        { id: 'f2', name: '已关闭书源', url: 'https://disabled.example.com/opds', enabled: false },
+      ],
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0].label).toBe('自建书源 A');
+    expect(results[0].source).toBe('opds');
+    expect(results[0].state).toBe('ok');
+    expect(urls).toEqual(['https://feeds.example.com/opds']);
   });
 });

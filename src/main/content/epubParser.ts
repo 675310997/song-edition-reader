@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import type { ChapterContent } from '../../shared/types';
@@ -9,18 +8,56 @@ import {
 
 const parser = new XMLParser({ ignoreAttributes: false, removeNSPrefix: true, parseTagValue: false });
 const array = <T>(v: T | T[] | undefined): T[] => v == null ? [] : Array.isArray(v) ? v : [v];
+
+function posixDirname(filePath: string): string {
+  const idx = filePath.lastIndexOf('/');
+  return idx <= 0 ? '' : filePath.slice(0, idx);
+}
+
+function posixExtname(filePath: string): string {
+  const slash = filePath.lastIndexOf('/');
+  const dot = filePath.lastIndexOf('.');
+  return dot > slash + 1 ? filePath.slice(dot) : '';
+}
+
+function normalizePosixJoin(baseDir: string, rel: string): string {
+  const parts = (baseDir ? baseDir + '/' + rel : rel).split('/');
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!out.length || out[out.length - 1] === '..') out.push('..');
+      else out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join('/');
+}
+
 function resolveRef(base: string, ref: string): string {
   try {
     const name = decodeURIComponent(ref.split(/[?#]/)[0]);
     if (!name || /[:\\\0]/.test(name) || name.startsWith('/')) return '';
-    const path = posix.join(posix.dirname(base), name);
-    return path === '..' || path.startsWith('../') ? '' : path;
+    const resolved = normalizePosixJoin(posixDirname(base), name);
+    return !resolved || resolved === '..' || resolved.startsWith('../') ? '' : resolved;
   } catch { return ''; }
 }
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
 interface Item { '@_id': string; '@_href': string; '@_properties'?: string; '@_media-type'?: string }
 interface Point { content?: { '@_src': string }; navLabel?: { text: string }; navPoint?: Point[] }
 
-export async function parseEpubBuffer(buffer: Buffer | Uint8Array): Promise<ChapterContent[]> {
+export async function parseEpubBuffer(buffer: ArrayBuffer | Uint8Array): Promise<ChapterContent[]> {
   const zip = await JSZip.loadAsync(buffer);
   function file(path: string) {
     const entry = path && zip.file(path);
@@ -73,13 +110,13 @@ export async function parseEpubBuffer(buffer: Buffer | Uint8Array): Promise<Chap
       offset = m.index! + m[0].length;
       const imgPath = resolveRef(path, m[1]);
       const image = file(imgPath);
-      const type = posix.extname(imgPath).slice(1).toLowerCase().replace(/^jpg$/, 'jpeg');
+      const type = posixExtname(imgPath).slice(1).toLowerCase().replace(/^jpg$/, 'jpeg');
       if (!image || !/^(png|jpeg|gif|webp|avif)$/.test(type)) continue;
       const max = 2 * 1024 * 1024;
       const info = image as typeof image & { _data?: { uncompressedSize?: number } };
       if ((info._data?.uncompressedSize ?? 0) > max) continue;
-      const bytes = await image.async('nodebuffer');
-      if (bytes.length <= max) html += '<img src="data:image/' + type + ';base64,' + bytes.toString('base64') + '">';
+      const bytes = await image.async('uint8array');
+      if (bytes.byteLength <= max) html += '<img src="data:image/' + type + ';base64,' + uint8ToBase64(bytes) + '">';
     }
     html = sanitizeBookHtml(html + raw.slice(offset));
     const title = titles.get(path) || htmlToPlainText(html.match(/<h[1-4]>([\s\S]*?)<\/h[1-4]>/i)?.[1] ?? '') ||

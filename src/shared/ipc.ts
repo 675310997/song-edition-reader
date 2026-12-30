@@ -2,6 +2,7 @@ import type {
   BookAnnotation,
   BookLoadProgressEvent,
   BookRecord,
+  BookSource,
   CacheStats,
   CuratedCatalogResponse,
   LibraryEntry,
@@ -12,6 +13,7 @@ import type {
   ReadingStats,
   SearchQuery,
   SearchStreamEvent,
+  SourceHealthResult,
 } from './types';
 
 export const IPC_CHANNELS = {
@@ -26,6 +28,7 @@ export const IPC_CHANNELS = {
   CACHE_CLEAR: 'folio:cache:clear',
   CACHE_CLEANUP: 'folio:cache:cleanup',
   OPDS_TEST: 'folio:opds:test',
+  SOURCES_HEALTH_CHECK: 'folio:sources:healthCheck',
   LIBRARY_LIST: 'folio:library:list',
   LIBRARY_ADD: 'folio:library:add',
   LIBRARY_REMOVE: 'folio:library:remove',
@@ -75,6 +78,7 @@ export interface FolioApi {
   cacheClear(): Promise<CacheStats>;
   cacheRunCleanup(): Promise<CacheStats>;
   opdsTestFeed(url: string): Promise<OpdsTestResult>;
+  checkSourceHealth?(sources?: BookSource[]): Promise<SourceHealthResult[]>;
   libraryList(): Promise<LibraryEntry[]>;
   libraryAdd(book: BookRecord, downloadNow?: boolean): Promise<LibraryEntry>;
   libraryRemove(bookId: string): Promise<void>;

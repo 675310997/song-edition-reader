@@ -1,4 +1,5 @@
 import type { ChapterContent } from '../../shared/types';
+import { normalizeChineseQuery } from '../providers/chineseProviders';
 
 const entities: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', mdash: '—', ndash: '–',
@@ -141,12 +142,11 @@ const frontMatter = /^(?:cover|title\s*page|frontispiece|half[- ]?title|preface|
 const frontMatterPhrase = /^(?:the tragedy of|(?:the )?project gutenberg|(?:table of )?contents|list of illustrations|dramatis person(?:æ|ae)|preface|colophon|copyright|title page|cover|transcriber['’]s note)(?=$|[\s\p{P}\p{S}])/iu;
 
 export function detectStartChapterIndex(chapters: ChapterContent[], bookTitle?: string): number {
-  const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu, '');
-  const normBook = normalize(bookTitle ?? '');
+  const normBook = normalizeChineseQuery(bookTitle ?? '');
   for (const [i, chapter] of chapters.entries()) {
     const title = chapter.title.trim().replace(/\s+/g, ' ');
     if (frontMatter.test(title) || frontMatterPhrase.test(title) || boilerplate.test(title)) continue;
-    if (normBook && normalize(title) === normBook) continue;
+    if (normBook && normalizeChineseQuery(title) === normBook) continue;
     const words = proseWords(chapter.html);
     if (words >= 40 || (words >= 30 && firstChapter.test(title))) return i;
   }
@@ -154,7 +154,147 @@ export function detectStartChapterIndex(chapters: ChapterContent[], bookTitle?: 
 }
 
 const heading = /^(?:(?:chapter|act)\s+(?:[ivxlcdm\d]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|第[一二三四五六七八九十百千万零〇两0-9]+[章回卷节篇])/i;
+
+function readHtmlAttr(tag: string, name: string): string {
+  const m = new RegExp('\\b' + name + '\\s*=\\s*(?:"([^"]*)"|\\x27([^\\x27]*)\\x27|([^\\s>]+))', 'i').exec(tag);
+  return decode(m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+}
+
+/** Balanced top-level <section> extractor (nested sections stay inside their parent's inner HTML). */
+function topLevelSections(html: string): Array<{ attrs: string; inner: string }> {
+  const tagRe = /<\/?section\b[^>]*>/gi;
+  const out: Array<{ attrs: string; inner: string }> = [];
+  let depth = 0;
+  let attrs = '';
+  let startInner = 0;
+  for (const m of html.matchAll(tagRe)) {
+    const raw = m[0];
+    const pos = m.index ?? 0;
+    if (/^<\s*\//.test(raw)) {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) out.push({ attrs, inner: html.slice(startInner, pos) });
+      }
+    } else if (!/\/\s*>$/.test(raw)) {
+      if (depth === 0) {
+        attrs = raw;
+        startInner = pos + raw.length;
+      }
+      depth += 1;
+    }
+  }
+  return out;
+}
+
+function stripBalancedTags(html: string, tag: string): string {
+  const re = new RegExp(`<\\/?${tag}\\b[^>]*>`, 'gi');
+  let out = '';
+  let cursor = 0;
+  let depth = 0;
+  let blockStart = 0;
+  for (const m of html.matchAll(re)) {
+    const raw = m[0];
+    const pos = m.index ?? 0;
+    if (!/^<\s*\//.test(raw) && !/\/\s*>$/.test(raw)) {
+      if (depth === 0) blockStart = pos;
+      depth += 1;
+    } else if (/^<\s*\//.test(raw) && depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        out += html.slice(cursor, blockStart);
+        cursor = pos + raw.length;
+      }
+    }
+  }
+  return out + html.slice(cursor);
+}
+
+export function isStandardEbooksSinglePage(rawHtml: string): boolean {
+  return (
+    /<section\b[^>]*\bepub:type\s*=\s*["'][^"']*\bbodymatter\b/i.test(rawHtml) ||
+    (/<section\b[^>]*\bid\s*=\s*["']chapter-/i.test(rawHtml) && /standardebooks|id=["']colophon["']|epub:type\s*=\s*["'][^"']*bodymatter/i.test(rawHtml))
+  );
+}
+
+/**
+ * Standard Ebooks `/text/single-page` cleanup:
+ * Drops site header/nav/footer and #titlepage / #toc / #imprint / #colophon / #uncopyright back/front matter,
+ * keeps semantic bodymatter <section> chapters, and strips ornamental SVGs while preserving clean prose.
+ */
+export function parseStandardEbooksSinglePage(rawHtml: string, fallbackTitle = '正文'): ChapterContent[] {
+  const stripped = String(rawHtml ?? '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(head|style|script|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main\s*>/i.exec(stripped);
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(stripped);
+  const scope = mainMatch ? mainMatch[1] : bodyMatch ? bodyMatch[1] : stripped;
+
+  const excludedRe = /(?:^|[\s_-])(titlepage|halftitlepage|imprint|toc|colophon|uncopyright|copyright-page|landmarks|cover)(?:$|[\s_-])/i;
+  const isExcluded = (attrs: string) => {
+    const id = readHtmlAttr(attrs, 'id');
+    const type = readHtmlAttr(attrs, 'epub:type').toLowerCase();
+    if (id && excludedRe.test(id)) return true;
+    if (/\bcolophon\b|\bimprint\b|\bcopyright-page\b|\btoc\b|\btitlepage\b|\blandmarks\b/.test(type)) return true;
+    return false;
+  };
+
+  const sections = topLevelSections(scope);
+  let chosen = sections.filter((s) => {
+    if (isExcluded(s.attrs)) return false;
+    const type = readHtmlAttr(s.attrs, 'epub:type').toLowerCase();
+    const id = readHtmlAttr(s.attrs, 'id');
+    if (/\bbodymatter\b/.test(type)) return true;
+    if (/^chapter[-_]/i.test(id)) return true;
+    return false;
+  });
+  if (!chosen.length) {
+    chosen = sections.filter((s) => {
+      if (isExcluded(s.attrs)) return false;
+      const type = readHtmlAttr(s.attrs, 'epub:type').toLowerCase();
+      if (/\bbackmatter\b|\bfrontmatter\b/.test(type)) return false;
+      return htmlToPlainText(s.inner).length >= 200;
+    });
+  }
+
+  const cleanInner = (inner: string) => {
+    let s = inner;
+    s = stripBalancedTags(s, 'nav');
+    s = stripBalancedTags(s, 'footer');
+    s = s.replace(/<header\b[^>]*\brole\s*=\s*["']presentation["'][^>]*>[\s\S]*?<\/header\s*>/gi, '');
+    s = s.replace(/<header\b[^>]*>[\s\S]*?<\/header\s*>/gi, (block) => (/<h[1-3]\b/i.test(block) ? block.replace(/<\/?header\b[^>]*>/gi, '') : ''));
+    s = s.replace(/<img\b[^>]*>/gi, '');
+    return s;
+  };
+
+  const draft: Array<{ title: string; html: string }> = [];
+  for (const section of chosen) {
+    const cleaned = cleanInner(section.inner);
+    const headingMatch = /<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/i.exec(cleaned);
+    const headingTitle = headingMatch ? htmlToPlainText(headingMatch[2]).trim() : '';
+    const id = readHtmlAttr(section.attrs, 'id').replace(/[-_]+/g, ' ').trim();
+    const title = headingTitle || (id && !/^\d+$/.test(id) ? id : `${fallbackTitle} · ${draft.length + 1}`);
+    const html = sanitizeBookHtml(cleaned);
+    if (htmlToPlainText(html).trim()) draft.push({ title, html });
+  }
+
+  if (draft.length) {
+    return draft.map(({ title, html }, index) => chapterFromHtml(title, html, index));
+  }
+
+  // Fallback: still strip site chrome + non-body sections rather than feeding raw chrome into the reader.
+  const looseClean = stripBalancedTags(stripBalancedTags(stripBalancedTags(scope, 'nav'), 'header'), 'footer')
+    .replace(/<section\b[^>]*\bid\s*=\s*["'](?:titlepage|toc|imprint|colophon|uncopyright)["'][^>]*>[\s\S]*?<\/section\s*>/gi, '');
+  return parseGenericHtmlToChapters(looseClean, fallbackTitle);
+}
+
 export function parseHtmlToChapters(rawHtml: string, fallbackTitle = '正文'): ChapterContent[] {
+  if (isStandardEbooksSinglePage(rawHtml)) {
+    return parseStandardEbooksSinglePage(rawHtml, fallbackTitle);
+  }
+  return parseGenericHtmlToChapters(rawHtml, fallbackTitle);
+}
+
+function parseGenericHtmlToChapters(rawHtml: string, fallbackTitle = '正文'): ChapterContent[] {
   const clean = sanitizeBookHtml(rawHtml);
   const sections = splitHtmlSectionByChapterHeadings(clean, fallbackTitle);
   if (sections.length > 1 || sections[0].title !== fallbackTitle) {

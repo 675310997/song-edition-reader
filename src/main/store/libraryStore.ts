@@ -66,11 +66,18 @@ export function createLibraryStore(userDataDir: string) {
   if (existsSync(file)) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+      const rawSettings = { ...(parsed.settings ?? {}) };
+      if (Array.isArray(rawSettings.enabledSources)) {
+        // 自动过滤已下线的旧版书源标识，保证旧配置文件平滑升级。
+        rawSettings.enabledSources = rawSettings.enabledSources.filter(
+          (s): s is (typeof ONLINE_SEARCH_SOURCES)[number] | 'opds' => s === 'opds' || ONLINE_SEARCH_SOURCES.includes(s),
+        );
+      }
       state = {
         library: Array.isArray(parsed.library) ? parsed.library : [],
         annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
         settings: mergeSettings(DEFAULT_READER_SETTINGS, Object.fromEntries(
-          Object.entries(parsed.settings ?? {}).filter(([k, v]) => validSetting(k, v)),
+          Object.entries(rawSettings).filter(([k, v]) => validSetting(k, v)),
         )),
         minutes: typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) ? parsed.minutes : 0,
         dates: Array.isArray(parsed.dates) ? parsed.dates : [],

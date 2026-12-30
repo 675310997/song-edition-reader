@@ -8,6 +8,8 @@ import { hashBookId } from '../store/libraryStore';
 import { fetchBuffer } from '../net/httpClient';
 import { resolveArchiveDownload } from '../providers/internetArchive';
 import { fetchWikisourceChapters } from '../providers/wikisource';
+import { fetchDaizhigeMarkdown } from '../providers/daizhigeProvider';
+import { fetchPoetryChapters } from '../providers/poetryProvider';
 import { parseEpubBuffer } from './epubParser';
 import { chapterFromHtml, detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
 
@@ -17,7 +19,7 @@ interface LoadOptions {
   onProgress?: (event: BookLoadProgressEvent) => void;
   cacheManager?: ReturnType<typeof createCacheManager>;
 }
-const memory = new Map<string, { content: LoadedBookContent; pdf?: Buffer }>();
+const memory = new Map<string, { content: LoadedBookContent; pdf?: Uint8Array }>();
 function memoryHit(key: string) {
   const hit = memory.get(key);
   if (hit) {
@@ -51,13 +53,18 @@ export async function readBookPdfBytes(bookId: string, booksDir: string): Promis
   const dir = inside(booksDir, hashBookId(bookId));
   return memoryHit(dir)?.pdf ?? checkedRead(booksDir, inside(dir, 'book.pdf'));
 }
-async function parse(bytes: Buffer, format: string, title: string) {
+const textDecoder = new TextDecoder();
+function isPdfBytes(bytes: Uint8Array): boolean {
+  const head = textDecoder.decode(bytes.subarray(0, 1024));
+  return head.includes('%PDF-');
+}
+async function parse(bytes: Uint8Array, format: string, title: string) {
   switch (format) {
     case 'epub': return parseEpubBuffer(bytes);
     case 'htm':
-    case 'html': return parseHtmlToChapters(bytes.toString(), title);
-    case 'md': return parseMarkdownToChapters(bytes.toString(), title);
-    case 'txt': return parsePlainTextToChapters(bytes.toString(), title);
+    case 'html': return parseHtmlToChapters(textDecoder.decode(bytes), title);
+    case 'md': return parseMarkdownToChapters(textDecoder.decode(bytes), title);
+    case 'txt': return parsePlainTextToChapters(textDecoder.decode(bytes), title);
     default: throw new Error('不支持的书籍格式');
   }
 }
@@ -116,16 +123,16 @@ export async function loadBookContent(
     }
 
     let chapters: ChapterContent[] = [];
-    let pdf: Buffer | undefined;
+    let pdf: Uint8Array | undefined;
     let parsing = false;
     function beginParsing() {
       if (!parsing) progress('parsing', '解析正文', 75);
       parsing = true;
     }
-    async function consume(bytes: Buffer, format: string) {
+    async function consume(bytes: Uint8Array, format: string) {
       beginParsing();
       if (format === 'pdf') {
-        if (!bytes.subarray(0, 1024).includes('%PDF-')) throw new Error('无效的 PDF 文件');
+        if (!isPdfBytes(bytes)) throw new Error('无效的 PDF 文件');
         pdf = bytes;
       } else chapters = await parse(bytes, format, book.title);
     }
@@ -142,6 +149,14 @@ export async function loadBookContent(
         const split = splitHtmlSectionByChapterHeadings(chapters[0].html, chapters[0].title);
         if (split.length > 1) chapters = split.map((c, i) => chapterFromHtml(c.title, c.html, i));
       }
+    } else if (book.source === 'daizhige') {
+      const markdown = await fetchDaizhigeMarkdown(book, signal);
+      beginParsing();
+      chapters = parseMarkdownToChapters(markdown, book.title);
+    } else if (book.source === 'chinese_poetry') {
+      const fetched = await fetchPoetryChapters(book, signal);
+      beginParsing();
+      chapters = fetched.map((c, i) => chapterFromHtml(c.title, sanitizeBookHtml(c.html), i));
     } else if (book.source === 'internet_archive' || book.source === 'open_library') {
       const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal, {
         verifiedPublicDomain: book.source === 'open_library' && book.copyright.tier === 'public_domain' && !!book.iaIdentifier,
@@ -150,7 +165,7 @@ export async function loadBookContent(
       await consume(await fetchBuffer(file.url, { signal }), file.format);
     } else {
       let lastError: unknown;
-      for (const fmt of ['epub', 'html', 'txt', 'pdf'] as const) {
+      for (const fmt of ['epub', 'html', 'txt', 'md', 'pdf'] as const) {
         const url = book.formats[fmt];
         if (!url) continue;
         try {

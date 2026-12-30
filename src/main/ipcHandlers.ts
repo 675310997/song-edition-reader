@@ -4,10 +4,11 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { IPC_CHANNELS as C, type SaveAnnotationInput } from '../shared/ipc';
 import { LANGUAGE_OPTIONS, ONLINE_SEARCH_SOURCES } from '../shared/constants';
-import type { BookRecord, ReaderSettings, ReadingProgress, SearchQuery } from '../shared/types';
+import type { BookRecord, BookSource, ReaderSettings, ReadingProgress, SearchQuery } from '../shared/types';
 import { createLibraryStore, hashBookId, validSetting } from './store/libraryStore';
 import { createCacheManager } from './store/cacheManager';
 import { testOpdsFeed } from './providers/opdsProvider';
+import { checkSourceHealth } from './providers/healthCheck';
 import { getCuratedCatalog } from './data/curatedCatalog';
 import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
 import { importLocalBookFile } from './content/localImporter';
@@ -56,7 +57,8 @@ export function registerIpcHandlers() {
   const store = createLibraryStore(userDataDir);
   const cacheManager = createCacheManager(booksDir);
   const startupSettings = store.getSettings().cache;
-  if (!startupSettings?.memoryOnly) void cacheManager.cleanup(startupSettings).catch(() => {});
+  // 即使处于仅内存模式，启动时仍应清理之前遗留在磁盘上的过期临时缓存。
+  void cacheManager.cleanup(startupSettings).catch(() => {});
   ipcMain.handle(C.CACHE_STATS, () => cacheManager.getStats(store.getSettings().cache));
   ipcMain.handle(C.CACHE_CLEANUP, () => cacheManager.cleanup(store.getSettings().cache));
   ipcMain.handle(C.CACHE_CLEAR, () => {
@@ -66,6 +68,15 @@ export function registerIpcHandlers() {
   ipcMain.handle(C.OPDS_TEST, (_, url) => {
     check(isAllowedExternalUrl(url));
     return testOpdsFeed(url);
+  });
+  ipcMain.handle(C.SOURCES_HEALTH_CHECK, (_, sources) => {
+    check(sources === undefined || validSetting('enabledSources', sources));
+    const settings = store.getSettings();
+    return checkSourceHealth({
+      sources: sources as BookSource[] | undefined,
+      customOpdsFeeds: settings.customOpdsFeeds,
+      googleBooksApiKey: settings.googleBooksApiKey,
+    });
   });
   const pending = new Map<string, NodeJS.Immediate>();
   function trustedBook(book: BookRecord) {

@@ -1,5 +1,6 @@
 import type { BookRecord, ChapterContent, SearchQuery } from '../../shared/types';
 import { pickCoverAccent } from '../../shared/constants';
+import { toSimplifiedChinese } from './chineseProviders';
 
 const USER_AGENT = 'LuminaFolio/1.0 (Global Free Legal Book Reader)';
 const TIMEOUT_MS = 12_000;
@@ -141,30 +142,35 @@ function wikiPageUrl(lang: string, title: string): string {
 }
 
 function toBookRecord(lang: WikisourceLang, hit: WikisourceSearchHit): BookRecord {
-  const title = hit.title;
-  const pageUrl = wikiPageUrl(lang, title);
-  const id = `wikisource:${lang}:${title}`;
+  const canonicalTitle = hit.title;
+  const displayTitle = lang === 'zh' ? toSimplifiedChinese(canonicalTitle) : canonicalTitle;
+  const pageUrl = wikiPageUrl(lang, canonicalTitle);
+  const id = `wikisource:${lang}:${canonicalTitle}`;
   return {
     id,
     source: 'wikisource',
-    sourceId: `${lang}:${title}`,
-    title,
+    sourceId: `${lang}:${canonicalTitle}`,
+    title: displayTitle,
     authors: [],
     language: lang,
-    description: hit.snippet ? stripHtml(hit.snippet) : undefined,
+    description: hit.snippet ? (lang === 'zh' ? toSimplifiedChinese(stripHtml(hit.snippet)) : stripHtml(hit.snippet)) : undefined,
     coverAccent: pickCoverAccent(id),
     formats: { wikisource: pageUrl },
-    wikisourceLang: lang,
-    wikisourceTitle: title,
+    // Keep canonical page title for prefix/parse API lookups (redirects/variants resolve server-side).
+    wikisourceTitle: canonicalTitle,
     copyright: {
       tier: 'public_domain',
       readableInApp: true,
       licenseName: 'Wikisource Free License / Public Domain',
-      label: 'Public Domain',
+      label: '公版全文',
       attributionUrl: pageUrl,
-      notice: 'Public-domain or freely licensed text from Wikisource.',
+      notice: '维基文库自由公版文献，可应用内阅读。',
     },
   };
+}
+
+function variantQueryParam(lang: string): string {
+  return lang === 'zh' ? '&variant=zh-hans' : '';
 }
 
 async function searchOneLang(
@@ -175,7 +181,7 @@ async function searchOneLang(
 ): Promise<BookRecord[]> {
   const url =
     `https://${lang}.wikisource.org/w/api.php?action=query&list=search` +
-    `&srsearch=${encodeURIComponent(q)}&srnamespace=0&srlimit=${limit}&format=json`;
+    `&srsearch=${encodeURIComponent(q)}&srnamespace=0&srlimit=${limit}&format=json${variantQueryParam(lang)}`;
   const data = await fetchWikisourceJson<{
     query?: { search?: WikisourceSearchHit[] };
     error?: { info?: string };
@@ -388,15 +394,21 @@ function resolveBookIdentity(book: BookRecord): { lang: WikisourceLang; title: s
   return { lang, title: book.title };
 }
 
-function isUsableSubpage(rootTitle: string, pageTitle: string): boolean {
-  if (!pageTitle.startsWith(`${rootTitle}/`)) return false;
+function isUsableSubpage(rootTitle: string, pageTitle: string, lang?: string): boolean {
+  const norm = (s: string) => (lang === 'zh' ? toSimplifiedChinese(s) : s);
+  const leaf = pageTitle.startsWith(`${rootTitle}/`)
+    ? pageTitle.slice(rootTitle.length + 1)
+    : norm(pageTitle).startsWith(`${norm(rootTitle)}/`)
+      ? pageTitle.slice(rootTitle.length + 1)
+      : '';
+  if (!norm(pageTitle).startsWith(`${norm(rootTitle)}/`)) return false;
   if (/^(作者|Author|Talk|討論|讨论|User|用戶|用户|Wikisource|Index|索引|Category|分類|分类)[:：]/i.test(pageTitle)) {
     return false;
   }
   if (pageTitle.includes('作者:') || pageTitle.includes('Author:')) return false;
-  const leaf = pageTitle.slice(rootTitle.length + 1).trim();
-  if (!leaf) return false;
-  if (/^(index|全覽|全览|目錄|目录|目录页|header|footer|notes?)$/i.test(leaf)) return false;
+  const cleanLeaf = toSimplifiedChinese(leaf).trim();
+  if (!cleanLeaf) return false;
+  if (/^(index|全覽|全览|目錄|目录|目录页|header|footer|notes?)$/i.test(cleanLeaf)) return false;
   return true;
 }
 
@@ -442,7 +454,7 @@ async function listSubpages(lang: string, title: string, signal?: AbortSignal): 
   for (let page = 0; page < 4; page += 1) {
     const url =
       `https://${lang}.wikisource.org/w/api.php?action=query&list=prefixsearch` +
-      `&pssearch=${encodeURIComponent(`${title}/`)}&pslimit=40&psoffset=${offset}&format=json`;
+      `&pssearch=${encodeURIComponent(`${title}/`)}&pslimit=40&psoffset=${offset}&format=json${variantQueryParam(lang)}`;
     const data = await fetchWikisourceJson<{
       continue?: { psoffset?: number };
       query?: { prefixsearch?: Array<{ title?: string; ns?: number }> };
@@ -450,7 +462,7 @@ async function listSubpages(lang: string, title: string, signal?: AbortSignal): 
     const batch = (data.query?.prefixsearch ?? [])
       .filter((item) => (item.ns ?? 0) === 0 && typeof item.title === 'string')
       .map((item) => item.title as string)
-      .filter((pageTitle) => isUsableSubpage(title, pageTitle));
+      .filter((pageTitle) => isUsableSubpage(title, pageTitle, lang));
     collected.push(...batch);
     const nextOffset = data.continue?.psoffset;
     if (typeof nextOffset !== 'number' || nextOffset <= offset) break;
@@ -468,7 +480,7 @@ async function parsePage(
 ): Promise<{ title: string; html: string }> {
   const url =
     `https://${lang}.wikisource.org/w/api.php?action=parse` +
-    `&page=${encodeURIComponent(pageTitle)}&prop=text|displaytitle&format=json`;
+    `&page=${encodeURIComponent(pageTitle)}&prop=text|displaytitle&format=json&redirects=1${variantQueryParam(lang)}`;
   const data = await fetchWikisourceJson<{
     parse?: { title?: string; displaytitle?: string; text?: { '*': string } | string };
     error?: { info?: string };
@@ -477,8 +489,9 @@ async function parsePage(
     throw new Error(data.error?.info || `Failed to parse Wikisource page: ${pageTitle}`);
   }
   const rawHtml = typeof data.parse.text === 'string' ? data.parse.text : data.parse.text?.['*'] ?? '';
-  const display = stripHtml(data.parse.displaytitle || data.parse.title || pageTitle);
-  return { title: display || pageTitle, html: rawHtml };
+  const rawDisplay = stripHtml(data.parse.displaytitle || data.parse.title || pageTitle);
+  const display = lang === 'zh' ? toSimplifiedChinese(rawDisplay) : rawDisplay;
+  return { title: display || (lang === 'zh' ? toSimplifiedChinese(pageTitle) : pageTitle), html: rawHtml };
 }
 
 function toChapter(bookId: string, index: number, title: string, rawHtml: string): ChapterContent {
@@ -528,9 +541,10 @@ export async function fetchWikisourceChapters(
     const parsed = await mapInBatches(subpages, 2, async (pageTitle, index) => {
       try {
         const page = await parsePage(lang, pageTitle, signal);
-        const chapterTitle = page.title.includes('/')
-          ? pageTitle.slice(title.length + 1) || page.title
+        const rawLeaf = page.title.includes('/')
+          ? page.title.slice(page.title.indexOf('/') + 1)
           : page.title;
+        const chapterTitle = lang === 'zh' ? toSimplifiedChinese(rawLeaf) : rawLeaf;
         return toChapter(book.id, index, chapterTitle, page.html);
       } catch {
         return null;
@@ -545,5 +559,6 @@ export async function fetchWikisourceChapters(
   }
 
   const root = await parsePage(lang, title, signal);
-  return [toChapter(book.id, 0, root.title || title, root.html)];
+  const rootTitle = root.title || (lang === 'zh' ? toSimplifiedChinese(title) : title);
+  return [toChapter(book.id, 0, rootTitle, root.html)];
 }

@@ -122,7 +122,10 @@ export function createCacheManager(booksDir: string) {
       evictedCount = books.length - bookCount;
       lastCleanupAt = new Date().toISOString();
     }
-    if ((!settings.memoryOnly || action === 'clear') && JSON.stringify(previous) !== JSON.stringify(index)) await save(index);
+    if ((!settings.memoryOnly || action === 'clear' || (action === 'cleanup' && evictedCount > 0)) &&
+      JSON.stringify(previous) !== JSON.stringify(index)) {
+      await save(index);
+    }
     return { totalBytes, bookCount, evictedCount, lastCleanupAt, memoryOnly: settings.memoryOnly };
   }
 

@@ -391,6 +391,15 @@ describe('detectStartChapterIndex', () => {
     expect(detectStartChapterIndex(chapters, 'Hamlet')).toBe(2);
   });
 
+  it('matches Simplified chapter title against Traditional bookTitle (variant=zh-hans)', () => {
+    const zhProse = '道可道，非常道，名可名，非常名。无名天地之始，有名万物之母。故常无欲，以观其妙；常有欲，以观其徼。此两者同出而异名。';
+    const chapters = [
+      chapter('道德经 (王弼本)', '<p>' + zhProse + '</p>', 0),
+      chapter('一章', '<p>' + zhProse + '</p>', 1),
+    ];
+    expect(detectStartChapterIndex(chapters, '道德經 (王弼本)')).toBe(1);
+  });
+
   it('falls back to 0 when no chapter qualifies', () => {
     expect(detectStartChapterIndex([chapter('Preface', '<p>Short.</p>', 0)])).toBe(0);
     expect(detectStartChapterIndex([])).toBe(0);

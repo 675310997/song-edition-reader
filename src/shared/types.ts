@@ -3,8 +3,6 @@ export type BookSourceCategory = 'classics' | 'chinese' | 'academic' | 'custom_o
 export type BookSource =
   | 'gutenberg'
   | 'standard_ebooks'
-  | 'manybooks'
-  | 'feedbooks'
   | 'loc'
   | 'wikisource'
   | 'ctext'
@@ -18,6 +16,9 @@ export type BookSource =
   | 'openstax'
   | 'pressbooks'
   | 'google_books'
+  | 'daizhige'
+  | 'chinese_poetry'
+  | 'free_programming_books'
   | 'opds'
   | 'local';
 
@@ -103,6 +104,17 @@ export interface OpdsTestResult {
   bookCount?: number;
   latencyMs: number;
   error?: string;
+}
+
+export type SourceHealthState = 'ok' | 'slow' | 'limited' | 'error';
+
+export interface SourceHealthResult {
+  source: BookSource | string;
+  label: string;
+  state: SourceHealthState;
+  latencyMs: number;
+  message: string;
+  checkedAt: string;
 }
 
 export type BookLoadStage = 'checking_cache' | 'downloading' | 'parsing' | 'ready' | 'error';
