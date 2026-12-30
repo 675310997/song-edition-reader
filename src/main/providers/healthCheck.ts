@@ -1,12 +1,14 @@
 import type {
   BookSource,
   CustomOpdsFeed,
+  CustomRuleSource,
   SourceHealthResult,
   SourceHealthState,
 } from '../../shared/types';
 import { ONLINE_SEARCH_SOURCES, SOURCE_META } from '../../shared/constants';
 import { fetchText, isAllowedExternalUrl } from '../net/httpClient';
 import { SOURCE_TIMEOUT_MS } from './registry';
+import { testCustomRuleSource } from './customRuleProvider';
 
 // 100% 同构模块：使用 httpClient 探测，不引用任何 node:* 模块。
 const SLOW_THRESHOLD_MS = 4500;
@@ -39,11 +41,13 @@ interface ProbeJob {
   label: string;
   timeoutMs: number;
   url: string;
+  rule?: CustomRuleSource;
 }
 
 export interface CheckSourceHealthOptions {
   sources?: BookSource[];
   customOpdsFeeds?: CustomOpdsFeed[];
+  customRuleSources?: CustomRuleSource[];
   googleBooksApiKey?: string;
 }
 
@@ -156,8 +160,8 @@ export async function checkSourceHealth(
       jobs.push({ key: 'local', source, label, timeoutMs: 0, url: '' });
       continue;
     }
-    if (source === 'opds') {
-      // 'opds' itself has no fixed server; custom feeds below represent it.
+    if (source === 'opds' || source === 'custom_rule') {
+      // Custom feeds/rules below represent these adapters; skip fixed probe URLs.
       continue;
     }
     let url = PROBE_URLS[source];
@@ -194,6 +198,22 @@ export async function checkSourceHealth(
     });
   }
 
+  const rules = (opts.customRuleSources ?? []).filter((rule) => rule && rule.enabled);
+  const seenRules = new Set<string>();
+  for (const rule of rules) {
+    const id = rule.id || rule.baseUrl;
+    if (!id || seenRules.has(id)) continue;
+    seenRules.add(id);
+    jobs.push({
+      key: `custom_rule:${id}`,
+      source: 'custom_rule',
+      label: sourceLabel('custom_rule', rule.name || '自定义规则'),
+      timeoutMs: Math.max(SOURCE_TIMEOUT_MS.custom_rule ?? 10000, HEALTH_MIN_TIMEOUT_MS),
+      url: rule.baseUrl,
+      rule,
+    });
+  }
+
   const results: Array<SourceHealthResult | undefined> = new Array(jobs.length).fill(undefined);
   let cursor = 0;
 
@@ -207,6 +227,7 @@ export async function checkSourceHealth(
       if (!job.url) {
         results[index] = {
           source: job.source,
+          sourceKey: job.key,
           label: job.label,
           state: 'ok',
           latencyMs: 0,
@@ -216,12 +237,49 @@ export async function checkSourceHealth(
         continue;
       }
 
+      if (job.rule) {
+        try {
+          const probed = await testCustomRuleSource(job.rule, signal);
+          const latencyMs = probed.latencyMs || (Date.now() - started);
+          if (probed.ok) {
+            results[index] = {
+              ...classifyOutcome({ source: job.source, label: job.label }, latencyMs, { ok: true }),
+              sourceKey: job.key,
+            };
+          } else {
+            const status = statusFromError({ message: probed.error, status: undefined }) ??
+              statusFromError(new Error(probed.error ?? ''));
+            results[index] = {
+              ...classifyOutcome(
+                { source: job.source, label: job.label },
+                latencyMs,
+                { ok: false, status, err: new Error(probed.error ?? '规则探测失败') },
+              ),
+              sourceKey: job.key,
+            };
+          }
+        } catch (err) {
+          results[index] = {
+            ...classifyOutcome(
+              { source: job.source, label: job.label },
+              Date.now() - started,
+              { ok: false, status: statusFromError(err), err },
+            ),
+            sourceKey: job.key,
+          };
+        }
+        continue;
+      }
+
       if (!isAllowedExternalUrl(job.url)) {
-        results[index] = classifyOutcome(
-          { source: job.source, label: job.label },
-          Date.now() - started,
-          { ok: false, err: new Error('无效网址') },
-        );
+        results[index] = {
+          ...classifyOutcome(
+            { source: job.source, label: job.label },
+            Date.now() - started,
+            { ok: false, err: new Error('无效网址') },
+          ),
+          sourceKey: job.key,
+        };
         continue;
       }
 
@@ -232,17 +290,23 @@ export async function checkSourceHealth(
           cache: false,
           headers: { Accept: 'application/json, application/xml, text/xml, text/html, */*' },
         });
-        results[index] = classifyOutcome(
-          { source: job.source, label: job.label },
-          Date.now() - started,
-          { ok: true },
-        );
+        results[index] = {
+          ...classifyOutcome(
+            { source: job.source, label: job.label },
+            Date.now() - started,
+            { ok: true },
+          ),
+          sourceKey: job.key,
+        };
       } catch (err) {
-        results[index] = classifyOutcome(
-          { source: job.source, label: job.label },
-          Date.now() - started,
-          { ok: false, status: statusFromError(err), err },
-        );
+        results[index] = {
+          ...classifyOutcome(
+            { source: job.source, label: job.label },
+            Date.now() - started,
+            { ok: false, status: statusFromError(err), err },
+          ),
+          sourceKey: job.key,
+        };
       }
     }
   }

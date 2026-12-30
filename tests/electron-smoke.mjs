@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 /**
- * Live Electron desktop smoke test for Lumina Folio — 宋刻新印 Song Edition.
+ * Pure-local Song Edition Electron smoke test — Lumina Folio (宋韵书阁).
  *
- * Launches the REAL compiled app (dist-electron/main.cjs + dist/index.html) with
- * Chrome DevTools Protocol enabled and drives five UI journeys, capturing five
- * real screenshots into test-artifacts/:
- *   1. song-discover.png          Discover spotlight + Book-Spine Wall
- *   2. song-search.png            Federated search for "Pride and Prejudice"
- *   3. song-reader-en.png         English reader auto-started at Chapter 1
- *   4. song-reader-zh-vertical.png 道德經 (王弼本) from the spine wall, Vertical-RTL
- *   5. song-bookshelf.png         Library with the loaded books + view toggle
+ * Launches the real compiled Electron app (dist-electron/main.cjs + dist/index.html)
+ * with an isolated temporary userData directory and runs 6 offline journeys:
+ *   1. song-bookshelf-home.png         Home bookshelf (3 bundled books, search, capsules, no online nav)
+ *   2. song-categories.png             Pure-local category browser (status / tags / formats with counts)
+ *   3. song-reader-immersive.png       红楼梦（节选） immersive default -> song-reader-panel.png (Tomato panel)
+ *   4. song-reader-zh-vertical.png     宋词名篇选 Vertical-RTL + volume TOC -> song-reader-paginated.png
+ *   5. song-settings-local.png         Pure-local Settings -> song-cache.png (TTL/LRU preserved)
+ *      + song-custom-sources-empty.png / song-custom-sources-imported.png (custom sources 3-way import)
+ *   6. Mobile 390x844 portrait         10 mobile screenshots, 0px overflow everywhere, errors: []
  *
- * Fails on any uncaught JS exception or severe CSP/console error. Transient
- * remote cover-image network errors are tolerated. Only the spawned child
- * (child.pid) is killed on cleanup — never a user's already-running Electron.
+ * Offline enforcement: all external http(s) URLs are blocked at the CDP network layer
+ * and counted — any attempted external request fails the run.
  *
  * Usage: node tests/electron-smoke.mjs   (Node >= 22: global fetch + WebSocket)
- * Exit 0 only when all 5 steps + 5 screenshots pass with 0 JS exceptions.
  */
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, statSync } from 'node:fs';
@@ -35,6 +34,7 @@ const summary = {
   cdpPort: null,
   steps: [],
   errors: [],
+  externalRequests: [],
   ignoredNetworkLogErrors: 0,
   screenshots: {},
   totalDurationMs: 0,
@@ -85,11 +85,15 @@ function handleCdpEvent(msg) {
   } else if (msg.method === 'Log.entryAdded') {
     const entry = msg.params.entry;
     if (entry.level !== 'error') return;
-    // Remote cover/image 404s and network flakes are transient, not app bugs.
     if (entry.source === 'network' || /Failed to load resource/i.test(entry.text)) {
       summary.ignoredNetworkLogErrors += 1;
     } else {
       summary.errors.push({ kind: 'log', text: entry.text, url: entry.url });
+    }
+  } else if (msg.method === 'Network.requestWillBeSent') {
+    const url = msg.params?.request?.url ?? '';
+    if (/^https?:\/\//i.test(url) && !/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(url)) {
+      summary.externalRequests.push(url);
     }
   }
 }
@@ -106,7 +110,7 @@ async function waitFor(expression, timeoutMs, label) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (await evaluate(expression)) return Date.now() - start;
-    await sleep(250);
+    await sleep(200);
   }
   throw new Error(`Timeout after ${timeoutMs}ms waiting for ${label}`);
 }
@@ -119,7 +123,6 @@ async function screenshot(name) {
   console.log(`[smoke] screenshot ${name} (${summary.screenshots[name].bytes} bytes)`);
 }
 
-// Prefer the canonical port 9333; if a live app already holds it, grab a free one.
 function canListen(port) {
   return new Promise((resolve) => {
     const srv = net.createServer();
@@ -162,218 +165,428 @@ async function runStep(name, fn) {
     recordStep(name, true, Date.now() - t, detail);
   } catch (err) {
     recordStep(name, false, Date.now() - t, String(err?.message ?? err));
+    await screenshot('song-smoke-failure.png').catch(() => {});
     throw err;
   }
 }
 
-// Step 1: Discover view with spotlight AND the Book-Spine Wall.
-async function stepDiscover() {
-  await waitFor(
-    `!!document.querySelector('[data-testid="discover-spotlight-read"]') && !!document.querySelector('[data-testid="book-spine-wall"]')`,
-    30_000, 'discover spotlight + book-spine wall',
-  );
-  await sleep(1500); // let bundled fonts and remote covers settle
-  await screenshot('song-discover.png');
-  return 'spotlight + book-spine wall rendered';
-}
+const zeroOnlineUiExpr = `(() => {
+  return !document.querySelector('[data-testid="nav-discover"]')
+    && !document.querySelector('[data-testid="nav-search"]')
+    && !document.querySelector('[data-testid^="source-toggle-"]')
+    && !document.querySelector('[data-testid="opds-url-input"]')
+    && !document.querySelector('[data-testid="sources-health-check-btn"]');
+})()`;
 
-// Step 2: federated search for "Pride and Prejudice".
-async function stepSearch() {
-  await evaluate(`document.querySelector('[data-testid="nav-search"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="search-view-input"]')`, 10_000, 'search input');
-  await evaluate(`(() => {
-    const el = document.querySelector('[data-testid="search-view-input"]');
-    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    set.call(el, 'Pride and Prejudice');
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    return el.value;
-  })()`);
-  await sleep(250); // let React re-render enable the submit button
-  await evaluate(`document.querySelector('[data-testid="search-submit-btn"]').click(); true`);
-  await waitFor(`document.querySelectorAll('[data-testid="book-card"]').length >= 1`, 25_000, 'search results');
-  await sleep(800);
-  await screenshot('song-search.png');
-  const count = await evaluate(`document.querySelectorAll('[data-testid="book-card"]').length`);
-  return `${count} federated result card(s)`;
-}
+const clickBookCoverExpr = (title) => `(() => {
+  const cards = Array.from(document.querySelectorAll('[data-testid="book-card"]'));
+  const card = cards.find(c => (c.textContent || '').includes(${JSON.stringify(title)}));
+  if (!card) return false;
+  const btn = card.querySelector('button[aria-label]') || card.querySelector('button');
+  if (!btn) return false;
+  btn.click();
+  return true;
+})()`;
 
-// Step 3: open the spotlight book; reader must auto-start at Chapter 1 prose.
-async function stepReaderEn() {
-  await evaluate(`document.querySelector('[data-testid="nav-discover"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'spotlight again');
-  await evaluate(`document.querySelector('[data-testid="discover-spotlight-read"]').click(); true`);
-  try {
-    await waitFor(`(() => {
-      const reader = document.querySelector('[data-testid="reader-view"]');
-      const prose = document.querySelector('.folio-prose');
-      if (!reader || !prose) return false;
-      const text = prose.textContent.trim();
-      return /truth universally acknowledged/i.test(text) && !/^list of illustrations/i.test(text);
-    })()`, 35_000, 'English reader at Chapter 1 (front matter skipped)');
-  } catch (err) {
-    await screenshot('song-reader-en.png').catch(() => {});
-    throw err;
+const centerTapExpr = `(() => {
+  const x = Math.round(window.innerWidth / 2);
+  const y = Math.round(window.innerHeight / 2);
+  const target = document.elementFromPoint(x, y) || document.querySelector('.folio-prose') || document.querySelector('[data-testid="reader-view"]');
+  if (!target) return false;
+  target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+  return true;
+})()`;
+
+async function setReaderQuickPanel(desiredVisible) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const isVisible = await evaluate(`!!document.querySelector('[data-testid="reader-quick-panel"]')`);
+    if (isVisible === desiredVisible) return;
+    await evaluate(centerTapExpr);
+    await sleep(260);
   }
-  await sleep(800);
-  await screenshot('song-reader-en.png');
-  return 'Chapter 1 prose detected, not front matter';
-}
-
-// Step 4: open 道德經 (王弼本) from the spine wall (via its detail modal), then Vertical-RTL.
-// 道德經 is a single Wikisource page (no subpages), so it loads with one parse call and
-// avoids the API rate-limiting that batched multi-subpage books (e.g. 論語) can trigger.
-async function stepReaderZhVertical() {
-  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="book-spine-wall"]')`, 10_000, 'back on discover');
-  const spineClicked = await evaluate(`(() => {
-    const spine = document.querySelector('[data-testid="book-spine-wall"] button[aria-label="道德經 (王弼本)"]');
-    if (!spine) return false;
-    spine.click();
-    return true;
-  })()`);
-  if (!spineClicked) throw new Error('道德經 (王弼本) spine not found on the Book-Spine Wall');
-  // Clicking a spine opens the detail modal; click its read button (展卷阅读 / Open Book).
-  await waitFor(`(() => {
-    const modal = document.querySelector('[data-testid="book-detail-modal"]');
-    if (!modal) return false;
-    const btn = Array.from(modal.querySelectorAll('button')).find(b => /展卷阅读|Open Book/.test(b.textContent || ''));
-    if (!btn) return false;
-    btn.click();
-    return true;
-  })()`, 10_000, 'detail modal read button');
-  try {
-    await waitFor(`(() => {
-      const prose = document.querySelector('.folio-prose');
-      if (!prose) return false;
-      const text = prose.textContent.trim();
-      return text.length > 0 && /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
-    })()`, 35_000, 'Chinese reader prose');
-  } catch (err) {
-    await screenshot('song-reader-zh-vertical.png').catch(() => {});
-    throw err;
+  const finalState = await evaluate(`!!document.querySelector('[data-testid="reader-quick-panel"]')`);
+  if (finalState !== desiredVisible) {
+    throw new Error(`Reader quick panel visibility did not reach ${desiredVisible}`);
   }
-  await evaluate(`document.querySelector('[data-testid="reader-layout-vertical"]').click(); true`);
-  await waitFor(`(() => {
-    const el = document.querySelector('.folio-vertical-rtl');
-    if (!el) return false;
-    const text = el.textContent.trim();
-    return text.length > 0 && /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
-  })()`, 10_000, 'vertical RTL layout with Chinese text');
-  // Bring the first body paragraph (道可道…) into view so the screenshot shows
-  // clean vertical classical prose without depending on total page count.
-  await evaluate(`(() => {
-    const p = document.querySelector('.folio-vertical-rtl .folio-prose p');
-    if (p) p.scrollIntoView({ block: 'nearest', inline: 'center' });
-    return true;
-  })()`);
-  await sleep(1000);
-  await screenshot('song-reader-zh-vertical.png');
-  const hasToc = await evaluate(`!!document.querySelector('.folio-vertical-rtl #toc, .folio-vertical-rtl .toc')`);
-  if (hasToc) throw new Error('MediaWiki #toc box leaked into vertical reader');
-
-  // Switch to paginated mode on desktop widescreen to capture faint running header/footer.
-  await evaluate(`document.querySelector('[data-testid="reader-settings-btn"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, 'desktop paging segment');
-  await evaluate(`(() => {
-    const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
-    const target = btns.find(b => /平移/.test(b.textContent || '')) || btns[2];
-    if (target) target.click();
-    document.querySelector('[data-testid="reader-typography-backdrop"]')?.click();
-    return true;
-  })()`);
-  await waitFor(`!!document.querySelector('.folio-paginated')`, 5_000, 'paginated layout active');
-  await sleep(500);
-  await screenshot('song-reader-paginated.png');
-  // Reset back to scroll mode cleanly before leaving.
-  await evaluate(`(() => {
-    document.querySelector('[data-testid="reader-settings-btn"]').click();
-    return true;
-  })()`);
-  await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, 'desktop paging segment reset');
-  await evaluate(`(() => {
-    const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
-    const target = btns.find(b => /上下/.test(b.textContent || ''));
-    if (target) target.click();
-    document.querySelector('[data-testid="reader-typography-backdrop"]')?.click();
-    return true;
-  })()`);
-  await sleep(250);
-  return '道德經 (王弼本) vertical RTL + desktop paginated header/footer verified';
 }
 
-// Step 5: Library shows the loaded books and the spine/cover view toggle.
-async function stepBookshelf() {
-  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="nav-bookshelf"]')`, 10_000, 'nav bookshelf');
-  await evaluate(`document.querySelector('[data-testid="nav-bookshelf"]').click(); true`);
-  await waitFor(
-    `!!document.querySelector('[data-testid="bookshelf-view-toggle"]') && document.querySelectorAll('[data-testid="book-card"]').length >= 1`,
-    10_000, 'bookshelf view toggle + loaded books',
-  );
-  await sleep(800);
-  await screenshot('song-bookshelf.png');
-  const count = await evaluate(`document.querySelectorAll('[data-testid="book-card"]').length`);
-  return `${count} loaded book(s) on shelf, view toggle present`;
-}
-
-// Step 6: Settings modal — Source Manager (17 sources + custom OPDS) & Temp Cache panel.
-async function stepSettings() {
-  await evaluate(`document.querySelector('[data-testid="nav-settings"]').click(); true`);
-  await waitFor(
-    `!!document.querySelector('[data-testid="settings-modal"]') && !!document.querySelector('[data-testid="source-toggle-gutenberg"]')`,
-    10_000, 'settings modal sources tab',
-  );
-  await sleep(600);
-  await screenshot('song-settings.png');
-  const sourceCount = await evaluate(`document.querySelectorAll('[data-testid^="source-toggle-"]').length`);
-  await evaluate(`document.querySelector('[data-testid="settings-tab-cache"]').click(); true`);
-  await waitFor(
-    `!!document.querySelector('[data-testid="cache-memory-only-toggle"]') && !!document.querySelector('[data-testid="cache-clear-btn"]')`,
-    10_000, 'settings cache tab',
-  );
-  await sleep(600);
-  await screenshot('song-cache.png');
-  // Close settings modal cleanly before mobile viewport verification.
-  await evaluate(`(() => {
-    const dlg = document.querySelector('[data-testid="settings-modal"]');
-    const btn = dlg?.querySelector('header button:last-of-type');
-    if (btn) btn.click();
-    return true;
-  })()`);
-  await sleep(250);
-  return `${sourceCount} built-in source toggles + Temp Cache panel verified`;
-}
-
-// Helper expression: measures document horizontal overflow and lists offending elements if any.
 const mobileOverflowExpr = `(() => {
   const innerWidth = window.innerWidth;
   const scrollWidth = document.documentElement.scrollWidth;
   const overflow = scrollWidth - innerWidth;
   const offenders = [];
-  if (overflow > 1) {
+  if (overflow > 0) {
     for (const el of document.querySelectorAll('body *')) {
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.right > innerWidth + 1) {
-        offenders.push({ tag: el.tagName, testid: el.getAttribute('data-testid'), cls: String(el.className || '').slice(0, 48), right: Math.round(r.right) });
-        if (offenders.length >= 6) break;
+      if (r.width > 0 && r.right > innerWidth + 0.5) {
+        const cs = getComputedStyle(el);
+        if (cs.position === 'fixed' && el.getAttribute('data-testid') === 'reader-toc-backdrop') continue;
+        offenders.push({ tag: el.tagName, testid: el.getAttribute('data-testid'), cls: String(el.className || '').slice(0, 52), right: Math.round(r.right) });
+        if (offenders.length >= 8) break;
       }
     }
   }
   return { innerWidth, scrollWidth, overflow, offenders };
 })()`;
 
-// Step 7: Mobile portrait (390x844) Discover, Settings sheet, and cached Reader — zero horizontal overflow.
-async function stepMobilePortrait() {
+async function assertMobileNoOverflow(label) {
+  const box = await evaluate(mobileOverflowExpr);
+  if (box.overflow !== 0) {
+    throw new Error(`${label} has ${box.overflow}px horizontal overflow: ${JSON.stringify(box.offenders)}`);
+  }
+  return box;
+}
+
+// Step 1: Home opens directly on pure-local Bookshelf with 3 bundled books & zero online nav.
+async function stepBookshelfHome() {
+  await send('Emulation.setDeviceMetricsOverride', { width: 1360, height: 880, deviceScaleFactor: 1, mobile: false });
+  await waitFor(
+    `!!document.querySelector('[data-testid="bookshelf-view"]') && document.querySelectorAll('[data-testid="bookshelf-grid"] [data-testid="book-card"]').length >= 3`,
+    25_000, 'bookshelf home with built-in sample books',
+  );
+  await waitFor(zeroOnlineUiExpr, 5_000, 'zero online nav/source elements');
+  await evaluate(`document.fonts?.ready ? document.fonts.ready.then(() => true) : true`);
+  await sleep(500);
+
+  const info = await evaluate(`(() => {
+    const text = document.querySelector('[data-testid="bookshelf-view"]').textContent;
+    return {
+      cards: document.querySelectorAll('[data-testid="bookshelf-grid"] [data-testid="book-card"]').length,
+      hasSearch: !!document.querySelector('[data-testid="bookshelf-search-input"]'),
+      hasImport: !!document.querySelector('[data-testid="bookshelf-import-btn"]'),
+      hasPills: !!document.querySelector('[data-testid="bookshelf-category-pills"]'),
+      hasHongloumeng: text.includes('红楼梦（节选）'),
+      hasSongci: text.includes('宋词名篇选'),
+      hasWalden: text.includes('Walden'),
+    };
+  })()`);
+  if (!info.hasSearch || !info.hasImport || !info.hasPills || !info.hasHongloumeng || !info.hasSongci || !info.hasWalden) {
+    throw new Error('Bookshelf home missing required elements: ' + JSON.stringify(info));
+  }
+  await screenshot('song-bookshelf-home.png');
+  return `${info.cards} built-in books in 3:4 cover grid, search + capsules present, zero online nav`;
+}
+
+// Step 2: Pure-local Categories view (status / tag / format capsules with live counts).
+async function stepCategories() {
+  await evaluate(`document.querySelector('[data-testid="nav-categories"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="categories-view"]')`, 10_000, 'categories view');
+  await sleep(350);
+  const ok = await evaluate(`(() => {
+    const root = document.querySelector('[data-testid="categories-view"]');
+    const t = root.textContent || '';
+    return t.includes('阅读状态') && t.includes('书籍标签') && t.includes('文件格式')
+      && t.includes('内置典藏') && t.includes('Markdown') && !!root.querySelector('[data-testid="categories-import-btn"]');
+  })()`);
+  if (!ok) throw new Error('Categories view missing status/tag/format sections');
+  if (!(await evaluate(zeroOnlineUiExpr))) throw new Error('Online UI elements detected on categories page');
+  await screenshot('song-categories.png');
+  return 'categories view shows status/tag/format capsules with live local counts';
+}
+
+// Step 3: 红楼梦（节选） -> immersive default -> center tap -> Tomato quick bottom panel.
+async function stepReaderImmersiveAndPanel() {
+  await evaluate(`document.querySelector('[data-testid="nav-bookshelf"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="bookshelf-grid"]')`, 10_000, 'back on bookshelf');
+  await sleep(200);
+  if (!(await evaluate(clickBookCoverExpr('红楼梦（节选）')))) {
+    throw new Error('红楼梦（节选） card cover not found');
+  }
+  await waitFor(`(() => {
+    const p = document.querySelector('[data-testid="reader-view"] .folio-prose');
+    return !!p && p.textContent.trim().length > 30;
+  })()`, 20_000, '红楼梦 immersive prose loaded');
+
+  const immersive = await evaluate(`(() => {
+    const header = document.querySelector('[data-testid="reader-view"] header');
+    const hr = header ? header.getBoundingClientRect() : null;
+    return {
+      dockPresent: !!document.querySelector('[data-testid="reader-bottom-dock"]'),
+      statsPresent: !!document.querySelector('[data-testid="reader-panel-stats"]'),
+      headerHeight: hr ? Math.round(hr.height) : 0,
+    };
+  })()`);
+  if (immersive.dockPresent || immersive.statsPresent || immersive.headerHeight > 40) {
+    throw new Error('Reader is not in default immersive mode: ' + JSON.stringify(immersive));
+  }
+  await sleep(350);
+  await screenshot('song-reader-immersive.png');
+
+  await setReaderQuickPanel(true);
+  await waitFor(
+    `!!document.querySelector('[data-testid="reader-panel-stats"]') && !!document.querySelector('[data-testid="reader-chapter-slider-row"]') && !!document.querySelector('[data-testid="reader-listen-btn"]') && !!document.querySelector('[data-testid="reader-bottom-dock"]')`,
+    5_000, 'expanded Tomato quick panel elements',
+  );
+  const panelCheck = await evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="reader-bottom-dock"]');
+    const btns = Array.from(dock.querySelectorAll('button'));
+    const ids = btns.map(b => b.getAttribute('data-testid')).sort();
+    const listenText = (document.querySelector('[data-testid="reader-listen-btn"]')?.textContent || '').trim();
+    return {
+      btnCount: btns.length,
+      untaggedBtns: dock.querySelectorAll('button:not([data-testid])').length,
+      exactThree: JSON.stringify(ids) === JSON.stringify(['reader-dock-daynight', 'reader-dock-settings', 'reader-dock-toc']),
+      listenText,
+      daynightText: (document.querySelector('[data-testid="reader-dock-daynight"]')?.textContent || '').trim(),
+    };
+  })()`);
+  if (!panelCheck.exactThree || panelCheck.btnCount !== 3 || panelCheck.untaggedBtns !== 0 || !panelCheck.listenText.includes('听')) {
+    throw new Error('Bottom dock is not clean 3-entry (color dots present?) or listen button wrong: ' + JSON.stringify(panelCheck));
+  }
+  await sleep(350);
+  await screenshot('song-reader-panel.png');
+  return `immersive h=${immersive.headerHeight}px default; center tap reveals clean Tomato panel (${panelCheck.daynightText}, zero color dots)`;
+}
+
+// Step 4: 宋词名篇选 -> 竖排 via reader-more-btn + volume TOC -> paginated 平移.
+async function stepSongciVerticalAndPaginated() {
+  await setReaderQuickPanel(false);
+  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="bookshelf-view"]')`, 10_000, 'bookshelf after back');
+  await sleep(200);
+  if (!(await evaluate(clickBookCoverExpr('宋词名篇选')))) {
+    throw new Error('宋词名篇选 card cover not found');
+  }
+  await waitFor(`!!document.querySelector('[data-testid="reader-view"] .folio-prose')`, 20_000, '宋词名篇选 loaded');
+
+  await setReaderQuickPanel(true);
+  await waitFor(`(() => { const b = document.querySelector('[data-testid="reader-more-btn"]'); return b && b.getClientRects().length > 0; })()`, 5_000, 'reader-more-btn visible');
+  await evaluate(`document.querySelector('[data-testid="reader-more-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="reader-more-menu"] [data-testid="reader-layout-vertical"]')`, 5_000, 'more menu vertical toggle');
+  await evaluate(`document.querySelector('[data-testid="reader-more-menu"] [data-testid="reader-layout-vertical"]').click(); true`);
+  await waitFor(`(() => {
+    const el = document.querySelector('.folio-vertical-rtl');
+    return !!el && /[\\u4e00-\\u9fff]/.test(el.textContent || '');
+  })()`, 10_000, 'Vertical-RTL layout with Chinese text');
+
+  // Verify volume-grouped TOC (第一卷 / 第二卷) in the 3-tab book drawer.
   await evaluate(`(() => {
-    const dlg = document.querySelector('[data-testid="settings-modal"]');
-    if (dlg) {
-      const btn = dlg.querySelector('header button[aria-label]') || dlg.querySelector('header button:last-of-type');
-      if (btn) btn.click();
+    if (!document.querySelector('[data-testid="reader-book-drawer"]')) {
+      document.querySelector('[data-testid="reader-dock-toc"]')?.click();
     }
-    document.querySelector('[data-testid="nav-discover"]').click();
     return true;
   })()`);
-  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'discover view');
+  await waitFor(`!!document.querySelector('[data-testid="reader-booktab-toc-panel"]')`, 5_000, 'TOC panel open');
+  await sleep(250);
+  const tocCheck = await evaluate(`(() => {
+    const drawer = document.querySelector('[data-testid="reader-book-drawer"]');
+    const t = drawer?.textContent || '';
+    const volHeaders = Array.from(drawer.querySelectorAll('button[aria-expanded]')).map(b => (b.textContent || '').trim());
+    return { hasV1: t.includes('第一卷'), hasV2: t.includes('第二卷'), volHeaders, tabs: ['reader-booktab-detail', 'reader-booktab-toc', 'reader-booktab-notes'].every(id => !!drawer.querySelector('[data-testid="' + id + '"]')) };
+  })()`);
+  if (!tocCheck.hasV1 || !tocCheck.hasV2 || !tocCheck.tabs) {
+    throw new Error('Volume-grouped TOC or 3-tab book drawer missing: ' + JSON.stringify(tocCheck));
+  }
+
+  // Close drawer cleanly and return to immersive vertical view for screenshot.
+  await evaluate(`document.querySelector('[data-testid="reader-toc-backdrop"]')?.click(); true`);
+  await waitFor(`!document.querySelector('[data-testid="reader-book-drawer"]')`, 5_000, 'book drawer closed');
+  await setReaderQuickPanel(false);
+  await evaluate(`(() => {
+    const p = document.querySelector('.folio-vertical-rtl .folio-prose p');
+    if (p) p.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return true;
+  })()`);
+  await sleep(450);
+  await screenshot('song-reader-zh-vertical.png');
+
+  // Switch to paginated 平移 and capture screenshot.
+  await setReaderQuickPanel(true);
+  await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, '5-row settings drawer paging segment');
+  await evaluate(`(() => {
+    const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
+    const target = btns.find(b => (b.textContent || '').includes('平移'));
+    if (target) target.click();
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector('.folio-paginated')`, 5_000, 'paginated layout active');
+  await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
+  await waitFor(`!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'settings drawer closed');
+  await setReaderQuickPanel(false);
+  await sleep(450);
+  await screenshot('song-reader-paginated.png');
+
+  return `Vertical-RTL + volume TOC (${tocCheck.volHeaders.slice(0, 4).join(', ')}) + paginated 平移 verified`;
+}
+
+// Step 5: Settings (阅读与导入 / 自定义书源 / 存储与缓存) + custom-source import -> scope toggle -> clean reset.
+async function stepSettingsLocal() {
+  await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="bookshelf-view"]')`, 10_000, 'bookshelf before settings');
+  const outOfBoxScope = await evaluate(`!!document.querySelector('[data-testid="search-scope-toggle"]')`);
+  if (outOfBoxScope) throw new Error('search-scope-toggle must NOT exist out of the box');
+
+  await evaluate(`document.querySelector('[data-testid="nav-settings"]').click(); true`);
+  await waitFor(`(() => {
+    const dlg = document.querySelector('[data-testid="settings-modal"]');
+    return !!dlg && dlg.open
+      && !!document.querySelector('[data-testid="settings-tab-general"]')
+      && !!document.querySelector('[data-testid="settings-tab-custom_sources"]')
+      && !!document.querySelector('[data-testid="settings-tab-cache"]')
+      && !!document.querySelector('[data-testid="restore-samples-btn"]');
+  })()`, 10_000, 'three-tab settings modal');
+
+  const cleanCheck = await evaluate(`(() => {
+    const dlg = document.querySelector('[data-testid="settings-modal"]');
+    const tabs = Array.from(dlg.querySelectorAll('header [data-testid^="settings-tab-"]')).map(b => b.textContent.trim());
+    return {
+      tabs,
+      zeroSources: document.querySelectorAll('[data-testid^="source-toggle-"]').length === 0,
+      zeroOpds: !dlg.querySelector('[data-testid="opds-url-input"]'),
+      zeroHealth: !dlg.querySelector('[data-testid="sources-health-check-btn"]'),
+      hasRestore: !!dlg.querySelector('[data-testid="restore-samples-btn"]'),
+      noScopeToggle: !document.querySelector('[data-testid="search-scope-toggle"]'),
+    };
+  })()`);
+  if (
+    JSON.stringify(cleanCheck.tabs) !== JSON.stringify(['阅读与导入', '自定义书源', '存储与缓存'])
+    || !cleanCheck.zeroSources || !cleanCheck.zeroOpds || !cleanCheck.zeroHealth || !cleanCheck.hasRestore || !cleanCheck.noScopeToggle
+  ) {
+    throw new Error('Settings modal failed pure-local assertions: ' + JSON.stringify(cleanCheck));
+  }
+  await sleep(300);
+  await screenshot('song-settings-local.png');
+
+  // 5a. Custom sources tab — default EMPTY, 1-line disclaimer, zero built-in sources / toggles.
+  await evaluate(`document.querySelector('[data-testid="settings-tab-custom_sources"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-sources-panel"]') && !!document.querySelector('[data-testid="custom-sources-empty"]')`, 5_000, 'custom sources empty state');
+  const emptyCheck = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="custom-sources-panel"]');
+    const t = panel.textContent || '';
+    const forbidden = ['古腾堡', 'Project Gutenberg', 'Standard Ebooks', '维基文库', 'Wikisource', '书格'];
+    return {
+      hasDisclaimer: t.includes('仅提供通用格式解析，不内置任何第三方书源，用户自行导入的外部书源由用户自担合规责任。'),
+      hasEmptyText: t.includes('尚未导入自定义书源。支持标准 OPDS 1.2/2.0 与通用声明式 JSON 规则。'),
+      zeroSourceToggles: document.querySelectorAll('[data-testid^="source-toggle-"]').length === 0,
+      zeroRuleToggles: document.querySelectorAll('[data-testid^="rule-toggle-"], [data-testid^="opds-toggle-"]').length === 0,
+      noBuiltins: forbidden.every(name => !t.includes(name)),
+      internalOverflow: panel.scrollWidth - panel.clientWidth,
+    };
+  })()`);
+  if (!emptyCheck.hasDisclaimer || !emptyCheck.hasEmptyText || !emptyCheck.zeroSourceToggles || !emptyCheck.zeroRuleToggles || !emptyCheck.noBuiltins || emptyCheck.internalOverflow > 0) {
+    throw new Error('Custom sources empty panel assertions failed: ' + JSON.stringify(emptyCheck));
+  }
+  await sleep(300);
+  await screenshot('song-custom-sources-empty.png');
+
+  // 5b. Paste a neutral synthetic Legado-style JSON rule (example.org only) -> preview -> import.
+  const syntheticRule = [{
+    bookSourceName: '松烟示例规则',
+    bookSourceUrl: 'https://example.org',
+    bookSourceGroup: '示例分组',
+    enabled: true,
+    searchUrl: 'https://example.org/search?q={{key}}',
+    ruleSearch: {
+      bookList: '.book-list',
+      name: '.book-title',
+      bookUrl: 'a.book-link',
+      author: '.book-author',
+    },
+    ruleToc: {
+      chapterList: '.chapter-list li',
+      chapterName: 'a',
+      chapterUrl: 'a',
+    },
+    ruleContent: {
+      content: '#chapter-content',
+    },
+  }];
+  await evaluate(`document.querySelector('[data-testid="custom-import-tab-paste"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-json-textarea"]')`, 5_000, 'paste textarea visible');
+  await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="custom-json-textarea"]');
+    const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    set.call(el, ${JSON.stringify(JSON.stringify(syntheticRule))});
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(80);
+  await evaluate(`document.querySelector('[data-testid="custom-json-parse-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-import-overwrite"]')`, 5_000, 'import preview shown');
+
+  const previewCheck = await evaluate(`(() => {
+    const pv = document.querySelector('[data-testid="custom-import-preview"]');
+    const itemBoxes = Array.from(pv.querySelectorAll('[data-testid="custom-import-item-checkbox"]'));
+    const overwrite = pv.querySelector('[data-testid="custom-import-overwrite"]');
+    const groupInput = pv.querySelector('[data-testid="custom-import-group-input"]');
+    const panel = document.querySelector('[data-testid="custom-sources-panel"]');
+    return {
+      itemCount: itemBoxes.length,
+      allChecked: itemBoxes.length > 0 && itemBoxes.every(b => b.checked),
+      overwriteChecked: !!overwrite && overwrite.checked === true,
+      hasGroupInput: !!groupInput && groupInput.placeholder === '统一分组（可选）',
+      hasName: (pv.textContent || '').includes('松烟示例规则'),
+      hasBadge: (pv.textContent || '').includes('JSON'),
+      hasHost: (pv.textContent || '').includes('example.org'),
+      internalOverflow: panel.scrollWidth - panel.clientWidth,
+    };
+  })()`);
+  if (!previewCheck.allChecked || !previewCheck.overwriteChecked || !previewCheck.hasGroupInput || !previewCheck.hasName || !previewCheck.hasBadge || !previewCheck.hasHost || previewCheck.internalOverflow > 0) {
+    throw new Error('Import preview assertions failed: ' + JSON.stringify(previewCheck));
+  }
+
+  await evaluate(`document.querySelector('[data-testid="custom-import-confirm-btn"]').click(); true`);
+  await waitFor(`(() => {
+    const panel = document.querySelector('[data-testid="custom-sources-panel"]');
+    if (!panel || document.querySelector('[data-testid="custom-import-preview"]')) return false;
+    const sw = panel.querySelector('[data-testid^="rule-toggle-"]');
+    const t = panel.textContent || '';
+    return !!sw && sw.getAttribute('aria-checked') === 'true' && t.includes('松烟示例规则') && t.includes('示例分组');
+  })()`, 8_000, 'imported rule row with group & toggle');
+  const persistedRule = await evaluate(`window.folio.settingsGet().then(s => (s.customRuleSources || []).map(r => ({ name: r.name, group: r.group, enabled: r.enabled, baseUrl: r.baseUrl })))`);
+  if (!Array.isArray(persistedRule) || persistedRule.length !== 1 || persistedRule[0].group !== '示例分组' || persistedRule[0].baseUrl !== 'https://example.org') {
+    throw new Error('Imported rule was not persisted cleanly: ' + JSON.stringify(persistedRule));
+  }
+  await sleep(300);
+  await screenshot('song-custom-sources-imported.png');
+
+  // Keep song-cache.png intact on the cache tab.
+  await evaluate(`document.querySelector('[data-testid="settings-tab-cache"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="cache-memory-only-toggle"]') && !!document.querySelector('[data-testid="cache-clear-btn"]')`, 5_000, 'cache tab controls');
+  await sleep(300);
+  await screenshot('song-cache.png');
+
+  await evaluate(`document.querySelector('[data-testid="settings-modal"] header button[aria-label]').click(); true`);
+  await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, 5_000, 'settings modal closed');
+
+  // 5c. With an enabled imported source, Bookshelf now shows 本地书架 | 已导入书源.
+  await waitFor(`(() => {
+    const el = document.querySelector('[data-testid="search-scope-toggle"]');
+    return !!el && el.textContent.includes('本地书架') && el.textContent.includes('已导入书源');
+  })()`, 5_000, 'conditional search scope toggle appears on bookshelf');
+  await evaluate(`document.querySelector('[data-testid="search-scope-custom"]').click(); true`);
+  await waitFor(`document.querySelector('[data-testid="search-scope-custom"]')?.getAttribute('aria-pressed') === 'true' && !!document.querySelector('[data-testid="custom-search-view"]')`, 5_000, 'custom scope switch');
+  await evaluate(`document.querySelector('[data-testid="search-scope-local"]').click(); true`);
+  await waitFor(`document.querySelector('[data-testid="search-scope-local"]')?.getAttribute('aria-pressed') === 'true' && !!document.querySelector('[data-testid="bookshelf-category-pills"]')`, 5_000, 'back to local scope');
+
+  // 5d. Reopen settings -> delete imported rule -> verify completely clean state before Step 6.
+  await evaluate(`document.querySelector('[data-testid="nav-settings"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="settings-modal"]')?.open`, 5_000, 'settings reopened');
+  await evaluate(`document.querySelector('[data-testid="settings-tab-custom_sources"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-sources-panel"] [data-testid^="custom-delete-"]')`, 5_000, 'imported rule delete button');
+  await evaluate(`document.querySelector('[data-testid="custom-sources-panel"] [data-testid^="custom-delete-"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-sources-empty"]') && !document.querySelector('[data-testid^="rule-toggle-"]')`, 5_000, 'rule deleted back to empty');
+  await waitFor(`window.folio.settingsGet().then(s => (s.customRuleSources || []).length === 0 && (s.customOpdsFeeds || []).length === 0)`, 5_000, 'persisted sources cleared');
+
+  await evaluate(`document.querySelector('[data-testid="settings-modal"] header button[aria-label]').click(); true`);
+  await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, 5_000, 'settings closed after cleanup');
+  await waitFor(`!document.querySelector('[data-testid="search-scope-toggle"]') && !!document.querySelector('[data-testid="bookshelf-grid"]') && document.querySelectorAll('[data-testid="bookshelf-grid"] [data-testid="book-card"]').length >= 3`, 5_000, 'scope toggle gone & local shelf restored');
+  await evaluate(`(() => {
+    document.querySelectorAll('button[aria-label="关闭提示"]').forEach(b => b.click());
+    return true;
+  })()`);
+  await sleep(200);
+
+  return `3 tabs [${cleanCheck.tabs.join(', ')}]; empty→import→scope-toggle→delete→empty transitions clean; zero built-in sources`;
+}
+
+// Step 6: Mobile portrait 390x844 — all journeys with strict 0px horizontal overflow.
+async function stepMobilePortrait() {
+  await evaluate(`(() => {
+    document.querySelector('[data-testid="mobile-nav-bookshelf"]')?.click();
+    return true;
+  })()`);
   await send('Emulation.setDeviceMetricsOverride', {
     width: 390,
     height: 844,
@@ -381,237 +594,236 @@ async function stepMobilePortrait() {
     mobile: true,
   });
   try {
-    await sleep(600);
+    await sleep(500);
     await waitFor(`(() => {
       const nav = document.querySelector('[data-testid="mobile-bottom-nav"]');
-      return nav && getComputedStyle(nav).display !== 'none';
-    })()`, 10_000, 'mobile bottom tab bar visible');
+      return nav && getComputedStyle(nav).display !== 'none' && !!document.querySelector('[data-testid="bookshelf-view"]');
+    })()`, 10_000, 'mobile bottom tab bar + bookshelf visible');
 
-    // 7a. Mobile Discover — 0px horizontal overflow + bottom nav touch targets >= 52px.
-    const discoverNavOk = await evaluate(`(() => {
+    const navCheck = await evaluate(`(() => {
       const nav = document.querySelector('[data-testid="mobile-bottom-nav"]');
       const btns = Array.from(nav.querySelectorAll('button'));
-      return btns.length === 5 && btns.every(b => b.getBoundingClientRect().height >= 52);
+      return {
+        count: btns.length,
+        cols: getComputedStyle(nav).gridTemplateColumns.split(' ').filter(Boolean).length,
+        minHeight: Math.min(...btns.map(b => b.getBoundingClientRect().height)),
+      };
     })()`);
-    if (!discoverNavOk) throw new Error('Mobile bottom nav must expose 5 tabs with >=52px height');
-    const discoverBox = await evaluate(mobileOverflowExpr);
-    await screenshot('song-mobile-portrait.png');
-    if (discoverBox.overflow > 1) {
-      throw new Error(`Mobile Discover overflowed horizontally by ${discoverBox.overflow}px: ${JSON.stringify(discoverBox.offenders)}`);
+    if (navCheck.count !== 4 || navCheck.cols !== 4 || navCheck.minHeight < 52) {
+      throw new Error('Mobile bottom nav must be grid-cols-4 with >=52px touch height: ' + JSON.stringify(navCheck));
     }
 
-    // 7a2. Mobile BrowseView (E1 分类找书页).
-    await evaluate(`document.querySelector('[data-testid="open-browse-btn"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="browse-view"]')`, 10_000, 'mobile browse view');
+    // 6a. Mobile bookshelf (2-column cover grid).
+    const twoCols = await evaluate(`(() => {
+      const cards = Array.from(document.querySelectorAll('[data-testid="bookshelf-grid"] [data-testid="book-card"]'));
+      if (cards.length < 2) return false;
+      const a = cards[0].getBoundingClientRect();
+      const b = cards[1].getBoundingClientRect();
+      return Math.abs(a.top - b.top) < 4 && b.left > a.left + 20;
+    })()`);
+    if (!twoCols) throw new Error('Mobile bookshelf must show a 2-column cover grid');
+    await assertMobileNoOverflow('mobile bookshelf');
+    await sleep(250);
+    await screenshot('song-mobile-bookshelf.png');
+
+    // 6b. Mobile categories.
+    await evaluate(`document.querySelector('[data-testid="mobile-nav-categories"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="categories-view"]')`, 5_000, 'mobile categories view');
     await sleep(300);
-    const browseBox = await evaluate(mobileOverflowExpr);
-    await screenshot('song-mobile-browse.png');
-    if (browseBox.overflow > 1) {
-      throw new Error(`Mobile BrowseView overflowed horizontally by ${browseBox.overflow}px: ${JSON.stringify(browseBox.offenders)}`);
-    }
+    await assertMobileNoOverflow('mobile categories');
+    await screenshot('song-mobile-categories.png');
 
-    // 7a3. Mobile Search (category capsules + aggregated results already loaded from Step 2).
-    await evaluate(`document.querySelector('[data-testid="browse-search-btn"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="search-category-capsules"]')`, 10_000, 'mobile search view');
-    await sleep(300);
-    const searchBox = await evaluate(mobileOverflowExpr);
-    await screenshot('song-mobile-search.png');
-    if (searchBox.overflow > 1) {
-      throw new Error(`Mobile SearchView overflowed horizontally by ${searchBox.overflow}px: ${JSON.stringify(searchBox.offenders)}`);
-    }
-
-    // Return to Discover before opening Settings & Reader.
-    await evaluate(`document.querySelector('[data-testid="mobile-nav-discover"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'back to mobile discover');
+    // 6c. Mobile Book Dossier & Tag Editor: add + remove custom tag via ··· button.
+    await evaluate(`document.querySelector('[data-testid="mobile-nav-bookshelf"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="bookshelf-grid"]')`, 5_000, 'bookshelf before detail modal');
     await sleep(200);
+    const moreClicked = await evaluate(`(() => {
+      const cards = Array.from(document.querySelectorAll('[data-testid="book-card"]'));
+      const card = cards.find(c => (c.textContent || '').includes('红楼梦（节选）')) || cards[0];
+      const btn = card?.querySelector('[data-testid="book-card-more"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!moreClicked) throw new Error('book-card-more button not found on shelf card');
+    await waitFor(`!!document.querySelector('[data-testid="book-detail-modal"]') && !!document.querySelector('[data-testid="book-tag-editor"]')`, 5_000, 'book detail modal + tag editor');
+    await sleep(250);
 
-    // 7b. Mobile Bottom Nav 设置 -> mobile Settings sheet (no horizontal overflow inside sheet either).
+    const customTag = '松烟试读';
+    await evaluate(`(() => {
+      const el = document.querySelector('[data-testid="book-tag-input"]');
+      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      set.call(el, ${JSON.stringify(customTag)});
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(150);
+    await evaluate(`document.querySelector('[data-testid="book-tag-add-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="book-tag-editor"] button[aria-label="移除标签 ${customTag}"]')`, 8_000, 'custom tag added');
+    await sleep(250);
+    await assertMobileNoOverflow('mobile book detail');
+    await screenshot('song-mobile-book-detail.png');
+
+    await evaluate(`document.querySelector('[data-testid="book-tag-editor"] button[aria-label="移除标签 ${customTag}"]').click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="book-tag-editor"] button[aria-label="移除标签 ${customTag}"]')`, 8_000, 'custom tag removed');
+    await evaluate(`document.querySelector('[data-testid="book-detail-close"]').click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="book-detail-modal"]')`, 5_000, 'book detail closed');
+
+    // 6d. Open 宋词名篇选 on mobile -> reset layout to horizontal scroll via 5-row drawer -> immersive shot.
+    if (!(await evaluate(clickBookCoverExpr('宋词名篇选')))) throw new Error('Mobile: 宋词名篇选 card not found');
+    await waitFor(`!!document.querySelector('[data-testid="reader-view"] .folio-prose')`, 15_000, 'mobile reader prose');
+    await setReaderQuickPanel(true);
+    await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-paging-segment"]')`, 5_000, 'mobile settings drawer');
+    await evaluate(`(() => {
+      const btns = Array.from(document.querySelectorAll('[data-testid="reader-paging-segment"] button'));
+      const target = btns.find(b => (b.textContent || '').includes('上下'));
+      if (target) target.click();
+      return true;
+    })()`);
+    await waitFor(`!document.querySelector('.folio-vertical-rtl, .folio-paginated')`, 5_000, 'horizontal scroll layout active');
+    await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'drawer closed');
+
+    await setReaderQuickPanel(false);
+    const readerBox = await evaluate(`(() => {
+      const reader = document.querySelector('[data-testid="reader-view"]');
+      const header = reader.querySelector('header');
+      const scrollEl = document.querySelector('.folio-prose')?.closest('article')?.parentElement;
+      return {
+        headerHeight: header.getBoundingClientRect().height,
+        bottomDock: !!document.querySelector('[data-testid="reader-bottom-dock"]'),
+        paddingLeft: scrollEl ? parseFloat(getComputedStyle(scrollEl).paddingLeft) : 0,
+      };
+    })()`);
+    if (readerBox.bottomDock || readerBox.headerHeight > 40 || readerBox.paddingLeft < 19 || readerBox.paddingLeft > 25) {
+      throw new Error('Mobile immersive reader metrics unexpected: ' + JSON.stringify(readerBox));
+    }
+    await assertMobileNoOverflow('mobile immersive reader');
+    await sleep(250);
+    await screenshot('song-mobile-reader.png');
+
+    // 6e. Expanded Tomato quick bottom panel — ZERO color dots.
+    await setReaderQuickPanel(true);
+    const dockClean = await evaluate(`(() => {
+      const dock = document.querySelector('[data-testid="reader-bottom-dock"]');
+      if (!dock) return false;
+      return dock.querySelectorAll('button').length === 3 && dock.querySelectorAll('button:not([data-testid])').length === 0
+        && !!document.querySelector('[data-testid="reader-panel-stats"]')
+        && !!document.querySelector('[data-testid="reader-chapter-slider-row"]')
+        && !!document.querySelector('[data-testid="reader-listen-btn"]');
+    })()`);
+    if (!dockClean) throw new Error('Mobile expanded bottom panel missing Tomato rows or has color dots');
+    await assertMobileNoOverflow('mobile reader panel');
+    await sleep(250);
+    await screenshot('song-mobile-reader-panel.png');
+
+    // 6f. 5-row Settings Drawer + OLED theme showcase.
+    await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'mobile 5-row settings drawer');
+    const swatchCount = await evaluate(`document.querySelectorAll('[data-testid="reader-settings-drawer"] [data-testid^="reader-theme-"]').length`);
+    if (swatchCount !== 8) throw new Error(`Expected 8 circular swatches in settings drawer, got ${swatchCount}`);
+    await assertMobileNoOverflow('mobile reader settings drawer');
+    await sleep(250);
+    await screenshot('song-mobile-reader-settings.png');
+
+    await evaluate(`document.querySelector('[data-testid="reader-settings-drawer"] [data-testid="reader-theme-oled"]').click(); true`);
+    await waitFor(`document.documentElement.dataset.theme === 'oled'`, 5_000, 'OLED theme applied');
+    await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'drawer closed after OLED');
+    await assertMobileNoOverflow('mobile OLED theme');
+    await sleep(250);
+    await screenshot('song-theme-oled.png');
+
+    // Restore paper theme.
+    await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'drawer reopened for paper');
+    await evaluate(`document.querySelector('[data-testid="reader-settings-drawer"] [data-testid="reader-theme-paper"]').click(); true`);
+    await waitFor(`document.documentElement.dataset.theme === 'paper'`, 5_000, 'paper theme restored');
+    await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, 'drawer closed after paper');
+
+    // 6g. Volume-folded TOC in 3-tab book drawer.
+    await evaluate(`(() => {
+      if (!document.querySelector('[data-testid="reader-book-drawer"]')) {
+        document.querySelector('[data-testid="reader-dock-toc"]').click();
+      }
+      return true;
+    })()`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-book-drawer"]') && !!document.querySelector('[data-testid="reader-booktab-toc-panel"]')`, 5_000, 'mobile book drawer TOC');
+    await sleep(300);
+    const mobileTocText = await evaluate(`document.querySelector('[data-testid="reader-book-drawer"]').textContent`);
+    if (!mobileTocText.includes('第一卷') || !mobileTocText.includes('第二卷')) {
+      throw new Error('Mobile TOC drawer missing volume groups 第一卷 / 第二卷');
+    }
+    await assertMobileNoOverflow('mobile book TOC');
+    await screenshot('song-mobile-book-toc.png');
+
+    // 6h. Offline full-text search inside loaded book.
+    const searchTerm = await evaluate(`(() => {
+      const raw = (document.querySelector('.folio-prose')?.textContent || '').replace(/\\s+/g, '');
+      const s = raw.slice(6, 8);
+      return s.length >= 2 ? s : '明月';
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search page');
+    await evaluate(`((term) => {
+      const el = document.querySelector('[data-testid="reader-fullsearch-input"]');
+      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      set.call(el, term);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })(${JSON.stringify(searchTerm)})`);
+    await waitFor(`document.querySelectorAll('[data-testid="reader-fullsearch-page"] mark').length >= 1`, 5_000, 'offline full-text search matches');
+    await assertMobileNoOverflow('mobile full-text search');
+    await sleep(250);
+    await screenshot('song-mobile-fullsearch.png');
+
+    // Close search + drawer + reader cleanly.
+    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-back"]').click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search closed');
+    await evaluate(`document.querySelector('[data-testid="reader-toc-backdrop"]')?.click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="reader-book-drawer"]')`, 5_000, 'book drawer closed');
+    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="bookshelf-view"]') && getComputedStyle(document.querySelector('[data-testid="mobile-bottom-nav"]')).display !== 'none'`, 5_000, 'back on mobile shelf');
+    await assertMobileNoOverflow('mobile shelf after reading');
+
+    // 6i. Pure-local mobile Settings sheet.
     await evaluate(`document.querySelector('[data-testid="mobile-nav-settings"]').click(); true`);
     await waitFor(`(() => {
       const dlg = document.querySelector('[data-testid="settings-modal"]');
-      return !!dlg && dlg.open && !!document.querySelector('[data-testid="source-toggle-gutenberg"]');
-    })()`, 10_000, 'mobile settings sheet open');
+      return !!dlg && dlg.open && !!document.querySelector('[data-testid="settings-tab-general"]') && !!document.querySelector('[data-testid="settings-tab-cache"]');
+    })()`, 5_000, 'mobile settings sheet');
     await sleep(350);
-    const settingsBox = await evaluate(`(() => {
+    await assertMobileNoOverflow('mobile settings sheet');
+    const sheetBox = await evaluate(`(() => {
       const dlg = document.querySelector('[data-testid="settings-modal"]');
-      const body = dlg.querySelector('.overflow-y-auto');
-      const rect = dlg.getBoundingClientRect();
-      return {
-        innerWidth: window.innerWidth,
-        scrollWidth: document.documentElement.scrollWidth,
-        dialogLeft: Math.round(rect.left),
-        dialogRight: Math.round(rect.right),
-        bodyOverflow: body ? body.scrollWidth - body.clientWidth : 0,
-        sourceCount: document.querySelectorAll('[data-testid^="source-toggle-"]').length,
-      };
+      const r = dlg.getBoundingClientRect();
+      return { left: r.left, right: r.right, innerWidth: window.innerWidth, sourceToggles: dlg.querySelectorAll('[data-testid^="source-toggle-"]').length, opds: !!dlg.querySelector('[data-testid="opds-url-input"]') };
     })()`);
+    if (sheetBox.left < -0.5 || sheetBox.right > sheetBox.innerWidth + 0.5 || sheetBox.sourceToggles > 0 || sheetBox.opds) {
+      throw new Error('Mobile settings sheet geometry or online elements invalid: ' + JSON.stringify(sheetBox));
+    }
     await screenshot('song-mobile-settings.png');
-    if (settingsBox.scrollWidth > settingsBox.innerWidth + 1 || settingsBox.dialogRight > settingsBox.innerWidth + 1 || settingsBox.dialogLeft < -1 || settingsBox.bodyOverflow > 1) {
-      throw new Error(`Mobile Settings sheet overflowed horizontally: ${JSON.stringify(settingsBox)}`);
-    }
 
-    // Close Settings via its header close button, then return to Discover bottom nav.
-    await evaluate(`(() => {
-      const dlg = document.querySelector('[data-testid="settings-modal"]');
-      const btn = dlg?.querySelector('header button[aria-label]') || dlg?.querySelector('header button:last-of-type');
-      if (btn) btn.click();
-      return true;
+    // Mobile custom sources tab must also hold 0px horizontal overflow at 390x844.
+    await evaluate(`document.querySelector('[data-testid="settings-tab-custom_sources"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="custom-sources-panel"]')`, 5_000, 'mobile custom sources tab');
+    await sleep(250);
+    await assertMobileNoOverflow('mobile custom sources settings');
+    const mobileCs = await evaluate(`(() => {
+      const panel = document.querySelector('[data-testid="custom-sources-panel"]');
+      return { overflow: panel.scrollWidth - panel.clientWidth, empty: !!document.querySelector('[data-testid="custom-sources-empty"]') };
     })()`);
+    if (mobileCs.overflow !== 0 || !mobileCs.empty) throw new Error('Mobile custom sources overflow/empty state invalid: ' + JSON.stringify(mobileCs));
+    await evaluate(`document.querySelector('[data-testid="custom-import-tab-paste"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="custom-json-textarea"]')`, 5_000, 'mobile paste tab');
+    await sleep(200);
+    await assertMobileNoOverflow('mobile custom sources paste');
+    await evaluate(`document.querySelector('[data-testid="settings-modal"] header button[aria-label]').click(); true`);
     await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, 5_000, 'mobile settings closed');
-    await sleep(200);
 
-    // 7c. Open cached Pride and Prejudice (Continue Reading card preferred, spotlight CTA fallback).
-    await evaluate(`(() => {
-      const titleSpan = Array.from(document.querySelectorAll('span.line-clamp-2'))
-        .find(s => s.textContent.trim() === 'Pride and Prejudice');
-      const btn = titleSpan?.closest('button') || document.querySelector('[data-testid="discover-spotlight-read"]');
-      if (btn) btn.click();
-      return !!btn;
-    })()`);
-    await waitFor(`(() => {
-      const reader = document.querySelector('[data-testid="reader-view"]');
-      const prose = document.querySelector('.folio-prose');
-      if (!reader || !prose) return false;
-      const text = prose.textContent.trim();
-      return /truth universally acknowledged/i.test(text) && !/^list of illustrations/i.test(text);
-    })()`, 20_000, 'mobile reader Chapter 1 prose');
-
-    // Step 4 left global layout in vertical mode; switch to horizontal 滚动 via the mobile Aa bottom sheet
-    // so the portrait reader screenshot shows natural horizontal Chapter I prose (also exercises sheet open/backdrop close).
-    const needsHorizontal = await evaluate(`!!document.querySelector('.folio-vertical-rtl, .folio-paginated')`);
-    if (needsHorizontal) {
-      await evaluate(`document.querySelector('[data-testid="reader-settings-btn"]').click(); true`);
-      await waitFor(`!!document.querySelector('[data-testid="reader-typography-sheet"]')`, 5_000, 'mobile typography bottom sheet open');
-      await evaluate(`(() => {
-        const btns = Array.from(document.querySelectorAll('[data-testid="reader-typography-sheet"] .grid-cols-3 button'));
-        const target = btns.find(b => /滚动|Scroll/.test(b.textContent || '')) || btns[0];
-        if (target) target.click();
-        return true;
-      })()`);
-      await waitFor(`!document.querySelector('.folio-vertical-rtl, .folio-paginated')`, 5_000, 'horizontal scroll layout active');
-      await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]').click(); true`);
-      await waitFor(`!document.querySelector('[data-testid="reader-typography-sheet"]')`, 5_000, 'mobile typography sheet closed via backdrop');
-    }
-
-    await sleep(500);
-    const readerBox = await evaluate(`(() => {
-      const reader = document.querySelector('[data-testid="reader-view"]');
-      const header = reader?.querySelector('header');
-      const settingsBtn = document.querySelector('[data-testid="reader-settings-btn"]');
-      const hr = header ? header.getBoundingClientRect() : null;
-      const sr = settingsBtn ? settingsBtn.getBoundingClientRect() : null;
-      return {
-        innerWidth: window.innerWidth,
-        scrollWidth: document.documentElement.scrollWidth,
-        headerHeight: hr ? Math.round(hr.height) : 0,
-        settingsBtnRight: sr ? Math.round(sr.right) : 0,
-      };
-    })()`);
-    await screenshot('song-mobile-reader.png');
-    if (readerBox.scrollWidth > readerBox.innerWidth + 1) {
-      throw new Error(`Mobile Reader overflowed horizontally by ${readerBox.scrollWidth - readerBox.innerWidth}px`);
-    }
-    if (readerBox.headerHeight < 40 || readerBox.headerHeight > 64 || readerBox.settingsBtnRight > readerBox.innerWidth + 1) {
-      throw new Error(`Mobile Reader header wrapped or clipped controls: ${JSON.stringify(readerBox)}`);
-    }
-
-    // 7d. Reveal bottom 3-entry dock via center tap.
-    await evaluate(`(() => {
-      const prose = document.querySelector('.folio-prose');
-      const r = prose ? prose.getBoundingClientRect() : { left: 195, top: 422, width: 0, height: 0 };
-      const target = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2) || prose;
-      target?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: window.innerWidth / 2, clientY: window.innerHeight / 2 }));
-      return !!target;
-    })()`);
-    await waitFor(`(() => {
-      const dock = document.querySelector('[data-testid="reader-bottom-dock"]');
-      return dock && !dock.className.includes('pointer-events-none');
-    })()`, 5_000, 'mobile reader bottom dock revealed');
-    await sleep(300);
-    await screenshot('song-mobile-reader-dock.png');
-
-    // 7e. Open 5-row Settings Drawer & Spacing sub-panel.
-    await evaluate(`document.querySelector('[data-testid="reader-dock-settings"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-settings-drawer"]')`, 5_000, '5-row settings drawer');
-    await sleep(300);
-    await screenshot('song-mobile-reader-settings.png');
-    const drawerBox = await evaluate(mobileOverflowExpr);
-    if (drawerBox.overflow > 1) throw new Error(`Mobile settings drawer overflowed by ${drawerBox.overflow}px`);
-
-    await evaluate(`document.querySelector('[data-testid="reader-spacing-btn"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-spacing-panel"]')`, 5_000, 'spacing sub-panel');
-    await sleep(250);
-    await screenshot('song-mobile-reader-spacing.png');
-
-    // Theme showcases (豆沙绿 / 暖黄 / 深炭灰 / 纯黑 OLED), then restore 宣纸.
-    for (const [id, file] of [
-      ['bean', 'song-theme-bean.png'],
-      ['warm', 'song-theme-warm.png'],
-      ['charcoal', 'song-theme-midnight.png'],
-      ['oled', 'song-theme-oled.png'],
-    ]) {
-      await evaluate(`document.querySelector('[data-testid="reader-theme-${id}"]')?.click(); true`);
-      await waitFor(`document.documentElement.dataset.theme === '${id}'`, 5_000, `theme ${id}`);
-      await sleep(250);
-      await screenshot(file);
-    }
-    await evaluate(`document.querySelector('[data-testid="reader-theme-paper"]')?.click(); true`);
-    await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]')?.click(); true`);
-    await sleep(200);
-
-    // 7f. E3 In-book 3-tab drawer (详情 / 目录 / 笔记) + Local Full-Text Search (history + results).
-    await evaluate(`document.querySelector('[data-testid="reader-dock-toc"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-book-drawer"]')`, 5_000, 'in-book drawer');
-    await sleep(250);
-    await screenshot('song-mobile-book-toc.png');
-
-    await evaluate(`document.querySelector('[data-testid="reader-booktab-detail"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-booktab-detail-panel"]')`, 5_000, 'detail tab');
-    await sleep(200);
-    await screenshot('song-mobile-book-detail.png');
-
-    await evaluate(`document.querySelector('[data-testid="reader-booktab-notes"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-booktab-notes-panel"]')`, 5_000, 'notes tab');
-    await sleep(200);
-    await screenshot('song-mobile-book-notes.png');
-
-    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-btn"]').click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search page');
-    await evaluate(`(() => {
-      const el = document.querySelector('[data-testid="reader-fullsearch-input"]');
-      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      set.call(el, 'Bennet');
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      return true;
-    })()`);
-    await sleep(400);
-    await screenshot('song-mobile-fullsearch.png');
-    // Clear the input (submit already saved 'Bennet' to history) to verify the 2-column history grid.
-    await evaluate(`document.querySelector('[data-testid="reader-fullsearch-page"] button[aria-label="清空输入"]')?.click(); true`);
-    await waitFor(`!!document.querySelector('[data-testid="reader-fullsearch-history"]')`, 5_000, 'local full-text search history grid');
-    await sleep(200);
-    await screenshot('song-mobile-fullsearch-history.png');
-    // Click the saved history pill, then jump to a hit (prefer non-first chapter if available) and verify return-to-prev pill.
-    await evaluate(`(() => {
-      const pill = Array.from(document.querySelectorAll('[data-testid="reader-fullsearch-history"] button'))
-        .find(b => b.textContent.trim() === 'Bennet');
-      if (pill) pill.click();
-      return !!pill;
-    })()`);
-    await waitFor(`document.querySelectorAll('[data-testid="reader-fullsearch-page"] button p').length >= 1`, 5_000, 'full-text hits from history');
-    await evaluate(`(() => {
-      const hits = Array.from(document.querySelectorAll('[data-testid="reader-fullsearch-page"] button p'))
-        .map(p => p.closest('button')).filter(Boolean);
-      const target = hits.find((btn, idx) => idx > 0) || hits[0];
-      if (target) target.click();
-      return !!target;
-    })()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-fullsearch-page"]')`, 5_000, 'full-text search closed after hit jump');
-    await waitFor(`!!document.querySelector('[data-testid="reader-return-prev-pos"]')`, 5_000, 'return-to-previous-position pill');
-    await sleep(150);
-
-    return `390x844 portrait clean (discover/browse/search/settings/reader/drawer/themes/fullsearch overflow=0px, ${settingsBox.sourceCount} sources)`;
+    return `390x844 portrait: 4-tab nav (>=${Math.round(navCheck.minHeight)}px), all 10 views overflow=0px, tag add/remove + volumes + full-text search + OLED verified`;
   } finally {
     await send('Emulation.clearDeviceMetricsOverride').catch(() => {});
   }
@@ -627,7 +839,7 @@ async function main() {
   }
   cdpPort = await pickCdpPort();
   summary.cdpPort = cdpPort;
-  tempUserDataDir = mkdtempSync(path.join(tmpdir(), 'folio-smoke-'));
+  tempUserDataDir = mkdtempSync(path.join(tmpdir(), 'folio-song-local-'));
 
   const winElectron = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
   const binElectron = path.join(repoRoot, 'node_modules', '.bin', 'electron');
@@ -635,10 +847,6 @@ async function main() {
     ? winElectron
     : existsSync(binElectron) ? binElectron : 'electron';
 
-  // src/main/index.ts resolves userData via app.getPath('userData'); the
-  // Chromium --user-data-dir switch overrides it, isolating this run.
-  // Strip ELECTRON_RUN_AS_NODE (some CI/agent harnesses set it): it would make
-  // electron.exe run as plain Node, where require('electron') has no `app`.
   const childEnv = { ...process.env, FOLIO_DISABLE_PREWARM: '1' };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   child = spawn(electronBin, [
@@ -674,20 +882,26 @@ async function main() {
   await send('Runtime.enable');
   await send('Log.enable');
   await send('Page.enable');
+  await send('Network.enable');
+  // Enforce 100% offline rendering: block all external http(s) traffic at CDP network layer.
+  await send('Network.setBlockedURLs', { urls: ['http://*', 'https://*'] });
 
-  await runStep('1 song-discover', stepDiscover);
-  await runStep('2 song-search', stepSearch);
-  await runStep('3 song-reader-en', stepReaderEn);
-  await runStep('4 song-reader-zh-vertical', stepReaderZhVertical);
-  await runStep('5 song-bookshelf', stepBookshelf);
-  await runStep('6 song-settings', stepSettings);
-  await runStep('7 song-mobile-portrait', stepMobilePortrait);
+  await runStep('1 song-bookshelf-home', stepBookshelfHome);
+  await runStep('2 song-categories', stepCategories);
+  await runStep('3 song-reader-immersive+panel', stepReaderImmersiveAndPanel);
+  await runStep('4 song-reader-vertical+paginated', stepSongciVerticalAndPaginated);
+  await runStep('5 song-settings-local+cache', stepSettingsLocal);
+  await runStep('6 song-mobile-portrait', stepMobilePortrait);
+
+  await sleep(400);
+  if (summary.externalRequests.length > 0) {
+    throw new Error('Renderer attempted external HTTP(S) requests in offline mode: ' + JSON.stringify(summary.externalRequests.slice(0, 10)));
+  }
   summary.totalDurationMs = Date.now() - started;
 }
 
 async function cleanup() {
   try { ws?.close(); } catch { /* already closed */ }
-  // Kill ONLY the child we spawned (and its tree) — never a user's live Electron.
   if (child && child.exitCode === null && !child.killed) {
     if (process.platform === 'win32') {
       try {
@@ -705,7 +919,7 @@ async function cleanup() {
         rmSync(tempUserDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
         break;
       } catch {
-        await sleep(300); // Electron may still hold file locks on Windows
+        await sleep(300);
       }
     }
   }
@@ -720,34 +934,29 @@ try {
 }
 
 const requiredShots = [
-  'song-discover.png',
-  'song-search.png',
-  'song-reader-en.png',
-  'song-reader-paginated.png',
+  'song-bookshelf-home.png',
+  'song-categories.png',
+  'song-reader-immersive.png',
+  'song-reader-panel.png',
   'song-reader-zh-vertical.png',
-  'song-bookshelf.png',
-  'song-settings.png',
+  'song-reader-paginated.png',
+  'song-settings-local.png',
+  'song-custom-sources-empty.png',
+  'song-custom-sources-imported.png',
   'song-cache.png',
-  'song-mobile-portrait.png',
-  'song-mobile-browse.png',
-  'song-mobile-search.png',
-  'song-mobile-settings.png',
-  'song-mobile-reader.png',
-  'song-mobile-reader-dock.png',
-  'song-mobile-reader-settings.png',
-  'song-mobile-reader-spacing.png',
+  'song-mobile-bookshelf.png',
+  'song-mobile-categories.png',
   'song-mobile-book-detail.png',
-  'song-mobile-book-toc.png',
-  'song-mobile-book-notes.png',
-  'song-mobile-fullsearch.png',
-  'song-mobile-fullsearch-history.png',
-  'song-theme-bean.png',
-  'song-theme-warm.png',
-  'song-theme-midnight.png',
+  'song-mobile-reader.png',
+  'song-mobile-reader-panel.png',
+  'song-mobile-reader-settings.png',
   'song-theme-oled.png',
+  'song-mobile-book-toc.png',
+  'song-mobile-fullsearch.png',
+  'song-mobile-settings.png',
 ];
 const allShots = requiredShots.every((n) => (summary.screenshots[n]?.bytes ?? 0) > 0);
-const allSteps = summary.steps.length === 7 && summary.steps.every((s) => s.ok);
-summary.exitCode = allShots && allSteps && summary.errors.length === 0 ? 0 : 1;
+const allSteps = summary.steps.length === 6 && summary.steps.every((s) => s.ok);
+summary.exitCode = allShots && allSteps && summary.errors.length === 0 && summary.externalRequests.length === 0 ? 0 : 1;
 console.log(JSON.stringify(summary, null, 2));
 process.exit(summary.exitCode);

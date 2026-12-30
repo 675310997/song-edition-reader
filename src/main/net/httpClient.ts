@@ -3,6 +3,8 @@ export interface HttpRequestOptions {
   timeoutMs?: number;
   headers?: Record<string, string>;
   cache?: boolean;
+  method?: 'GET' | 'POST';
+  body?: string;
 }
 
 export interface HttpTransport {
@@ -22,8 +24,9 @@ export function setHttpTransport(transport: HttpTransport | null): void {
 
 export function isAllowedExternalUrl(raw: string): boolean {
   try {
-    return typeof raw === 'string' && /^https?:\/\//i.test(raw) &&
-      !!new URL(raw).hostname && !/[\x00-\x20\\]/.test(raw);
+    if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw) || /[\x00-\x20\\]/.test(raw)) return false;
+    const u = new URL(raw);
+    return Boolean(u.hostname) && !u.username && !u.password;
   } catch { return false; }
 }
 
@@ -42,13 +45,15 @@ async function request(url: string, options: HttpRequestOptions, timeout: number
   if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
   const timer = AbortSignal.timeout(options.timeoutMs ?? timeout);
   const response = await fetch(url, {
+    method: options.method ?? 'GET',
+    body: options.method === 'POST' ? options.body : undefined,
     headers: { ...options.headers, 'User-Agent': USER_AGENT },
     redirect: 'follow',
     signal: options.signal ? AbortSignal.any([options.signal, timer]) : timer,
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new Error('HTTP ' + response.status);
+    throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
   }
   return response;
 }
@@ -90,7 +95,7 @@ export async function fetchText(url: string, opts: HttpRequestOptions = {}) {
   opts.signal?.throwIfAborted();
   if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
   const key = JSON.stringify([url, opts.headers]);
-  const useCache = opts.cache !== false;
+  const useCache = opts.cache !== false && opts.method !== 'POST';
   const hit = useCache && cache.get(key);
   if (hit) {
     cache.delete(key);

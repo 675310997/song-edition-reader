@@ -8,9 +8,7 @@ import type {
   SearchQuery,
 } from '../../shared/types';
 import { pickCoverAccent } from '../../shared/constants';
-import { isAllowedExternalUrl } from '../net/httpClient';
-
-const USER_AGENT = 'LuminaFolio/1.0 (Global Free Legal Book Reader)';
+import { fetchText, isAllowedExternalUrl } from '../net/httpClient';
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -430,21 +428,18 @@ function allowedOpdsUrl(url: string): boolean {
 
 async function fetchOpds(url: string, signal?: AbortSignal, timeoutMs = 12000): Promise<FetchedDoc> {
   if (!allowedOpdsUrl(url)) throw new Error('无效网址');
-  const timer = AbortSignal.timeout(timeoutMs);
-  const response = await fetch(url, {
+  const body = await fetchText(url, {
+    signal,
+    timeoutMs,
     headers: {
-      'User-Agent': USER_AGENT,
       Accept: 'application/opds+json, application/opds-publication+json, application/atom+xml, application/xml, text/xml, application/json, */*',
     },
-    redirect: 'follow',
-    signal: signal ? AbortSignal.any([signal, timer]) : timer,
   });
-  const body = await response.text();
   return {
-    url: response.url || url,
+    url,
     body,
-    contentType: response.headers.get('content-type') ?? '',
-    status: response.status,
+    contentType: '',
+    status: 200,
   };
 }
 
@@ -474,7 +469,6 @@ export async function searchOpdsFeed(
   if (!isAllowedExternalUrl(target)) throw new Error('无效网址');
 
   let doc = await fetchOpds(target, signal, timeoutMs);
-  if (doc.status < 200 || doc.status >= 300) throw new Error('HTTP ' + doc.status);
   let parsed = parseFetched(doc, feed.name);
   let usedSearch = rawUrl.includes('{');
 
@@ -486,21 +480,25 @@ export async function searchOpdsFeed(
         if (!/\{searchTerms\}|\{query\}|\{\?query/i.test(searchHref)) {
           const resolved = resolveUrl(searchHref, doc.url);
           if (resolved) {
-            const desc = await fetchOpds(resolved, signal, timeoutMs);
-            if (desc.status >= 200 && desc.status < 300) {
+            try {
+              const desc = await fetchOpds(resolved, signal, timeoutMs);
               const template = extractOpenSearchTemplate(desc.body);
               if (template) searchUrl = template;
+            } catch {
+              // Keep the original search href when the OpenSearch descriptor cannot be fetched.
             }
           }
         }
         const filled = fillTemplate(searchUrl, q);
         const absolute = resolveUrl(filled, doc.url) ?? filled;
         if (isAllowedExternalUrl(absolute)) {
-          const searched = await fetchOpds(absolute, signal, timeoutMs);
-          if (searched.status >= 200 && searched.status < 300) {
+          try {
+            const searched = await fetchOpds(absolute, signal, timeoutMs);
             doc = searched;
             parsed = parseFetched(doc, feed.name);
             usedSearch = true;
+          } catch {
+            // Fall back to filtering the original feed when search fails.
           }
         }
       }
@@ -515,11 +513,13 @@ export async function searchOpdsFeed(
           absolute = filled;
         }
         if (isAllowedExternalUrl(absolute)) {
-          const searched = await fetchOpds(absolute, signal, timeoutMs);
-          if (searched.status >= 200 && searched.status < 300) {
+          try {
+            const searched = await fetchOpds(absolute, signal, timeoutMs);
             doc = searched;
             parsed = parseFetched(doc, feed.name);
             usedSearch = true;
+          } catch {
+            // Fall back to filtering the original feed when search fails.
           }
         }
       }
@@ -544,9 +544,6 @@ export async function testOpdsFeed(url: string, signal?: AbortSignal): Promise<O
     }
     const doc = await fetchOpds(target, signal);
     const latencyMs = Date.now() - started;
-    if (doc.status < 200 || doc.status >= 300) {
-      return { ok: false, latencyMs, error: 'HTTP ' + doc.status };
-    }
     const parsed = parseFetched(doc);
     return {
       ok: true,

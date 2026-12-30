@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createLibraryStore, hashBookId, formatAnnotationsMarkdown } from '../src/main/store/libraryStore';
-import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, LEGACY_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
+import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, LEGACY_DEFAULT_ENABLED_SOURCES, LEGACY_V2_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
 import type { BookAnnotation, BookRecord } from '../src/shared/types';
 
 const makeBook = (id: string, title = 'Test Book'): BookRecord => ({
@@ -64,13 +64,71 @@ describe('createLibraryStore', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('starts empty with default settings and zero stats', () => {
+  it('首次启动写入三本离线书，清空后重启不再补书', () => {
     const store = createLibraryStore(tempDir);
-    expect(store.listLibrary()).toEqual([]);
+    const entries = store.listLibrary();
+    expect(entries).toHaveLength(3);
+    expect(createLibraryStore(tempDir).listLibrary()).toEqual(entries);
     expect(store.getSettings()).toEqual(DEFAULT_READER_SETTINGS);
     expect(store.getStats()).toMatchObject({
-      totalBooks: 0, finishedBooks: 0, totalAnnotations: 0, totalMinutesRead: 0, streakDays: 0,
+      totalBooks: 3, finishedBooks: 0, totalAnnotations: 0, totalMinutesRead: 0, streakDays: 0,
     });
+    for (const entry of entries) {
+      expect(entry).toMatchObject({ cached: true, finished: false, minutesRead: 0,
+        progress: { bookId: entry.book.id, percent: 0, scrollFraction: 0, chapterIndex: 0, updatedAt: entry.addedAt } });
+      store.removeBook(entry.book.id);
+    }
+    expect(createLibraryStore(tempDir).listLibrary()).toEqual([]);
+  });
+
+  it('旧空书架只迁移一次，非空书架不自动加书', () => {
+    const file = path.join(tempDir, 'folio-state.json');
+    writeFileSync(file, JSON.stringify({ library: [], minutes: 12 }));
+    const store = createLibraryStore(tempDir);
+    expect(store.getStats()).toMatchObject({ totalBooks: 3, totalMinutesRead: 12 });
+    expect(JSON.parse(readFileSync(file, 'utf8')).bundledSeeded).toBe(true);
+    const original = store.addBook(makeBook('gutenberg:1342'));
+    writeFileSync(file, JSON.stringify({ library: [original] }));
+    expect(createLibraryStore(tempDir).listLibrary()).toEqual([original]);
+  });
+
+  it('恢复仅补缺书，保留标签、进度和重新打开时的累计时长', () => {
+    const store = createLibraryStore(tempDir);
+    const [kept, removed] = store.listLibrary();
+    const id = kept.book.id;
+    const updated = store.updateBook(id, {
+      title: '  我的红楼梦 ', authors: [' 曹雪芹 ', ' '], subjects: [' 已读 ', '', '已读', '清代'], description: ' 摘录 ',
+    });
+    expect(updated.book).toMatchObject({ title: '我的红楼梦', authors: ['曹雪芹'], subjects: ['已读', '清代'], description: '摘录' });
+    for (const minutesReadDelta of [3, -1, 5]) store.saveProgress({ ...kept.progress, percent: 42, minutesReadDelta });
+    store.addBook(updated.book, true, true);
+    store.removeBook(removed.book.id);
+    const reopened = createLibraryStore(tempDir);
+    expect(reopened.listLibrary()).toHaveLength(2);
+    const restored = reopened.restoreBundledBooks();
+    expect(restored).toHaveLength(3);
+    expect(restored.find(e => e.book.id === removed.book.id)?.cached).toBe(true);
+    expect(reopened.restoreBundledBooks()).toEqual(restored);
+    expect(createLibraryStore(tempDir).getBook(id)).toMatchObject({
+      book: updated.book, progress: { percent: 42 }, minutesRead: 8,
+    });
+    expect(reopened.getStats().totalMinutesRead).toBe(8);
+  });
+
+  it('限制编辑长度与数量，拒绝空标题、未知书号和错误类型并保留原数据', () => {
+    const store = createLibraryStore(tempDir);
+    const id = store.listLibrary()[0].book.id;
+    const names = Array.from({ length: 15 }, (_, i) => String(i) + '字'.repeat(30));
+    const { book } = store.updateBook(id, { title: '书'.repeat(210), authors: names, subjects: names, description: '文'.repeat(2010) });
+    expect(book.title).toHaveLength(200);
+    expect(book.authors).toHaveLength(10);
+    expect(book.subjects).toHaveLength(12);
+    expect(book.subjects?.every(tag => tag.length === 24)).toBe(true);
+    expect(book.description).toHaveLength(2000);
+    expect(() => store.updateBook(id, { title: '  ' })).toThrow('书名不能为空');
+    expect(() => store.updateBook('missing', {})).toThrow('书架中没有这本书');
+    expect(() => store.updateBook(id, { title: '未提交', subjects: [1 as unknown as string] })).toThrow();
+    expect(createLibraryStore(tempDir).getBook(id)?.book).toEqual(book);
   });
 
   it('persists library atomically across a fresh store reload (no leftover tmp files)', () => {
@@ -82,7 +140,7 @@ describe('createLibraryStore', () => {
 
     const reloaded = createLibraryStore(tempDir);
     const entries = reloaded.listLibrary();
-    expect(entries).toHaveLength(1);
+    expect(entries).toHaveLength(4);
     expect(entries[0].book.id).toBe('gutenberg:1342');
     expect(entries[0].progress.percent).toBe(0);
     expect(entries[0].finished).toBe(false);
@@ -90,14 +148,15 @@ describe('createLibraryStore', () => {
 
   it('addBook deduplicates by id, preserving addedAt and cached flags; removeBook deletes', () => {
     const store = createLibraryStore(tempDir);
+    const samples = store.listLibrary();
     const first = store.addBook(makeBook('gutenberg:1342'), true);
     const second = store.addBook(makeBook('gutenberg:1342'), false);
-    expect(store.listLibrary()).toHaveLength(1);
+    expect(store.listLibrary()).toEqual([second, ...samples]);
     expect(second.addedAt).toBe(first.addedAt);
     expect(second.cached).toBe(true);
     store.removeBook('gutenberg:1342');
-    expect(store.listLibrary()).toEqual([]);
-    expect(createLibraryStore(tempDir).listLibrary()).toEqual([]);
+    expect(store.listLibrary()).toEqual(samples);
+    expect(createLibraryStore(tempDir).listLibrary()).toEqual(samples);
   });
 
   it('saveProgress updates percent/finished, accumulates minutes and streak', () => {
@@ -130,6 +189,7 @@ describe('createLibraryStore', () => {
 
     const reloaded = createLibraryStore(tempDir);
     expect(reloaded.getBook('gutenberg:1342')!.progress.percent).toBe(99);
+    expect(reloaded.getBook('gutenberg:1342')!.minutesRead).toBe(10);
     expect(reloaded.getStats().totalMinutesRead).toBe(10);
   });
 
@@ -179,15 +239,24 @@ describe('createLibraryStore', () => {
     expect(standalone.endsWith('\n')).toBe(true);
   });
 
-  it('无版本旧六源按集合升级，下一次保存时写入八源及版本', () => {
+  it('将旧六源与 v2 八源预设自动迁移为空预设并升级版本号，拒绝带凭据的 OPDS 地址', () => {
     const file = path.join(tempDir, 'folio-state.json');
-    writeFileSync(file, JSON.stringify({ settings: { enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() } }));
-    const store = createLibraryStore(tempDir);
     const expected = { enabledSources: DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION };
-    expect(store.getSettings()).toMatchObject(expected);
-    store.updateSettings({ fontSize: 22 });
-    expect(JSON.parse(readFileSync(file, 'utf8')).settings).toMatchObject(expected);
-    expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ ...expected, fontSize: 22 });
+    for (const legacy of [
+      { enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() },
+      { enabledSources: [...LEGACY_V2_DEFAULT_ENABLED_SOURCES].reverse(), sourcesPresetVersion: 2 },
+    ]) {
+      writeFileSync(file, JSON.stringify({ settings: legacy }));
+      const store = createLibraryStore(tempDir);
+      expect(store.getSettings()).toMatchObject(expected);
+      store.updateSettings({ fontSize: 22 });
+      expect(JSON.parse(readFileSync(file, 'utf8')).settings).toMatchObject(expected);
+      expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ ...expected, fontSize: 22 });
+    }
+    const store = createLibraryStore(tempDir);
+    expect(() => store.updateSettings({
+      customOpdsFeeds: [{ id: 'cred', name: 'Bad', url: 'https://user:pass@example.org/opds', enabled: true }],
+    })).toThrow();
   });
 
   it('保留用户自选、主动关闭全部及已升级后重新选择的旧六源', () => {
@@ -234,6 +303,29 @@ describe('createLibraryStore', () => {
     const reloaded = createLibraryStore(tempDir);
     expect(reloaded.getSettings().fontSize).toBe(22);
     expect(reloaded.getSettings().theme).toBe('sepia');
+  });
+
+  it('persists custom_rule sources and optional OPDS groups without re-enabling built-in sources', () => {
+    const store = createLibraryStore(tempDir);
+    expect(store.getSettings().enabledSources).toEqual([]);
+    const rule = {
+      id: 'rule-store',
+      name: 'Store Rule',
+      baseUrl: 'https://example.org',
+      enabled: true,
+      search: { url: 'https://example.org/search?q={{query}}', list: '.item', title: '.title', bookUrl: 'a@href' },
+      toc: { list: '.chap', title: '.name', url: 'a@href' },
+      content: { body: '.content' },
+    };
+    const updated = store.updateSettings({
+      enabledSources: ['custom_rule', 'opds'],
+      customOpdsFeeds: [{ id: 'feed-1', name: 'Feed', url: 'https://example.org/opds', group: '公开', enabled: true }],
+      customRuleSources: [rule],
+    });
+    expect(updated.enabledSources).toEqual(['custom_rule', 'opds']);
+    expect(updated.customOpdsFeeds?.[0].group).toBe('公开');
+    expect(updated.customRuleSources?.[0].id).toBe('rule-store');
+    expect(createLibraryStore(tempDir).getSettings().customRuleSources?.[0].name).toBe('Store Rule');
   });
 
   it('falls back to empty default state when folio-state.json is corrupted', () => {

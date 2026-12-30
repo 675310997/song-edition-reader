@@ -7,9 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {
-  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES, SOURCE_META,
-} from '../../shared/constants';
+import { DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, SOURCE_META } from '../../shared/constants';
 import { t } from '../../shared/i18n';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 import type {
@@ -20,6 +18,9 @@ import type {
   BookSourceCategory,
   CacheSettings,
   CacheStats,
+  CustomRuleSource,
+  CustomSourceImportResult,
+  CustomSourceTestResult,
   CuratedCatalogResponse,
   LibraryEntry,
   OpdsTestResult,
@@ -31,23 +32,28 @@ import type {
   SearchLanguageFilter,
   SearchStreamEvent,
   SourceHealthResult,
+  UpdateBookMetaInput,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { syncNativeSystemBars } from '../lib/nativeLifecycle';
 
-export type AppView = 'discover' | 'browse' | 'search' | 'bookshelf' | 'notes' | 'reader';
-type SettingsTab = 'sources' | 'cache';
+export type AppView = 'bookshelf' | 'categories' | 'notes' | 'reader';
+export type SettingsTab = 'general' | 'custom_sources' | 'cache';
+export type SearchScope = 'local' | 'custom';
 type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
+type LegacyViewInput = AppView | 'discover' | 'browse' | 'search';
 
-export function enabledSearchSources(settings: ReaderSettings, category: SearchFilters['category'] = 'all'): BookSource[] {
+/** Legacy export kept so unmounted legacy modules still type-check offline; never triggers network calls. */
+export function enabledSearchSources(settings: ReaderSettings, category: BookSourceCategory | 'all' = 'all'): BookSource[] {
   const enabled = settings.enabledSources ?? DEFAULT_ENABLED_SOURCES;
-  const sources = ONLINE_SEARCH_SOURCES.filter(source => enabled.includes(source));
-  if (settings.customOpdsFeeds?.some(feed => feed.enabled)) sources.push('opds');
-  return category === 'all' ? sources : sources.filter(source => SOURCE_META[source].category === category);
+  return (Object.keys(SOURCE_META) as BookSource[]).filter(
+    source => source !== 'opds' && enabled.includes(source) && (category === 'all' || SOURCE_META[source].category === category),
+  );
 }
 
 const stageLabels: Record<BookLoadStage, [string, string]> = {
-  checking_cache: ['正在检查临时缓存…', 'Checking temporary cache…'],
-  downloading: ['正在连接书源并下载正文…', 'Downloading the book…'],
+  checking_cache: ['正在打开本地书籍…', 'Opening local book…'],
+  downloading: ['正在读取文件…', 'Reading local file…'],
   parsing: ['正在解析章节结构…', 'Preparing chapters…'],
   ready: ['正在展卷…', 'Opening the book…'],
   error: ['载入失败', 'Could not load the book'],
@@ -60,10 +66,12 @@ export interface SearchFilters {
   language: SearchLanguageFilter;
 }
 
-function mergeSearchFilters(current: SearchFilters, patch: Partial<SearchFilters>): SearchFilters {
-  const changed = patch.category !== undefined && patch.category !== current.category;
-  return { ...current, ...patch, source: patch.source ?? (changed ? 'all' : current.source) };
-}
+const DEFAULT_FILTERS: SearchFilters = {
+  freeFullTextOnly: true,
+  category: 'all',
+  source: 'all',
+  language: 'all',
+};
 
 export type ToastTone = 'info' | 'success' | 'error';
 
@@ -75,22 +83,11 @@ export interface ToastItem {
 
 export interface AppContextValue {
   view: AppView;
-  setView: (view: AppView) => void;
-  searchQuery: string;
-  setSearchQuery: (q: string) => void;
-  searchId: string | null;
-  isSearching: boolean;
-  searchStatuses: Record<BookSource, ProviderSearchStatus>;
-  searchResults: BookRecord[];
-  hasSearched: boolean;
-  searchFilters: SearchFilters;
-  setSearchFilters: (patch: Partial<SearchFilters>, autoRun?: boolean) => void;
-  startSearch: (overrideQuery?: string, overrideFilters?: Partial<SearchFilters>) => Promise<void>;
-  clearSearch: () => void;
-  catalog: CuratedCatalogResponse | null;
-  isCatalogLoading: boolean;
-  catalogError: string | null;
-  reloadCatalog: () => Promise<void>;
+  setView: (view: LegacyViewInput) => void;
+  shelfSearchQuery: string;
+  setShelfSearchQuery: (q: string) => void;
+  shelfCategoryFilter: string;
+  setShelfCategoryFilter: (filter: string) => void;
   library: LibraryEntry[];
   libraryMap: Map<string, LibraryEntry>;
   isLibraryLoading: boolean;
@@ -108,6 +105,8 @@ export interface AppContextValue {
   closeReader: () => void;
   toggleShelf: (book: BookRecord) => Promise<void>;
   removeFromShelf: (bookId: string) => Promise<void>;
+  updateBookMeta: (bookId: string, patch: UpdateBookMetaInput) => Promise<void>;
+  restoreBundledBooks: () => Promise<void>;
   saveProgress: (progress: ReadingProgress) => Promise<void>;
   saveAnnotation: (input: SaveAnnotationInput) => Promise<BookAnnotation | null>;
   deleteAnnotation: (id: string) => Promise<void>;
@@ -117,27 +116,49 @@ export interface AppContextValue {
   updateSettings: (patch: SettingsPatch) => Promise<void>;
   settingsModalOpen: boolean;
   settingsModalTab: SettingsTab;
-  openSettings: (tab?: SettingsTab) => void;
+  openSettings: (tab?: SettingsTab | 'sources') => void;
   closeSettings: () => void;
+  hasImportedSources: boolean;
+  searchScope: SearchScope;
+  setSearchScope: (scope: SearchScope) => void;
+  customSearchResults: BookRecord[];
+  isCustomSearching: boolean;
+  hasCustomSearched: boolean;
+  customSearchError: string | null;
+  startCustomSearch: (overrideQuery?: string) => Promise<void>;
+  clearCustomSearch: () => void;
+  opdsTestFeed: (url: string) => Promise<OpdsTestResult>;
+  testCustomRule: (rule: CustomRuleSource) => Promise<CustomSourceTestResult>;
+  fetchCustomSourceUrl: (url: string) => Promise<CustomSourceImportResult>;
+  pickCustomSourceJsonFile: () => Promise<{ name: string; content: string } | null>;
+  checkCustomSourcesHealth: () => Promise<SourceHealthResult[]>;
   cacheStats: CacheStats | null;
   refreshCacheStats: () => Promise<void>;
   clearCache: () => Promise<void>;
   runCacheCleanup: () => Promise<void>;
-  opdsTestFeed: (url: string) => Promise<OpdsTestResult>;
-  checkSourceHealth: (sources?: BookSource[]) => Promise<SourceHealthResult[]>;
   openExternal: (url: string) => Promise<void>;
   refreshStats: () => Promise<void>;
   toasts: ToastItem[];
   addToast: (message: string, tone?: ToastTone) => void;
   dismissToast: (id: string) => void;
-}
 
-const DEFAULT_FILTERS: SearchFilters = {
-  freeFullTextOnly: true,
-  category: 'all',
-  source: 'all',
-  language: 'all',
-};
+  // Offline-safe compatibility fields for legacy unmounted components (never fetch online data).
+  searchQuery: string;
+  setSearchQuery: (q: string) => void;
+  searchId: string | null;
+  isSearching: boolean;
+  searchStatuses: Record<BookSource, ProviderSearchStatus>;
+  searchResults: BookRecord[];
+  hasSearched: boolean;
+  searchFilters: SearchFilters;
+  setSearchFilters: (patch: Partial<SearchFilters>, autoRun?: boolean) => void;
+  startSearch: (overrideQuery?: string, overrideFilters?: Partial<SearchFilters>) => Promise<void>;
+  clearSearch: () => void;
+  catalog: CuratedCatalogResponse | null;
+  isCatalogLoading: boolean;
+  catalogError: string | null;
+  reloadCatalog: () => Promise<void>;
+}
 
 const DEFAULT_STATS: ReadingStats = {
   totalBooks: 0,
@@ -147,41 +168,23 @@ const DEFAULT_STATS: ReadingStats = {
   streakDays: 0,
 };
 
-function createEmptyStatuses(initialState: 'pending' | 'loading' = 'pending'): Record<BookSource, ProviderSearchStatus> {
+function createOfflineStatuses(): Record<BookSource, ProviderSearchStatus> {
   const result = {} as Record<BookSource, ProviderSearchStatus>;
-  for (const source of ONLINE_SEARCH_SOURCES) {
-    result[source] = { source, state: initialState, count: 0 };
+  for (const key of Object.keys(SOURCE_META) as BookSource[]) {
+    result[key] = { source: key, state: 'done', count: 0 };
   }
-  result.local = { source: 'local', state: 'done', count: 0 };
-  result.opds = { source: 'opds', state: initialState, count: 0 };
   return result;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [view, setViewState] = useState<AppView>('discover');
-  const previousViewRef = useRef<AppView>('discover');
+  const [view, setViewState] = useState<AppView>('bookshelf');
+  const previousViewRef = useRef<AppView>('bookshelf');
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchId, setSearchId] = useState<string | null>(null);
-  const activeSearchIdRef = useRef<string | null>(null);
-  const searchSeq = useRef(0);
-  const startingSearchRef = useRef(false);
-  const bufferedChunksRef = useRef<SearchStreamEvent[]>([]);
-  const [isSearching, setIsSearching] = useState(false);
-  const [hasSearched, setHasSearched] = useState(false);
-  const [searchStatuses, setSearchStatuses] = useState<Record<BookSource, ProviderSearchStatus>>(() =>
-    createEmptyStatuses('pending'),
-  );
-  const [searchResults, setSearchResults] = useState<BookRecord[]>([]);
+  const [shelfSearchQuery, setShelfSearchQuery] = useState('');
+  const [shelfCategoryFilter, setShelfCategoryFilter] = useState('all');
   const [searchFilters, setSearchFiltersState] = useState<SearchFilters>(DEFAULT_FILTERS);
-  const searchFiltersRef = useRef<SearchFilters>(DEFAULT_FILTERS);
-  const searchQueryRef = useRef('');
-
-  const [catalog, setCatalog] = useState<CuratedCatalogResponse | null>(null);
-  const [isCatalogLoading, setIsCatalogLoading] = useState(true);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
 
   const [library, setLibrary] = useState<LibraryEntry[]>([]);
   const [isLibraryLoading, setIsLibraryLoading] = useState(true);
@@ -190,7 +193,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const settingsRef = useRef<ReaderSettings>(DEFAULT_READER_SETTINGS);
   const settingsWrite = useRef(Promise.resolve());
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab>('sources');
+  const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab>('general');
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const cacheSeq = useRef(0);
   const [stats, setStats] = useState<ReadingStats>(DEFAULT_STATS);
@@ -201,21 +204,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeBookLoadSeqRef = useRef(0);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-
-  useEffect(() => {
-    searchFiltersRef.current = searchFilters;
-  }, [searchFilters]);
-
-  useEffect(() => {
-    searchQueryRef.current = searchQuery;
-  }, [searchQuery]);
-
-  useEffect(() => {
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.theme = settings.theme;
-      document.documentElement.lang = settings.locale === 'zh' ? 'zh-CN' : 'en';
-    }
-  }, [settings]);
 
   const addToast = useCallback((message: string, tone: ToastTone = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -238,20 +226,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const reloadCatalog = useCallback(async () => {
-    setIsCatalogLoading(true);
-    setCatalogError(null);
-    try {
-      const data = await api.getCuratedCatalog();
-      setCatalog(data);
-    } catch (err) {
-      setCatalogError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsCatalogLoading(false);
-    }
-  }, []);
-
-  // Initial hydration
+  // Initial hydration — strictly local APIs only, zero catalog / network fetches.
   useEffect(() => {
     let cancelled = false;
 
@@ -270,8 +245,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         settingsRef.current = mergedSettings;
         setSettings(mergedSettings);
-        document.documentElement.dataset.theme = mergedSettings.theme;
-        document.documentElement.lang = mergedSettings.locale === 'zh' ? 'zh-CN' : 'en';
+        if (typeof document !== 'undefined') {
+          document.documentElement.dataset.theme = mergedSettings.theme;
+          document.documentElement.lang = mergedSettings.locale === 'zh' ? 'zh-CN' : 'en';
+        }
+        syncNativeSystemBars(mergedSettings.theme);
         setLibrary(loadedLibrary);
         setAnnotations(loadedAnnotations);
         setStats(loadedStats);
@@ -283,167 +261,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     void hydrate();
-    void reloadCatalog();
-
     return () => {
       cancelled = true;
     };
-  }, [reloadCatalog]);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = settings.theme;
+    }
+    syncNativeSystemBars(settings.theme);
+  }, [settings.theme]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = settings.locale === 'zh' ? 'zh-CN' : 'en';
+    }
+  }, [settings.locale]);
 
   useEffect(() => api.onBookLoadProgress?.(event => {
     setReaderState(current => {
       if (current.kind !== 'loading' || current.book.id !== event.bookId) return current;
-      const localRead = current.book.source === 'local' && event.stage === 'downloading';
-      const labels = localRead ? ['正在读取本地文件…', 'Reading local file…'] : stageLabels[event.stage];
+      const labels = event.stage === 'downloading'
+        ? ['正在读取本地文件…', 'Reading local file…']
+        : stageLabels[event.stage];
       return { ...current, stage: labels[settingsRef.current.locale === 'zh' ? 0 : 1] };
     });
   }), []);
 
-  const applySearchChunk = useCallback((event: SearchStreamEvent) => {
-    setSearchStatuses(prev => {
-      const { source, status } = event;
-      // 多个 OPDS 地址共用一个筛选项，后到的失败不能覆盖已成功的结果。
-      if (source === 'opds' && prev.opds.state === 'done') {
-        if (status.state === 'error') return prev;
-        return { ...prev, opds: { ...status, count: prev.opds.count + status.count } };
+  const setView = useCallback((next: LegacyViewInput) => {
+    const normalized: AppView =
+      next === 'browse' ? 'categories'
+        : next === 'discover' || next === 'search' ? 'bookshelf'
+          : next;
+    setViewState((curr) => {
+      if (curr !== 'reader' && normalized === 'reader') {
+        previousViewRef.current = curr;
       }
-      return { ...prev, [source]: status };
+      return normalized;
     });
-    setSearchResults(event.merged);
-    if (event.done) setIsSearching(false);
   }, []);
 
-  // 搜索编号返回前先暂存结果，之后只接收当前搜索的结果。
-  useEffect(() => {
-    const unsubscribe = api.onSearchChunk((event: SearchStreamEvent) => {
-      if (startingSearchRef.current) {
-        bufferedChunksRef.current.push(event);
-        return;
-      }
-      if (!activeSearchIdRef.current || event.searchId !== activeSearchIdRef.current) {
-        return;
-      }
-      applySearchChunk(event);
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [applySearchChunk]);
-
-  const setView = useCallback(
-    (next: AppView) => {
-      setViewState((curr) => {
-        if (curr !== 'reader' && next === 'reader') {
-          previousViewRef.current = curr;
-        }
-        return next;
-      });
-    },
-    [],
-  );
-
-  const resetSearchResults = useCallback(() => {
-    searchSeq.current += 1;
-    if (activeSearchIdRef.current) {
-      void api.searchCancel(activeSearchIdRef.current).catch(() => {});
-      activeSearchIdRef.current = null;
-    }
-    startingSearchRef.current = false;
-    bufferedChunksRef.current = [];
-    setSearchId(null);
-    setSearchResults([]);
-    setHasSearched(false);
-    setIsSearching(false);
-    setSearchStatuses(createEmptyStatuses());
+  const reloadCatalog = useCallback(async () => {
+    // Pure-local edition never loads or fetches an online curated catalog.
   }, []);
 
-  const startSearch = useCallback(
-    async (overrideQuery?: string, overrideFilters?: Partial<SearchFilters>) => {
-      const nextQuery = (overrideQuery !== undefined ? overrideQuery : searchQueryRef.current).trim();
-      const nextFilters: SearchFilters = overrideFilters
-        ? mergeSearchFilters(searchFiltersRef.current, overrideFilters)
-        : searchFiltersRef.current;
+  // Pure-local search compatibility: filters bookshelf instead of contacting any provider.
+  const startSearch = useCallback(async (overrideQuery?: string) => {
+    if (overrideQuery !== undefined) setShelfSearchQuery(overrideQuery);
+    setView('bookshelf');
+  }, [setView]);
 
-      if (overrideQuery !== undefined) {
-        setSearchQuery(overrideQuery);
-        searchQueryRef.current = overrideQuery;
-      }
-      if (overrideFilters) {
-        setSearchFiltersState(nextFilters);
-        searchFiltersRef.current = nextFilters;
-      }
-
-      if (!nextQuery) {
-        setView('search');
-        return;
-      }
-
-      resetSearchResults();
-      const seq = searchSeq.current;
-      setView('search');
-      const current = settingsRef.current;
-      const sources = enabledSearchSources(current, nextFilters.category)
-        .filter(source => nextFilters.source === 'all' || source === nextFilters.source);
-      if (!sources.length) return;
-      setHasSearched(true);
-      setIsSearching(true);
-      startingSearchRef.current = true;
-
-      const nextStatuses = createEmptyStatuses('pending');
-      for (const s of sources) {
-        nextStatuses[s] = { source: s, state: 'loading', count: 0 };
-      }
-      setSearchStatuses(nextStatuses);
-
-      try {
-        const res = await api.searchStart({
-          query: nextQuery,
-          sources,
-          customOpdsFeeds: sources.includes('opds') ? current.customOpdsFeeds ?? [] : [],
-          googleBooksApiKey: current.googleBooksApiKey,
-          language: nextFilters.language,
-          freeFullTextOnly: nextFilters.freeFullTextOnly,
-        });
-        if (seq !== searchSeq.current) {
-          void api.searchCancel(res.searchId).catch(() => {});
-          return;
-        }
-        activeSearchIdRef.current = res.searchId;
-        setSearchId(res.searchId);
-        const queued = bufferedChunksRef.current.filter((evt) => evt.searchId === res.searchId);
-        bufferedChunksRef.current = [];
-        startingSearchRef.current = false;
-        queued.forEach(applySearchChunk);
-      } catch (err) {
-        if (seq !== searchSeq.current) return;
-        bufferedChunksRef.current = [];
-        startingSearchRef.current = false;
-        setIsSearching(false);
-        addToast(err instanceof Error ? err.message : String(err), 'error');
-      }
-    },
-    [addToast, applySearchChunk, resetSearchResults, setView],
-  );
-
-  const setSearchFilters = useCallback(
-    (patch: Partial<SearchFilters>, autoRun = true) => {
-      const merged = mergeSearchFilters(searchFiltersRef.current, patch);
-      setSearchFiltersState(merged);
-      searchFiltersRef.current = merged;
-      if (autoRun && searchQueryRef.current.trim()) {
-        void startSearch(searchQueryRef.current, merged);
-      } else if (autoRun) {
-        resetSearchResults();
-      }
-    },
-    [resetSearchResults, startSearch],
-  );
+  const setSearchFilters = useCallback((patch: Partial<SearchFilters>, _autoRun = true) => {
+    setSearchFiltersState(prev => ({ ...prev, ...patch }));
+  }, []);
 
   const clearSearch = useCallback(() => {
-    resetSearchResults();
-    setSearchQuery('');
-    searchQueryRef.current = '';
-  }, [resetSearchResults]);
+    setShelfSearchQuery('');
+  }, []);
+
+  const offlineStatuses = useMemo(() => createOfflineStatuses(), []);
 
   const openBookDetail = useCallback((book: BookRecord) => {
     setSelectedBook(book);
@@ -462,18 +339,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const loadSeq = activeBookLoadSeqRef.current + 1;
       activeBookLoadSeqRef.current = loadSeq;
 
-      if (!book.copyright.readableInApp) {
-        setReaderState({ kind: 'external_only', book });
-        return;
-      }
-
       const stage = stageLabels.checking_cache[settingsRef.current.locale === 'zh' ? 0 : 1];
       setReaderState({ kind: 'loading', book, stage });
 
       try {
         const content = await api.loadBook(book);
         if (activeBookLoadSeqRef.current !== loadSeq) return;
-        // 打开书籍可能新增馆藏，先同步进度再挂载阅读器，避免首帧落到目录。
         const list = await api.libraryList().catch(() => null);
         if (activeBookLoadSeqRef.current !== loadSeq) return;
         if (list) setLibrary(list);
@@ -499,13 +370,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const closeReader = useCallback(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+      try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
     }
     activeBookLoadSeqRef.current += 1;
     setReaderState({ kind: 'idle' });
     setReaderTargetChapter(null);
-    const back = previousViewRef.current === 'reader' ? 'discover' : previousViewRef.current;
-    setViewState(back);
+    const prev = previousViewRef.current;
+    setViewState(prev === 'reader' ? 'bookshelf' : prev);
     void refreshStats();
   }, [refreshStats]);
 
@@ -524,7 +395,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const toggleShelf = useCallback(
     async (book: BookRecord) => {
       const locale = settingsRef.current.locale;
-      const existing = library.find((entry) => entry.book.id === book.id);
+      const existing = library.some((entry) => entry.book.id === book.id);
       if (existing) {
         try {
           await api.libraryRemove(book.id);
@@ -536,7 +407,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } else {
         try {
-          const added = await api.libraryAdd(book, book.copyright.readableInApp);
+          const added = await api.libraryAdd(book, false);
           setLibrary((prev) => [added, ...prev.filter((e) => e.book.id !== book.id)]);
           addToast(t(locale, 'addedToShelf'), 'success');
           void refreshStats();
@@ -554,6 +425,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         await api.libraryRemove(bookId);
         setLibrary((prev) => prev.filter((e) => e.book.id !== bookId));
+        setSelectedBook(prev => (prev?.id === bookId ? null : prev));
         addToast(t(locale, 'removedFromShelf'), 'info');
         void refreshStats();
       } catch (err) {
@@ -563,7 +435,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [addToast, refreshStats],
   );
 
+  const updateBookMeta = useCallback(
+    async (bookId: string, patch: UpdateBookMetaInput) => {
+      try {
+        const updated = api.libraryUpdate ? await api.libraryUpdate(bookId, patch) : null;
+        const mergeBook = (b: BookRecord): BookRecord => ({
+          ...b,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.authors !== undefined ? { authors: [...patch.authors] } : {}),
+          ...(patch.subjects !== undefined ? { subjects: [...patch.subjects] } : {}),
+          ...(patch.description !== undefined ? { description: patch.description } : {}),
+        });
+        setLibrary((prev) =>
+          prev.map((entry) => {
+            if (entry.book.id !== bookId) return entry;
+            return updated ? { ...updated } : { ...entry, book: mergeBook(entry.book) };
+          }),
+        );
+        setSelectedBook((prev) =>
+          prev && prev.id === bookId ? (updated ? updated.book : mergeBook(prev)) : prev,
+        );
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [addToast],
+  );
+
+  const restoreBundledBooks = useCallback(async () => {
+    const locale = settingsRef.current.locale;
+    try {
+      const list = await api.restoreBundledBooks?.();
+      const nextLibrary = list ?? (await api.libraryList());
+      setLibrary(nextLibrary);
+      addToast(locale === 'zh' ? '已恢复内置公版示例书' : 'Built-in sample books restored', 'success');
+      void refreshStats();
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [addToast, refreshStats]);
+
   const saveProgress = useCallback(async (progress: ReadingProgress) => {
+    const delta = Math.max(0, progress.minutesReadDelta ?? 0);
     setLibrary((prev) =>
       prev.map((entry) =>
         entry.book.id === progress.bookId
@@ -572,10 +485,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               progress,
               lastOpenedAt: progress.updatedAt,
               finished: entry.finished || progress.percent >= 98,
+              minutesRead: (entry.minutesRead ?? 0) + delta,
             }
           : entry,
       ),
     );
+    if (delta > 0) {
+      setStats(prev => ({ ...prev, totalMinutesRead: (prev.totalMinutesRead || 0) + delta }));
+    }
     try {
       await api.progressSave(progress);
     } catch {
@@ -675,11 +592,192 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [addToast, refreshStats, setView],
   );
 
-  const openSettings = useCallback((tab: SettingsTab = 'sources') => {
-    setSettingsModalTab(tab);
+  const openSettings = useCallback((tab: SettingsTab | 'sources' = 'general') => {
+    const mapped: SettingsTab = tab === 'sources' ? 'custom_sources' : tab;
+    setSettingsModalTab(mapped === 'cache' || mapped === 'custom_sources' ? mapped : 'general');
     setSettingsModalOpen(true);
   }, []);
   const closeSettings = useCallback(() => setSettingsModalOpen(false), []);
+
+  // Custom-source search — strictly scoped to user-imported OPDS feeds and JSON rules.
+  const [searchScope, setSearchScopeState] = useState<SearchScope>('local');
+  const [customSearchResults, setCustomSearchResults] = useState<BookRecord[]>([]);
+  const [isCustomSearching, setIsCustomSearching] = useState(false);
+  const [hasCustomSearched, setHasCustomSearched] = useState(false);
+  const [customSearchError, setCustomSearchError] = useState<string | null>(null);
+  const customSearchSeqRef = useRef(0);
+  const customSearchIdRef = useRef<string | null>(null);
+  const customSearchUnsubRef = useRef<(() => void) | null>(null);
+  const customSearchTimerRef = useRef<number | null>(null);
+
+  const hasImportedSources = Boolean(
+    settings.customOpdsFeeds?.some(feed => feed.enabled) || settings.customRuleSources?.some(rule => rule.enabled),
+  );
+
+  const stopCustomSearchStream = useCallback((cancelRemote = true) => {
+    customSearchSeqRef.current += 1;
+    if (customSearchTimerRef.current != null) {
+      window.clearTimeout(customSearchTimerRef.current);
+      customSearchTimerRef.current = null;
+    }
+    customSearchUnsubRef.current?.();
+    customSearchUnsubRef.current = null;
+    const activeId = customSearchIdRef.current;
+    customSearchIdRef.current = null;
+    if (cancelRemote && activeId) {
+      void api.searchCancel(activeId).catch(() => {});
+    }
+  }, []);
+
+  const clearCustomSearch = useCallback(() => {
+    stopCustomSearchStream(true);
+    setCustomSearchResults([]);
+    setIsCustomSearching(false);
+    setHasCustomSearched(false);
+    setCustomSearchError(null);
+  }, [stopCustomSearchStream]);
+
+  useEffect(() => () => stopCustomSearchStream(true), [stopCustomSearchStream]);
+
+  const setSearchScope = useCallback((scope: SearchScope) => {
+    setSearchScopeState(scope === 'custom' && hasImportedSources ? 'custom' : 'local');
+  }, [hasImportedSources]);
+
+  useEffect(() => {
+    if (!hasImportedSources && searchScope !== 'local') {
+      setSearchScopeState('local');
+      clearCustomSearch();
+    }
+  }, [hasImportedSources, searchScope, clearCustomSearch]);
+
+  const startCustomSearch = useCallback(async (overrideQuery?: string) => {
+    if (!hasImportedSources) {
+      setSearchScopeState('local');
+      return;
+    }
+    const raw = overrideQuery !== undefined ? overrideQuery : shelfSearchQuery;
+    if (overrideQuery !== undefined) setShelfSearchQuery(overrideQuery);
+    const query = raw.replace(/\0/g, '').trim().slice(0, 512);
+    stopCustomSearchStream(true);
+    setCustomSearchResults([]);
+    setCustomSearchError(null);
+    if (!query) {
+      setIsCustomSearching(false);
+      setHasCustomSearched(false);
+      return;
+    }
+
+    const seq = customSearchSeqRef.current;
+    setIsCustomSearching(true);
+    setHasCustomSearched(true);
+    const customOpdsFeeds = settingsRef.current.customOpdsFeeds ?? [];
+    const customRuleSources = settingsRef.current.customRuleSources ?? [];
+
+    let resolvedSearchId: string | null = null;
+    let latestMerged: BookRecord[] = [];
+    const earlyEvents: SearchStreamEvent[] = [];
+    const statuses = new Map<BookSource, ProviderSearchStatus>();
+
+    const cleanupStream = () => {
+      if (customSearchTimerRef.current != null) {
+        window.clearTimeout(customSearchTimerRef.current);
+        customSearchTimerRef.current = null;
+      }
+      customSearchUnsubRef.current?.();
+      customSearchUnsubRef.current = null;
+      customSearchIdRef.current = null;
+    };
+
+    const applyEvent = (event: SearchStreamEvent) => {
+      if (seq !== customSearchSeqRef.current) return;
+      statuses.set(event.source, event.status);
+      if (Array.isArray(event.merged)) {
+        const seen = new Set<string>();
+        latestMerged = event.merged.filter((b) => {
+          if (!b || seen.has(b.id)) return false;
+          seen.add(b.id);
+          return true;
+        });
+      } else if (Array.isArray(event.items)) {
+        const seen = new Set(latestMerged.map(b => b.id));
+        for (const b of event.items) {
+          if (b && !seen.has(b.id)) {
+            seen.add(b.id);
+            latestMerged.push(b);
+          }
+        }
+      }
+      setCustomSearchResults(latestMerged);
+      if (event.done) {
+        cleanupStream();
+        setIsCustomSearching(false);
+        const allFailed = statuses.size > 0 && Array.from(statuses.values()).every(s => s.state === 'error');
+        if (allFailed) {
+          setCustomSearchError('已导入书源暂时无法连接，请检查网络或在设置中测速校验。');
+        }
+      }
+    };
+
+    customSearchUnsubRef.current = api.onSearchChunk((event) => {
+      if (seq !== customSearchSeqRef.current) return;
+      if (!resolvedSearchId) {
+        earlyEvents.push(event);
+        return;
+      }
+      if (event.searchId !== resolvedSearchId) return;
+      applyEvent(event);
+    });
+
+    customSearchTimerRef.current = window.setTimeout(() => {
+      if (seq !== customSearchSeqRef.current) return;
+      cleanupStream();
+      setIsCustomSearching(false);
+      setCustomSearchError('检索超时，请稍后重试或检查书源连通性。');
+    }, 35_000);
+
+    try {
+      await settingsWrite.current;
+      if (seq !== customSearchSeqRef.current) return;
+      const { searchId } = await api.searchStart({
+        query,
+        sources: ['opds', 'custom_rule'],
+        customOpdsFeeds,
+        customRuleSources,
+      });
+      if (seq !== customSearchSeqRef.current) {
+        void api.searchCancel(searchId).catch(() => {});
+        return;
+      }
+      resolvedSearchId = searchId;
+      customSearchIdRef.current = searchId;
+      const buffered = earlyEvents.splice(0).filter(e => e.searchId === searchId);
+      for (const event of buffered) applyEvent(event);
+    } catch (err) {
+      if (seq !== customSearchSeqRef.current) return;
+      cleanupStream();
+      setIsCustomSearching(false);
+      setHasCustomSearched(true);
+      setCustomSearchError(err instanceof Error ? err.message : String(err));
+    }
+  }, [hasImportedSources, shelfSearchQuery, stopCustomSearchStream]);
+
+  const opdsTestFeed = useCallback((url: string) => api.opdsTestFeed(url), []);
+  const testCustomRule = useCallback(async (rule: CustomRuleSource): Promise<CustomSourceTestResult> => {
+    if (!api.testCustomRule) return { ok: false, kind: 'rule', latencyMs: 0, error: '当前平台暂不支持规则测速' };
+    return api.testCustomRule(rule);
+  }, []);
+  const fetchCustomSourceUrl = useCallback(async (url: string): Promise<CustomSourceImportResult> => {
+    if (!api.fetchCustomSourceUrl) return { opdsFeeds: [], ruleSources: [], errors: ['当前平台暂不支持网络导入'] };
+    return api.fetchCustomSourceUrl(url);
+  }, []);
+  const pickCustomSourceJsonFile = useCallback(async (): Promise<{ name: string; content: string } | null> => {
+    if (!api.pickCustomSourceJsonFile) return null;
+    return api.pickCustomSourceJsonFile();
+  }, []);
+  const checkCustomSourcesHealth = useCallback(async (): Promise<SourceHealthResult[]> => {
+    if (!api.checkSourceHealth) return [];
+    return api.checkSourceHealth([]);
+  }, []);
 
   const cacheAction = useCallback(async (method: 'cacheGetStats' | 'cacheClear' | 'cacheRunCleanup') => {
     const seq = ++cacheSeq.current;
@@ -698,26 +796,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshCacheStats = useCallback(() => cacheAction('cacheGetStats'), [cacheAction]);
   const clearCache = useCallback(() => cacheAction('cacheClear'), [cacheAction]);
   const runCacheCleanup = useCallback(() => cacheAction('cacheRunCleanup'), [cacheAction]);
-  const opdsTestFeed = useCallback((url: string) => api.opdsTestFeed(url), []);
-  const checkSourceHealth = useCallback(
-    (sources?: BookSource[]) => api.checkSourceHealth ? api.checkSourceHealth(sources) : Promise.resolve([]),
-    [],
-  );
 
   const updateSettings = useCallback(async ({ cache, ...fields }: SettingsPatch) => {
+    if (fields.customOpdsFeeds !== undefined || fields.customRuleSources !== undefined) {
+      clearCustomSearch();
+    }
     const patch: Partial<ReaderSettings> = { ...fields };
     if (cache) patch.cache = { ...DEFAULT_CACHE_SETTINGS, ...settingsRef.current.cache, ...cache };
     const next = { ...settingsRef.current, ...patch };
     settingsRef.current = next;
     setSettings(next);
-    if (patch.enabledSources || patch.customOpdsFeeds || patch.googleBooksApiKey !== undefined) {
-      const selected = searchFiltersRef.current.source;
-      if (selected !== 'all' && !enabledSearchSources(next).includes(selected)) {
-        setSearchFilters({ source: 'all' }, false);
-      }
-      resetSearchResults();
-    }
-    // 连续切换时按点击顺序保存，旧请求的回执不能覆盖更新的选择。
+    // Persist settings sequentially so rapid toggles never overwrite newer state with stale replies.
     settingsWrite.current = settingsWrite.current.then(async () => {
       try {
         const saved = await api.settingsUpdate(patch);
@@ -731,38 +820,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     await settingsWrite.current;
     if (cache) await refreshCacheStats();
-  }, [addToast, refreshCacheStats, resetSearchResults, setSearchFilters]);
+  }, [addToast, clearCustomSearch, refreshCacheStats]);
 
-  const openExternal = useCallback(
-    async (url: string) => {
-      try {
-        await api.openExternal(url);
-      } catch (err) {
-        addToast(err instanceof Error ? err.message : String(err), 'error');
-      }
-    },
-    [addToast],
-  );
+  const openExternal = useCallback(async () => {
+    // Pure-local edition never opens online links.
+  }, []);
 
   const value = useMemo<AppContextValue>(
     () => ({
       view,
       setView,
-      searchQuery,
-      setSearchQuery,
-      searchId,
-      isSearching,
-      searchStatuses,
-      searchResults,
-      hasSearched,
-      searchFilters,
-      setSearchFilters,
-      startSearch,
-      clearSearch,
-      catalog,
-      isCatalogLoading,
-      catalogError,
-      reloadCatalog,
+      shelfSearchQuery,
+      setShelfSearchQuery,
+      shelfCategoryFilter,
+      setShelfCategoryFilter,
       library,
       libraryMap,
       isLibraryLoading,
@@ -780,6 +851,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       closeReader,
       toggleShelf,
       removeFromShelf,
+      updateBookMeta,
+      restoreBundledBooks,
       saveProgress,
       saveAnnotation,
       deleteAnnotation,
@@ -787,61 +860,110 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       importLocalBooks,
       importLocalPaths,
       updateSettings,
-      settingsModalOpen, settingsModalTab, openSettings, closeSettings,
-      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed, checkSourceHealth,
+      settingsModalOpen,
+      settingsModalTab,
+      openSettings,
+      closeSettings,
+      hasImportedSources,
+      searchScope,
+      setSearchScope,
+      customSearchResults,
+      isCustomSearching,
+      hasCustomSearched,
+      customSearchError,
+      startCustomSearch,
+      clearCustomSearch,
+      opdsTestFeed,
+      testCustomRule,
+      fetchCustomSourceUrl,
+      pickCustomSourceJsonFile,
+      checkCustomSourcesHealth,
+      cacheStats,
+      refreshCacheStats,
+      clearCache,
+      runCacheCleanup,
       openExternal,
       refreshStats,
       toasts,
       addToast,
       dismissToast,
+      searchQuery: shelfSearchQuery,
+      setSearchQuery: setShelfSearchQuery,
+      searchId: null,
+      isSearching: false,
+      searchStatuses: offlineStatuses,
+      searchResults: [],
+      hasSearched: false,
+      searchFilters,
+      setSearchFilters,
+      startSearch,
+      clearSearch,
+      catalog: null,
+      isCatalogLoading: false,
+      catalogError: null,
+      reloadCatalog,
     }),
     [
       addToast,
       annotations,
-      catalog,
-      catalogError,
-      checkSourceHealth,
+      checkCustomSourcesHealth,
+      clearCustomSearch,
       clearReaderTargetChapter,
       clearSearch,
       closeBookDetail,
       closeReader,
+      closeSettings,
+      customSearchError,
+      customSearchResults,
       deleteAnnotation,
       dismissToast,
       exportMarkdown,
-      hasSearched,
+      fetchCustomSourceUrl,
+      hasCustomSearched,
+      hasImportedSources,
       importLocalBooks,
       importLocalPaths,
-      isCatalogLoading,
+      isCustomSearching,
       isLibraryLoading,
-      isSearching,
       library,
       libraryMap,
+      offlineStatuses,
+      opdsTestFeed,
       openBook,
       openBookDetail,
       openExternal,
+      openSettings,
+      pickCustomSourceJsonFile,
       readerState,
       readerTargetChapter,
+      refreshCacheStats,
+      clearCache,
       refreshStats,
       reloadCatalog,
       removeFromShelf,
+      restoreBundledBooks,
       retryOpenBook,
+      runCacheCleanup,
       saveAnnotation,
       saveProgress,
       searchFilters,
-      searchId,
-      searchQuery,
-      searchResults,
-      searchStatuses,
+      searchScope,
       selectedBook,
       setSearchFilters,
+      setSearchScope,
       setView,
       settings,
-      settingsModalOpen, settingsModalTab, openSettings, closeSettings,
-      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed,
+      settingsModalOpen,
+      settingsModalTab,
+      shelfCategoryFilter,
+      shelfSearchQuery,
+      startCustomSearch,
       startSearch,
       stats,
+      testCustomRule,
       toasts,
       toggleShelf,
+      updateBookMeta,
       updateSettings,
       view,
     ],

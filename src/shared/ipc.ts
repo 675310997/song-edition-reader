@@ -5,6 +5,9 @@ import type {
   BookSource,
   CacheStats,
   CuratedCatalogResponse,
+  CustomRuleSource,
+  CustomSourceImportResult,
+  CustomSourceTestResult,
   LibraryEntry,
   LoadedBookContent,
   OpdsTestResult,
@@ -14,6 +17,7 @@ import type {
   SearchQuery,
   SearchStreamEvent,
   SourceHealthResult,
+  UpdateBookMetaInput,
 } from './types';
 
 export const IPC_CHANNELS = {
@@ -28,10 +32,15 @@ export const IPC_CHANNELS = {
   CACHE_CLEAR: 'folio:cache:clear',
   CACHE_CLEANUP: 'folio:cache:cleanup',
   OPDS_TEST: 'folio:opds:test',
+  CUSTOM_RULE_TEST: 'folio:customRule:test',
+  CUSTOM_SOURCE_FETCH_URL: 'folio:customSource:fetchUrl',
+  CUSTOM_SOURCE_PICK_JSON: 'folio:customSource:pickJson',
   SOURCES_HEALTH_CHECK: 'folio:sources:healthCheck',
   LIBRARY_LIST: 'folio:library:list',
   LIBRARY_ADD: 'folio:library:add',
   LIBRARY_REMOVE: 'folio:library:remove',
+  LIBRARY_UPDATE: 'folio:library:update',
+  LIBRARY_RESTORE_SAMPLES: 'folio:library:restoreSamples',
   PROGRESS_SAVE: 'folio:progress:save',
   ANNOTATIONS_LIST: 'folio:annotations:list',
   ANNOTATION_SAVE: 'folio:annotation:save',
@@ -78,10 +87,15 @@ export interface FolioApi {
   cacheClear(): Promise<CacheStats>;
   cacheRunCleanup(): Promise<CacheStats>;
   opdsTestFeed(url: string): Promise<OpdsTestResult>;
+  testCustomRule?(rule: CustomRuleSource): Promise<CustomSourceTestResult>;
+  fetchCustomSourceUrl?(url: string): Promise<CustomSourceImportResult>;
+  pickCustomSourceJsonFile?(): Promise<{ name: string; content: string } | null>;
   checkSourceHealth?(sources?: BookSource[]): Promise<SourceHealthResult[]>;
   libraryList(): Promise<LibraryEntry[]>;
   libraryAdd(book: BookRecord, downloadNow?: boolean): Promise<LibraryEntry>;
   libraryRemove(bookId: string): Promise<void>;
+  libraryUpdate?(bookId: string, patch: UpdateBookMetaInput): Promise<LibraryEntry>;
+  restoreBundledBooks?(): Promise<LibraryEntry[]>;
   progressSave(progress: ReadingProgress): Promise<void>;
   annotationsList(bookId?: string): Promise<BookAnnotation[]>;
   annotationSave(annotation: SaveAnnotationInput): Promise<BookAnnotation>;

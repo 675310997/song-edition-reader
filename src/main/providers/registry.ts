@@ -9,11 +9,12 @@ import { searchLibraryOfCongress, searchStandardEbooks } from './classicProvider
 import { normalizeChineseQuery, searchCtext, searchShuge } from './chineseProviders';
 import { searchDoab, searchGoogleBooks, searchOapen, searchOpenStax, searchOpenTextbookLibrary, searchPressbooks } from './academicProviders';
 import { searchOpdsFeed } from './opdsProvider';
+import { searchCustomRuleSource } from './customRuleProvider';
 import { searchDaizhige } from './daizhigeProvider';
 import { searchChinesePoetry } from './poetryProvider';
 import { searchFreeProgrammingBooks } from './freeProgBooksProvider';
 
-type BuiltIn = Exclude<BookSource, 'local' | 'opds'>;
+type BuiltIn = Exclude<BookSource, 'local' | 'opds' | 'custom_rule'>;
 const providers: Record<BuiltIn, (query: SearchQuery, signal: AbortSignal) => Promise<BookRecord[]>> = {
   standard_ebooks: searchStandardEbooks,
   loc: searchLibraryOfCongress,
@@ -56,6 +57,7 @@ export const SOURCE_TIMEOUT_MS: Record<Exclude<BookSource, 'local'>, number> = {
   chinese_poetry: 12000,
   free_programming_books: 12000,
   opds: 12000,
+  custom_rule: 12000,
 };
 
 const active = new Map<string, AbortController>();
@@ -77,9 +79,9 @@ export function toSourceAlternative(record: BookRecord): BookSourceAlternative {
   // 只保存单个版本的快照，避免再次聚合时递归嵌套。
   const { alternatives: _, ...book } = record;
   const { id, source, sourceId, title, formats, copyright, iaIdentifier, wikisourceLang,
-    wikisourceTitle, ctextUrn, opdsFeedId, downloads, coverUrl } = book;
+    wikisourceTitle, ctextUrn, opdsFeedId, customSourceId, customBookUrl, downloads, coverUrl } = book;
   return { id, source, sourceId, title, formats, copyright, iaIdentifier, wikisourceLang,
-    wikisourceTitle, ctextUrn, opdsFeedId, downloads, coverUrl, readableInApp: readable(book), book };
+    wikisourceTitle, ctextUrn, opdsFeedId, customSourceId, customBookUrl, downloads, coverUrl, readableInApp: readable(book), book };
 }
 
 function formatRank({ source, formats }: BookRecord) {
@@ -184,10 +186,14 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
   const selected = ONLINE_SEARCH_SOURCES.filter((s): s is BuiltIn =>
     s !== 'local' && s !== 'opds' && (!query.sources || query.sources.includes(s)));
   const feeds = (query.customOpdsFeeds ?? []).filter(feed => feed.enabled);
+  const rules = (!query.sources || query.sources.includes('custom_rule'))
+    ? (query.customRuleSources ?? []).filter(rule => rule.enabled)
+    : [];
   const limit = query.limitPerSource ?? 20;
   const key = JSON.stringify([
     query.query.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' '), [...selected].sort(),
-    query.language ?? 'all', !!query.freeFullTextOnly, feeds.map(f => f.url).sort(), limit,
+    query.language ?? 'all', !!query.freeFullTextOnly, feeds.map(f => f.url).sort(),
+    rules.map(r => r.id + '@' + r.baseUrl).sort(), limit,
     query.googleBooksApiKey, query.timeoutMs ?? 'per-source',
   ]);
   const jobs: Array<{ source: Exclude<BookSource, 'local'>; timeoutMs: number; run: (signal: AbortSignal) => Promise<BookRecord[]> }> = [
@@ -198,6 +204,10 @@ export async function runFederatedSearch(searchId: string, query: SearchQuery, o
     ...feeds.map(feed => {
       const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS.opds;
       return { source: 'opds' as const, timeoutMs, run: (signal: AbortSignal) => searchOpdsFeed(feed, { ...query, timeoutMs }, signal) };
+    }),
+    ...rules.map(rule => {
+      const timeoutMs = query.timeoutMs ?? SOURCE_TIMEOUT_MS.custom_rule;
+      return { source: 'custom_rule' as const, timeoutMs, run: (signal: AbortSignal) => searchCustomRuleSource(rule, query.query, signal) };
     }),
   ];
   const all: BookRecord[] = [];

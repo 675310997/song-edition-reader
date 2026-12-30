@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { BookLoadProgressEvent, BookRecord, CacheSettings, ChapterContent, LoadedBookContent } from '../../shared/types';
+import { getBundledBookContent, isBundledPath } from '../../shared/bundledBooks';
+import type { BookLoadProgressEvent, BookRecord, CacheSettings, ChapterContent, CustomRuleSource, LoadedBookContent } from '../../shared/types';
 import type { createCacheManager } from '../store/cacheManager';
 import { fetchCtextChapters } from '../providers/chineseProviders';
 import { hashBookId } from '../store/libraryStore';
@@ -10,6 +11,7 @@ import { resolveArchiveDownload } from '../providers/internetArchive';
 import { fetchWikisourceChapters } from '../providers/wikisource';
 import { fetchDaizhigeMarkdown } from '../providers/daizhigeProvider';
 import { fetchPoetryChapters } from '../providers/poetryProvider';
+import { fetchCustomRuleChapters } from '../providers/customRuleProvider';
 import { parseEpubBuffer } from './epubParser';
 import { chapterFromHtml, detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
 
@@ -18,6 +20,7 @@ interface LoadOptions {
   cacheSettings?: CacheSettings;
   onProgress?: (event: BookLoadProgressEvent) => void;
   cacheManager?: ReturnType<typeof createCacheManager>;
+  customRuleSources?: CustomRuleSource[];
 }
 const memory = new Map<string, { content: LoadedBookContent; pdf?: Uint8Array }>();
 function memoryHit(key: string) {
@@ -79,7 +82,9 @@ export async function loadBookContent(
     progress('checking_cache', '检查缓存', 5);
     const result = await load();
     progress('ready', '已就绪', 100);
-    return result;
+    // 正文缓存可能早于书架上的书名、作者编辑。
+    return result.fromCache && book.source === 'local'
+      ? { ...result, title: book.title, authors: [...book.authors] } : result;
   } catch (error) {
     progress('error', error instanceof Error ? error.message : '加载失败');
     throw error;
@@ -87,6 +92,11 @@ export async function loadBookContent(
 
   async function load(): Promise<LoadedBookContent> {
     signal?.throwIfAborted();
+    if (book.source === 'local' && isBundledPath(book.localPath)) {
+      const content = getBundledBookContent(book.localPath);
+      if (!content) throw new Error('未找到内置示例书内容');
+      return content;
+    }
     if (!book.copyright.readableInApp || book.copyright.tier === 'catalog_external' ||
       (book.source === 'open_library' && !book.iaIdentifier))
       throw Object.assign(new Error('EXTERNAL_ONLY 请前往官方书目阅读'), { code: 'EXTERNAL_ONLY' });
@@ -157,6 +167,11 @@ export async function loadBookContent(
       const fetched = await fetchPoetryChapters(book, signal);
       beginParsing();
       chapters = fetched.map((c, i) => chapterFromHtml(c.title, sanitizeBookHtml(c.html), i));
+    } else if (book.source === 'custom_rule') {
+      const rule = (opts.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
+      if (!rule) throw new Error('未找到对应的自定义规则');
+      beginParsing();
+      chapters = await fetchCustomRuleChapters(book, rule, signal);
     } else if (book.source === 'internet_archive' || book.source === 'open_library') {
       const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, signal, {
         verifiedPublicDomain: book.source === 'open_library' && book.copyright.tier === 'public_domain' && !!book.iaIdentifier,

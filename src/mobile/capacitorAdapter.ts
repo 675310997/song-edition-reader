@@ -1,6 +1,9 @@
+import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import { FilePicker, type PickedFile } from '@capawesome/capacitor-file-picker';
+import { Encoding, Filesystem } from '@capacitor/filesystem';
+import { getBundledBookContent, isBundledPath, updateEntryMetadata, withMissingBundledBooks } from '../shared/bundledBooks';
 import {
   DEFAULT_CACHE_SETTINGS,
   DEFAULT_ENABLED_SOURCES,
@@ -27,6 +30,7 @@ import type {
   CacheSettings,
   ChapterContent,
   CustomOpdsFeed,
+  CustomRuleSource,
   LibraryEntry,
   LoadedBookContent,
   ReaderSettings,
@@ -39,6 +43,8 @@ import { getCuratedCatalog } from '../main/data/curatedCatalog';
 import { fetchBuffer, isAllowedExternalUrl, setHttpTransport } from '../main/net/httpClient';
 import { cancelSearch, runFederatedSearch } from '../main/providers/registry';
 import { testOpdsFeed } from '../main/providers/opdsProvider';
+import { fetchCustomRuleChapters, fetchCustomSourceFromUrl, testCustomRuleSource } from '../main/providers/customRuleProvider';
+import { MAX_CUSTOM_IMPORT_BYTES, sanitizeCustomRuleSources, validateCustomRuleSource } from '../shared/customSourceParser';
 import { fetchWikisourceChapters } from '../main/providers/wikisource';
 import { fetchCtextChapters } from '../main/providers/chineseProviders';
 import { fetchDaizhigeMarkdown } from '../main/providers/daizhigeProvider';
@@ -61,6 +67,7 @@ import { createCapacitorHttpTransport, isCapacitorNative } from './capacitorHttp
 const PREF_KEYS = {
   SETTINGS: 'folio:settings:v1',
   LIBRARY: 'folio:library:v1',
+  BUNDLED_SEEDED: 'folio:bundledSeeded:v1',
   ANNOTATIONS: 'folio:annotations:v1',
   STATS: 'folio:stats:v1',
 } as const;
@@ -107,13 +114,14 @@ function defaultReaderSettings(): ReaderSettings {
     ...DEFAULT_READER_SETTINGS,
     enabledSources: [...DEFAULT_ENABLED_SOURCES],
     customOpdsFeeds: [],
+    customRuleSources: [],
     cache: { ...DEFAULT_CACHE_SETTINGS },
   };
 }
 
 function isAllowedSource(value: unknown): value is BookSource {
   return typeof value === 'string' &&
-    (value === 'opds' || (ONLINE_SEARCH_SOURCES as readonly string[]).includes(value));
+    (value === 'opds' || value === 'custom_rule' || (ONLINE_SEARCH_SOURCES as readonly string[]).includes(value));
 }
 
 function sanitizeEnabledSources(value: unknown): BookSource[] {
@@ -134,12 +142,17 @@ function isValidOpdsFeed(value: unknown): value is CustomOpdsFeed {
 
 function sanitizeCustomOpdsFeeds(value: unknown): CustomOpdsFeed[] {
   if (!Array.isArray(value)) return [];
-  return value.filter(isValidOpdsFeed).map((feed) => ({
-    id: feed.id.trim(),
-    name: feed.name.trim(),
-    url: feed.url,
-    enabled: feed.enabled,
-  }));
+  return value.filter(isValidOpdsFeed).map((feed) => {
+    const group = typeof feed.group === 'string' ? feed.group.trim() : '';
+    const next: CustomOpdsFeed = {
+      id: feed.id.trim(),
+      name: feed.name.trim(),
+      url: feed.url,
+      enabled: feed.enabled,
+    };
+    if (group && group.length <= 64 && !group.includes('\0')) next.group = group;
+    return next;
+  });
 }
 
 function sanitizeCacheSettings(value: unknown, base: CacheSettings): CacheSettings {
@@ -187,6 +200,9 @@ function sanitizeReaderSettings(raw: unknown, base: ReaderSettings): ReaderSetti
     customOpdsFeeds: src.customOpdsFeeds === undefined
       ? (base.customOpdsFeeds ?? []).map((f) => ({ ...f }))
       : sanitizeCustomOpdsFeeds(src.customOpdsFeeds),
+    customRuleSources: src.customRuleSources === undefined
+      ? sanitizeCustomRuleSources(base.customRuleSources ?? [])
+      : sanitizeCustomRuleSources(src.customRuleSources),
     googleBooksApiKey: typeof src.googleBooksApiKey === 'string' && !src.googleBooksApiKey.includes('\0')
       ? src.googleBooksApiKey
       : (base.googleBooksApiKey ?? ''),
@@ -203,9 +219,10 @@ function isExternalOnlyBook(book: BookRecord): boolean {
   if (book.source === 'open_library' && !book.iaIdentifier) return true;
   if (book.source === 'shuge' && !book.formats?.pdf) return true;
   // Sources that fetch content from their own resolver rather than book.formats URLs.
+  if (book.source === 'custom_rule' && (!book.customSourceId || !book.customBookUrl)) return true;
   const usesOwnResolver = book.source === 'local' || book.source === 'wikisource' ||
     book.source === 'ctext' || book.source === 'daizhige' || book.source === 'chinese_poetry' ||
-    book.source === 'internet_archive' || book.source === 'open_library';
+    book.source === 'internet_archive' || book.source === 'open_library' || book.source === 'custom_rule';
   if (!usesOwnResolver && !book.formats?.epub && !book.formats?.html && !book.formats?.txt && !book.formats?.md && !book.formats?.pdf) {
     return true;
   }
@@ -379,13 +396,50 @@ export function createCapacitorAdapter(): PlatformAdapter {
   // Silent TTL/LRU disk cleanup on startup; cache.cleanup also sweeps legacy disk entries when memoryOnly is true.
   void loadSettings().then((s) => cache.cleanup(s.cache)).catch(() => {});
 
+  let seeding: Promise<void> | undefined;
+  function ensureBundledSeeded(): Promise<void> {
+    return seeding ??= (async () => {
+      const { value: seeded } = await Preferences.get({ key: PREF_KEYS.BUNDLED_SEEDED });
+      if (seeded === 'true') return;
+      // 读取失败或数据损坏时不能用空书架覆盖原数据。
+      const { value } = await Preferences.get({ key: PREF_KEYS.LIBRARY });
+      const library: unknown = value === null ? [] : JSON.parse(value);
+      if (!Array.isArray(library)) return;
+      if (!library.length) await writePref(PREF_KEYS.LIBRARY, withMissingBundledBooks([]));
+      await writePref(PREF_KEYS.BUNDLED_SEEDED, true);
+    })().catch(error => {
+      seeding = undefined;
+      throw error;
+    });
+  }
+  void ensureBundledSeeded().catch(() => {});
+
+  // Preferences 以整份书架读写，串行处理以免保存进度、编辑和导入互相覆盖。
+  let libraryQueue = Promise.resolve();
+  function withLibrary<T>(action: (library: LibraryEntry[]) => Promise<T>): Promise<T> {
+    const run = libraryQueue.then(async () => {
+      await ensureBundledSeeded();
+      const { value } = await Preferences.get({ key: PREF_KEYS.LIBRARY });
+      const library = value === null ? [] : JSON.parse(value);
+      if (!Array.isArray(library)) throw new Error('书架数据异常');
+      return action(library);
+    });
+    libraryQueue = run.then(() => {}, () => {});
+    return run;
+  }
+  async function libraryList(): Promise<LibraryEntry[]> {
+    await ensureBundledSeeded().catch(() => {});
+    await libraryQueue;
+    return readListPref<LibraryEntry>(PREF_KEYS.LIBRARY);
+  }
+
   function emitProgress(event: BookLoadProgressEvent) {
     progressListeners.forEach((cb) => cb(event));
   }
 
   async function computeStats(): Promise<ReadingStats> {
     const [library, annotations, stored] = await Promise.all([
-      readListPref<LibraryEntry>(PREF_KEYS.LIBRARY),
+      libraryList(),
       readListPref<BookAnnotation>(PREF_KEYS.ANNOTATIONS),
       readPref<ReadingStats>(PREF_KEYS.STATS, DEFAULT_STATS),
     ]);
@@ -398,25 +452,17 @@ export function createCapacitorAdapter(): PlatformAdapter {
   }
 
   async function addLibraryBook(book: BookRecord): Promise<LibraryEntry> {
-    const library = await readListPref<LibraryEntry>(PREF_KEYS.LIBRARY);
-    const existing = library.find((e) => e.book.id === book.id);
-    if (existing) return existing;
-    const entry: LibraryEntry = {
-      book,
-      addedAt: new Date().toISOString(),
-      cached: false,
-      finished: false,
-      progress: {
-        bookId: book.id,
-        chapterIndex: 0,
-        scrollFraction: 0,
-        percent: 0,
-        updatedAt: new Date().toISOString(),
-      },
-    };
-    library.unshift(entry);
-    await writePref(PREF_KEYS.LIBRARY, library);
-    return entry;
+    return withLibrary(async library => {
+      const existing = library.find((e) => e.book.id === book.id);
+      if (existing) return existing;
+      const now = new Date().toISOString();
+      const entry: LibraryEntry = {
+        book, addedAt: now, cached: isBundledPath(book.localPath), finished: false, minutesRead: 0,
+        progress: { bookId: book.id, chapterIndex: 0, scrollFraction: 0, percent: 0, updatedAt: now },
+      };
+      await writePref(PREF_KEYS.LIBRARY, [entry, ...library]);
+      return entry;
+    });
   }
 
   return {
@@ -428,9 +474,13 @@ export function createCapacitorAdapter(): PlatformAdapter {
       const settings = await loadSettings();
       const enriched: SearchQuery = {
         ...query,
+        sources: query.sources ?? settings.enabledSources ?? [],
         customOpdsFeeds: query.sources && !query.sources.includes('opds') ? []
           : query.customOpdsFeeds !== undefined ? sanitizeCustomOpdsFeeds(query.customOpdsFeeds)
             : (settings.customOpdsFeeds ?? []),
+        customRuleSources: query.sources && !query.sources.includes('custom_rule') ? []
+          : query.customRuleSources !== undefined ? sanitizeCustomRuleSources(query.customRuleSources)
+            : (settings.customRuleSources ?? []),
         googleBooksApiKey: query.googleBooksApiKey ?? settings.googleBooksApiKey,
       };
       void runFederatedSearch(searchId, enriched, (event) => {
@@ -453,6 +503,11 @@ export function createCapacitorAdapter(): PlatformAdapter {
     },
 
     async loadBook(book: BookRecord): Promise<LoadedBookContent> {
+      if (book.source === 'local' && isBundledPath(book.localPath)) {
+        const content = getBundledBookContent(book.localPath);
+        if (!content) throw new Error('未找到内置示例书内容');
+        return { ...content, title: book.title, authors: [...book.authors] };
+      }
       const settings = await loadSettings();
       const cacheSettings = settings.cache ?? DEFAULT_CACHE_SETTINGS;
       const progress = (stage: BookLoadProgressEvent['stage'], message: string, percent?: number) =>
@@ -465,7 +520,8 @@ export function createCapacitorAdapter(): PlatformAdapter {
         const cached = await cache.readCachedBook(book.id, cacheSettings);
         if (cached) {
           progress('ready', '已就绪', 100);
-          return cached.content;
+          return book.source === 'local'
+            ? { ...cached.content, title: book.title, authors: [...book.authors] } : cached.content;
         }
 
         let chapters: ChapterContent[] = [];
@@ -507,6 +563,11 @@ export function createCapacitorAdapter(): PlatformAdapter {
           const fetched = await fetchPoetryChapters(book);
           beginParsing();
           chapters = fetched.map((c, i) => chapterFromHtml(c.title, sanitizeBookHtml(c.html), i));
+        } else if (book.source === 'custom_rule') {
+          const rule = (settings.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
+          if (!rule) throw new Error('未找到对应的自定义规则');
+          beginParsing();
+          chapters = await fetchCustomRuleChapters(book, rule);
         } else if (book.source === 'internet_archive' || book.source === 'open_library') {
           const file = await resolveArchiveDownload(book.iaIdentifier ?? book.sourceId, undefined, {
             verifiedPublicDomain: book.source === 'open_library' && book.copyright.tier === 'public_domain' && !!book.iaIdentifier,
@@ -582,51 +643,145 @@ export function createCapacitorAdapter(): PlatformAdapter {
     async checkSourceHealth(sources?: BookSource[]) {
       const settings = await loadSettings();
       return runSourceHealthCheck({
-        sources,
+        sources: sources ?? [],
         customOpdsFeeds: settings.customOpdsFeeds,
+        customRuleSources: settings.customRuleSources,
         googleBooksApiKey: settings.googleBooksApiKey,
       });
     },
 
-    async libraryList() {
-      return readListPref<LibraryEntry>(PREF_KEYS.LIBRARY);
+    async testCustomRule(rule: CustomRuleSource) {
+      const validated = validateCustomRuleSource(rule);
+      if (!validated.ok) {
+        return { ok: false, kind: 'rule' as const, latencyMs: 0, error: validated.error };
+      }
+      return testCustomRuleSource(validated.rule);
     },
+
+    async fetchCustomSourceUrl(url: string) {
+      return fetchCustomSourceFromUrl(url);
+    },
+
+    async pickCustomSourceJsonFile() {
+      const readUtf8 = async (bytes: Uint8Array) => {
+        if (bytes.byteLength > MAX_CUSTOM_IMPORT_BYTES) throw new Error('导入内容超过 2 MB 上限');
+        return new TextDecoder().decode(bytes);
+      };
+      if (!isCapacitorNative()) {
+        if (typeof document === 'undefined' || typeof window === 'undefined') return null;
+        const file = await new Promise<File | null>((resolve) => {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = '.json,application/json,text/plain';
+          input.style.display = 'none';
+          document.body.appendChild(input);
+          let settled = false;
+          const finish = (picked: File | null) => {
+            if (settled) return;
+            settled = true;
+            input.remove();
+            resolve(picked);
+          };
+          input.addEventListener('change', () => finish(input.files?.[0] ?? null));
+          window.addEventListener('focus', () => window.setTimeout(() => finish(null), 600), { once: true });
+          input.click();
+        });
+        if (!file) return null;
+        if (file.size > MAX_CUSTOM_IMPORT_BYTES) throw new Error('导入内容超过 2 MB 上限');
+        return { name: file.name, content: await file.text() };
+      }
+      try {
+        const result = await FilePicker.pickFiles({
+          types: ['application/json', 'text/plain'],
+          readData: false,
+        });
+        const file = result.files[0];
+        if (!file) return null;
+        if (typeof file.size === 'number' && file.size > MAX_CUSTOM_IMPORT_BYTES) {
+          throw new Error('导入内容超过 2 MB 上限');
+        }
+        let content = '';
+        if (file.path) {
+          try {
+            const read = await Filesystem.readFile({ path: file.path, encoding: Encoding.UTF8 });
+            content = typeof read.data === 'string' ? read.data : await read.data.text();
+          } catch {
+            const response = await fetch(Capacitor.convertFileSrc(file.path));
+            content = await readUtf8(new Uint8Array(await response.arrayBuffer()));
+          }
+        } else if (file.blob) {
+          content = await readUtf8(new Uint8Array(await file.blob.arrayBuffer()));
+        } else {
+          return null;
+        }
+        if (new TextEncoder().encode(content).byteLength > MAX_CUSTOM_IMPORT_BYTES) {
+          throw new Error('导入内容超过 2 MB 上限');
+        }
+        return { name: file.name, content };
+      } catch (error) {
+        const message = isPlainObject(error) ? error.message : error;
+        if (/cancel|dismiss|abort/i.test(String(message))) return null;
+        throw error;
+      }
+    },
+
+    libraryList,
 
     async libraryAdd(book: BookRecord) {
       return addLibraryBook(book);
     },
 
     async libraryRemove(bookId: string) {
-      const library = await readListPref<LibraryEntry>(PREF_KEYS.LIBRARY);
-      await writePref(PREF_KEYS.LIBRARY, library.filter((e) => e.book.id !== bookId));
+      return withLibrary(library => writePref(PREF_KEYS.LIBRARY, library.filter(e => e.book.id !== bookId)));
+    },
+
+    async libraryUpdate(bookId, patch) {
+      return withLibrary(async library => {
+        const index = library.findIndex(e => e.book.id === bookId);
+        if (index < 0) throw new Error('书架中没有这本书');
+        library[index] = updateEntryMetadata(library[index], patch);
+        await writePref(PREF_KEYS.LIBRARY, library);
+        return library[index];
+      });
+    },
+
+    async restoreBundledBooks() {
+      return withLibrary(async library => {
+        const restored = withMissingBundledBooks(library);
+        await writePref(PREF_KEYS.LIBRARY, restored);
+        await writePref(PREF_KEYS.BUNDLED_SEEDED, true);
+        return restored;
+      });
     },
 
     async progressSave(progress: ReadingProgress) {
-      const library = await readListPref<LibraryEntry>(PREF_KEYS.LIBRARY);
-      const entry = library.find((e) => e.book.id === progress.bookId);
-      if (entry) {
-        const { minutesReadDelta: _delta, ...rest } = progress;
-        entry.progress = { ...entry.progress, ...rest };
-        entry.lastOpenedAt = new Date().toISOString();
-        entry.finished = entry.finished || progress.percent >= 98;
-        await writePref(PREF_KEYS.LIBRARY, library);
-      }
-      if (progress.minutesReadDelta && progress.minutesReadDelta > 0) {
-        const stats = await readPref<ReadingStats>(PREF_KEYS.STATS, DEFAULT_STATS);
-        const today = new Date().toISOString().slice(0, 10);
-        const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-        const streakDays = stats.lastReadDate === today
-          ? Math.max(1, stats.streakDays)
-          : stats.lastReadDate === yesterday
-            ? stats.streakDays + 1
-            : 1;
-        await writePref(PREF_KEYS.STATS, {
-          ...stats,
-          totalMinutesRead: stats.totalMinutesRead + progress.minutesReadDelta,
-          streakDays,
-          lastReadDate: today,
-        });
-      }
+      return withLibrary(async library => {
+        const entry = library.find((e) => e.book.id === progress.bookId);
+        if (entry) {
+          const { minutesReadDelta = 0, ...rest } = progress;
+          entry.minutesRead = (entry.minutesRead ?? 0) + Math.max(0, minutesReadDelta);
+          entry.progress = { ...entry.progress, ...rest };
+          entry.lastOpenedAt = new Date().toISOString();
+          entry.finished = entry.finished || progress.percent >= 98;
+          await writePref(PREF_KEYS.LIBRARY, library);
+        }
+        if (progress.minutesReadDelta && progress.minutesReadDelta > 0) {
+          const stats = await readPref<ReadingStats>(PREF_KEYS.STATS, DEFAULT_STATS);
+          const today = new Date().toISOString().slice(0, 10);
+          const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+          const streakDays = stats.lastReadDate === today
+            ? Math.max(1, stats.streakDays)
+            : stats.lastReadDate === yesterday
+              ? stats.streakDays + 1
+              : 1;
+          await writePref(PREF_KEYS.STATS, {
+            ...stats,
+            totalMinutesRead: stats.totalMinutesRead + progress.minutesReadDelta,
+            streakDays,
+            lastReadDate: today,
+          });
+        }
+      });
     },
 
     async annotationsList(bookId?: string) {

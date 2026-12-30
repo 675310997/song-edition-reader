@@ -488,14 +488,11 @@ it('四类书源按主力和更多分组，推荐列表只启用八个内置源'
     }
     return [...primary, ...more];
   });
-  expect(sources.sort()).toEqual([...ONLINE_SEARCH_SOURCES, 'opds'].sort());
-  expect(getSourcesForCategory('custom_opds')).toEqual(['opds']);
+  expect(sources.sort()).toEqual([...ONLINE_SEARCH_SOURCES, 'opds', 'custom_rule'].sort());
+  expect(getSourcesForCategory('custom_opds')).toEqual(['opds', 'custom_rule']);
   expect(getSourcesForCategory('academic', 'more')).toEqual(['doab', 'oapen', 'google_books']);
-  expect(DEFAULT_ENABLED_SOURCES).toEqual([
-    'wikisource', 'daizhige', 'chinese_poetry', 'gutenberg', 'standard_ebooks',
-    'open_textbook_library', 'openstax', 'pressbooks',
-  ]);
-  expect(ONLINE_SEARCH_SOURCES.filter(id => SOURCE_META[id].defaultEnabled)).toEqual(DEFAULT_ENABLED_SOURCES);
+  expect(DEFAULT_ENABLED_SOURCES).toEqual([]);
+  expect(ONLINE_SEARCH_SOURCES.filter(id => SOURCE_META[id].defaultEnabled).length).toBeGreaterThan(0);
   for (const id of ['doab', 'oapen', 'loc', 'google_books']) expect(DEFAULT_ENABLED_SOURCES).not.toContain(id);
 });
 

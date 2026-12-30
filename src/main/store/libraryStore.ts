@@ -5,8 +5,10 @@ import {
   DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, isLegacyDefaultSources,
   ONLINE_SEARCH_SOURCES, SOURCES_PRESET_VERSION, VALID_PAGE_ANIMATIONS, VALID_READER_THEMES,
 } from '../../shared/constants';
-import type { BookAnnotation, BookRecord, CacheSettings, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats } from '../../shared/types';
+import { updateEntryMetadata, withMissingBundledBooks } from '../../shared/bundledBooks';
+import type { BookAnnotation, BookRecord, CacheSettings, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats, UpdateBookMetaInput } from '../../shared/types';
 import { isAllowedExternalUrl } from '../net/httpClient';
+import { validateCustomRuleSource } from '../../shared/customSourceParser';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 
 export function hashBookId(bookId: string) {
@@ -19,10 +21,13 @@ const inRange = (v: unknown, min: number, max: number) =>
 export function validSetting(key: string, value: unknown): boolean {
   switch (key) {
     case 'enabledSources':
-      return Array.isArray(value) && value.every(s => s === 'opds' || ONLINE_SEARCH_SOURCES.includes(s));
+      return Array.isArray(value) && value.every(s => s === 'opds' || s === 'custom_rule' || ONLINE_SEARCH_SOURCES.includes(s));
     case 'customOpdsFeeds':
       return Array.isArray(value) && value.every(feed => feed && nonempty(feed.id) && nonempty(feed.name) &&
-        typeof feed.enabled === 'boolean' && isAllowedExternalUrl(feed.url));
+        typeof feed.enabled === 'boolean' && isAllowedExternalUrl(feed.url) &&
+        (feed.group === undefined || (typeof feed.group === 'string' && feed.group.trim().length <= 64 && !feed.group.includes('\0'))));
+    case 'customRuleSources':
+      return Array.isArray(value) && value.every(rule => validateCustomRuleSource(rule).ok);
     case 'googleBooksApiKey':
       return typeof value === 'string' && !value.includes('\0');
     case 'cache':
@@ -60,6 +65,7 @@ export function formatAnnotationsMarkdown(notes: BookAnnotation[]) {
 }
 interface State {
   library: LibraryEntry[];
+  bundledSeeded?: boolean;
   annotations: BookAnnotation[];
   settings: ReaderSettings;
   minutes: number;
@@ -75,7 +81,8 @@ export function createLibraryStore(userDataDir: string) {
     library: [], annotations: [], settings: structuredClone(DEFAULT_READER_SETTINGS), minutes: 0, dates: [],
   });
   let state: State = emptyState();
-  if (existsSync(file)) {
+  let shouldSeed = !existsSync(file);
+  if (!shouldSeed) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
       const rawSettings = { ...(parsed.settings ?? {}) };
@@ -89,11 +96,13 @@ export function createLibraryStore(userDataDir: string) {
         }
         // 自动过滤已下线的旧版书源标识，保证旧配置文件平滑升级。
         rawSettings.enabledSources = rawSettings.enabledSources.filter(
-          (s): s is (typeof ONLINE_SEARCH_SOURCES)[number] | 'opds' => s === 'opds' || ONLINE_SEARCH_SOURCES.includes(s),
+          (s): s is (typeof ONLINE_SEARCH_SOURCES)[number] | 'opds' | 'custom_rule' =>
+            s === 'opds' || s === 'custom_rule' || ONLINE_SEARCH_SOURCES.includes(s),
         );
       }
       state = {
         library: Array.isArray(parsed.library) ? parsed.library : [],
+        bundledSeeded: parsed.bundledSeeded === true,
         annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
         settings: mergeSettings(DEFAULT_READER_SETTINGS, Object.fromEntries(
           Object.entries(rawSettings).filter(([k, v]) => validSetting(k, v)),
@@ -101,6 +110,10 @@ export function createLibraryStore(userDataDir: string) {
         minutes: typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) ? parsed.minutes : 0,
         dates: Array.isArray(parsed.dates) ? parsed.dates : [],
       };
+      shouldSeed = !state.bundledSeeded && (parsed.library === undefined ||
+        (Array.isArray(parsed.library) && parsed.library.length === 0));
+      // 旧版已有藏书的用户，即便日后清空书架也不应自动添加示例书。
+      if (state.library.length) state.bundledSeeded = true;
     } catch {
       state = emptyState();
     }
@@ -112,11 +125,18 @@ export function createLibraryStore(userDataDir: string) {
     renameSync(temp, file);
     state = next;
   }
+  function restoreBundledBooks(): LibraryEntry[] {
+    commit({ library: withMissingBundledBooks(state.library), bundledSeeded: true });
+    return state.library.slice();
+  }
+  if (shouldSeed) restoreBundledBooks();
+
   function addBook(book: BookRecord, cached = false, opened = false) {
     const old = state.library.find(e => e.book.id === book.id);
     const now = new Date().toISOString();
     const entry: LibraryEntry = {
       book, cached: cached || !!old?.cached, addedAt: old?.addedAt ?? now,
+      minutesRead: old?.minutesRead ?? 0,
       lastOpenedAt: opened ? now : old?.lastOpenedAt, finished: old?.finished ?? false,
       progress: old?.progress ?? { bookId: book.id, chapterIndex: 0, scrollFraction: 0, percent: 0, updatedAt: now },
     };
@@ -130,16 +150,26 @@ export function createLibraryStore(userDataDir: string) {
     listLibrary: () => state.library.slice(),
     getBook: (id: string) => state.library.find(e => e.book.id === id),
     addBook,
+    restoreBundledBooks,
+    updateBook(bookId: string, patch: UpdateBookMetaInput): LibraryEntry {
+      const entry = state.library.find(e => e.book.id === bookId);
+      if (!entry) throw new Error('书架中没有这本书');
+      const updated = updateEntryMetadata(entry, patch);
+      commit({ library: state.library.map(e => e === entry ? updated : e) });
+      return updated;
+    },
     removeBook(id: string) { commit({ library: state.library.filter(e => e.book.id !== id) }); },
     saveProgress(input: ReadingProgress) {
       const entry = state.library.find(e => e.book.id === input.bookId);
       if (!entry) throw new Error('书架中没有这本书');
       const { minutesReadDelta = 0, ...progress } = input;
+      const minutes = Math.max(0, minutesReadDelta);
       const today = day(new Date());
       commit({
-        library: [{ ...entry, progress, lastOpenedAt: input.updatedAt, finished: entry.finished || progress.percent >= 98 },
+        library: [{ ...entry, progress, minutesRead: (entry.minutesRead ?? 0) + minutes,
+          lastOpenedAt: input.updatedAt, finished: entry.finished || progress.percent >= 98 },
           ...state.library.filter(e => e !== entry)],
-        minutes: state.minutes + Math.max(0, minutesReadDelta),
+        minutes: state.minutes + minutes,
         dates: state.dates.includes(today) ? state.dates : [...state.dates, today],
       });
     },

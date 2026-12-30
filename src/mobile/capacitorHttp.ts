@@ -62,18 +62,28 @@ export function createCapacitorHttpTransport(): HttpTransport {
     async fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string> {
       assertAllowedUrl(url, opts.signal);
       const timeout = opts.timeoutMs ?? defaultTimeoutMs;
+      const headers = { 'User-Agent': USER_AGENT, ...opts.headers };
       const res = await raceAbort(
-        CapacitorHttp.get({
-          url,
-          headers: { 'User-Agent': USER_AGENT, ...opts.headers },
-          connectTimeout: timeout,
-          readTimeout: timeout,
-          responseType: 'text',
-        }),
+        opts.method === 'POST'
+          ? CapacitorHttp.post({
+            url,
+            headers,
+            data: opts.body,
+            connectTimeout: timeout,
+            readTimeout: timeout,
+            responseType: 'text',
+          })
+          : CapacitorHttp.get({
+            url,
+            headers,
+            connectTimeout: timeout,
+            readTimeout: timeout,
+            responseType: 'text',
+          }),
         opts.signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        throw new Error('HTTP ' + res.status);
+        throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
       }
       if (typeof res.data === 'string') return res.data;
       if (res.data === undefined || res.data === null) return '';
@@ -100,7 +110,7 @@ export function createCapacitorHttpTransport(): HttpTransport {
         opts.signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        throw new Error('HTTP ' + res.status);
+        throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
       }
       let bytes: Uint8Array;
       if (res.data instanceof Uint8Array) {

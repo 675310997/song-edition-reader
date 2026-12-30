@@ -15,7 +15,7 @@ export const DEFAULT_CACHE_SETTINGS: CacheSettings = {
   memoryOnly: false,
 };
 
-export const SOURCES_PRESET_VERSION = 2;
+export const SOURCES_PRESET_VERSION = 3;
 
 export const LEGACY_DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'gutenberg',
@@ -26,7 +26,7 @@ export const LEGACY_DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'arxiv',
 ];
 
-export const DEFAULT_ENABLED_SOURCES: BookSource[] = [
+export const LEGACY_V2_DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'wikisource',
   'daizhige',
   'chinese_poetry',
@@ -36,6 +36,8 @@ export const DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'openstax',
   'pressbooks',
 ];
+
+export const DEFAULT_ENABLED_SOURCES: BookSource[] = [];
 
 export const VALID_READER_THEMES: readonly ReaderTheme[] = [
   'purewhite',
@@ -92,8 +94,9 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   warmth: 0,
   pageAnimation: 'slide',
   autoReadSpeed: 40,
-  enabledSources: [...DEFAULT_ENABLED_SOURCES],
+  enabledSources: [],
   customOpdsFeeds: [],
+  customRuleSources: [],
   googleBooksApiKey: '',
   cache: { ...DEFAULT_CACHE_SETTINGS },
 };
@@ -123,7 +126,7 @@ export const SOURCE_CATEGORIES: Array<{
   { id: 'chinese', numeral: '壹', labelZh: '中文古籍诗词', labelEn: 'Chinese Classics & Poetry' },
   { id: 'classics', numeral: '贰', labelZh: '英文公版名著', labelEn: 'Classic Literature' },
   { id: 'academic', numeral: '叁', labelZh: '开源教材与技术', labelEn: 'Open Textbooks & Tech' },
-  { id: 'custom_opds', numeral: '肆', labelZh: '自定义 OPDS', labelEn: 'Custom OPDS' },
+  { id: 'custom_opds', numeral: '肆', labelZh: '自定义书源', labelEn: 'Custom Sources' },
 ];
 
 export const SOURCE_META: Record<BookSource, SourceMeta> = {
@@ -394,6 +397,19 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
     descriptionZh: '通用 OPDS 1.2 / 2.0 书源适配器，可在设置中自由添加与测试。',
     descriptionEn: 'Generic OPDS 1.2 / 2.0 feed adapter configurable in Settings.',
   },
+  custom_rule: {
+    id: 'custom_rule',
+    category: 'custom_opds',
+    groupTier: 'primary',
+    defaultEnabled: true,
+    nameZh: '自定义规则',
+    nameEn: 'Custom Rule',
+    shortCode: 'CR',
+    accent: '#594252',
+    homepageUrl: '',
+    descriptionZh: '用户自行导入的通用声明式 JSON 书源规则。',
+    descriptionEn: 'User-imported declarative JSON book-source rules.',
+  },
   local: {
     id: 'local',
     category: 'classics',
@@ -434,18 +450,24 @@ export function getSourcesForCategory(
   category: BookSourceCategory,
   tier?: 'primary' | 'more',
 ): BookSource[] {
-  if (category === 'custom_opds') return tier === 'more' ? [] : ['opds'];
+  if (category === 'custom_opds') return tier === 'more' ? [] : ['opds', 'custom_rule'];
   return ONLINE_SEARCH_SOURCES.filter((id) => {
     const meta = SOURCE_META[id];
     return meta.category === category && (!tier || meta.groupTier === tier);
   });
 }
 
-export function isLegacyDefaultSources(sources: readonly BookSource[] | undefined): boolean {
-  if (!sources || sources.length !== LEGACY_DEFAULT_ENABLED_SOURCES.length) return false;
-  const legacy = new Set(LEGACY_DEFAULT_ENABLED_SOURCES);
+function matchesSourceSet(sources: readonly BookSource[], expected: readonly BookSource[]): boolean {
+  if (sources.length !== expected.length) return false;
+  const target = new Set(expected);
   const current = new Set(sources);
-  return current.size === legacy.size && [...current].every((id) => legacy.has(id));
+  return current.size === target.size && [...current].every((id) => target.has(id));
+}
+
+export function isLegacyDefaultSources(sources: readonly BookSource[] | undefined): boolean {
+  if (!sources) return false;
+  return matchesSourceSet(sources, LEGACY_DEFAULT_ENABLED_SOURCES) ||
+    matchesSourceSet(sources, LEGACY_V2_DEFAULT_ENABLED_SOURCES);
 }
 
 export const LICENSE_META: Record<

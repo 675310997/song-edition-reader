@@ -20,6 +20,7 @@ export type BookSource =
   | 'chinese_poetry'
   | 'free_programming_books'
   | 'opds'
+  | 'custom_rule'
   | 'local';
 
 export type LicenseTier =
@@ -61,6 +62,8 @@ export interface BookSourceAlternative {
   wikisourceTitle?: string;
   ctextUrn?: string;
   opdsFeedId?: string;
+  customSourceId?: string;
+  customBookUrl?: string;
   downloads?: number;
   coverUrl?: string;
   book: BookRecord;
@@ -92,6 +95,8 @@ export interface BookRecord {
   localPath?: string;
   ctextUrn?: string;
   opdsFeedId?: string;
+  customSourceId?: string;
+  customBookUrl?: string;
   alternatives?: BookSourceAlternative[];
 }
 
@@ -99,7 +104,90 @@ export interface CustomOpdsFeed {
   id: string;
   name: string;
   url: string;
+  group?: string;
   enabled: boolean;
+}
+
+export type RuleExtractFormat = 'html' | 'json' | 'auto';
+
+export interface CustomRuleSearchSpec {
+  url: string;
+  method?: 'GET' | 'POST';
+  body?: string;
+  headers?: Record<string, string>;
+  format?: RuleExtractFormat;
+  list: string;
+  title: string;
+  bookUrl: string;
+  author?: string;
+  cover?: string;
+  intro?: string;
+  kind?: string;
+  language?: string;
+}
+
+export interface CustomRuleDetailSpec {
+  format?: RuleExtractFormat;
+  headers?: Record<string, string>;
+  title?: string;
+  author?: string;
+  cover?: string;
+  intro?: string;
+  tocUrl?: string;
+}
+
+export interface CustomRuleTocSpec {
+  format?: RuleExtractFormat;
+  headers?: Record<string, string>;
+  list: string;
+  title: string;
+  url: string;
+  reverse?: boolean;
+}
+
+export interface CustomRuleReplacePattern {
+  pattern: string;
+  replacement?: string;
+}
+
+export interface CustomRuleContentSpec {
+  format?: RuleExtractFormat;
+  headers?: Record<string, string>;
+  body: string;
+  removeSelectors?: string[];
+  replacePatterns?: CustomRuleReplacePattern[];
+}
+
+export interface CustomRuleSource {
+  id: string;
+  name: string;
+  baseUrl: string;
+  group?: string;
+  enabled: boolean;
+  version?: number;
+  comment?: string;
+  headers?: Record<string, string>;
+  testQuery?: string;
+  search: CustomRuleSearchSpec;
+  detail?: CustomRuleDetailSpec;
+  toc: CustomRuleTocSpec;
+  content: CustomRuleContentSpec;
+}
+
+export interface CustomSourceTestResult {
+  ok: boolean;
+  kind: 'opds' | 'rule';
+  version?: '1.2' | '2.0';
+  title?: string;
+  itemCount?: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface CustomSourceImportResult {
+  opdsFeeds: CustomOpdsFeed[];
+  ruleSources: CustomRuleSource[];
+  errors: string[];
 }
 
 export interface CacheSettings {
@@ -129,6 +217,7 @@ export type SourceHealthState = 'ok' | 'slow' | 'limited' | 'error';
 
 export interface SourceHealthResult {
   source: BookSource | string;
+  sourceKey?: string;
   label: string;
   state: SourceHealthState;
   latencyMs: number;
@@ -155,6 +244,7 @@ export interface SearchQuery {
   limitPerSource?: number;
   timeoutMs?: number;
   customOpdsFeeds?: CustomOpdsFeed[];
+  customRuleSources?: CustomRuleSource[];
   googleBooksApiKey?: string;
 }
 
@@ -237,6 +327,14 @@ export interface LibraryEntry {
   cached: boolean;
   progress: ReadingProgress;
   finished: boolean;
+  minutesRead?: number;
+}
+
+export interface UpdateBookMetaInput {
+  title?: string;
+  authors?: string[];
+  subjects?: string[];
+  description?: string;
 }
 
 export type ReaderTheme =
@@ -275,6 +373,7 @@ export interface ReaderSettings {
   autoReadSpeed?: number;
   enabledSources?: BookSource[];
   customOpdsFeeds?: CustomOpdsFeed[];
+  customRuleSources?: CustomRuleSource[];
   googleBooksApiKey?: string;
   cache?: CacheSettings;
 }

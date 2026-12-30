@@ -6,6 +6,7 @@ import type {
   BookSource,
   ChapterContent,
   CustomOpdsFeed,
+  CustomRuleSource,
   ReaderSettings,
 } from '../src/shared/types';
 
@@ -205,7 +206,7 @@ import { Preferences } from '@capacitor/preferences';
 import { FilePicker } from '@capawesome/capacitor-file-picker';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { setHttpTransport } from '../src/main/net/httpClient';
-import { DEFAULT_ENABLED_SOURCES, LEGACY_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
+import { DEFAULT_ENABLED_SOURCES, LEGACY_DEFAULT_ENABLED_SOURCES, LEGACY_V2_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
 import { createCapacitorAdapter } from '../src/mobile/capacitorAdapter';
 import { createCapacitorCache, mobileBookKey } from '../src/mobile/capacitorCache';
 import { createCapacitorHttpTransport } from '../src/mobile/capacitorHttp';
@@ -214,10 +215,12 @@ import {
   keepScreenAwake,
   subscribeAndroidBackButton,
   subscribeAppBackground,
+  syncNativeSystemBars,
 } from '../src/mobile/nativeLifecycle';
 
 const SETTINGS_KEY = 'folio:settings:v1';
 const LIBRARY_KEY = 'folio:library:v1';
+const BUNDLED_KEY = 'folio:bundledSeeded:v1';
 
 function makeBook(id: string, source: BookSource, overrides: Partial<BookRecord> = {}): BookRecord {
   const { copyright, formats, ...rest } = overrides;
@@ -432,6 +435,20 @@ describe('nativeLifecycle', () => {
     vi.useRealTimers();
   });
 
+  it('系统栏仅传递六位颜色及图标样式，桥接缺失或异常时安全降级', () => {
+    vi.stubGlobal('window', {});
+    expect(() => syncNativeSystemBars('#FFFFFF', true)).not.toThrow();
+    const setBarStyle = vi.fn();
+    vi.stubGlobal('window', { FolioSystemBar: { setBarStyle } });
+    for (const color of ['#fff', '#abcdef00', 'red', '000000', '#GGHHII']) syncNativeSystemBars(color, true);
+    expect(setBarStyle).not.toHaveBeenCalled();
+    syncNativeSystemBars('#F3eeE3', true);
+    expect(setBarStyle).toHaveBeenCalledWith('#F3eeE3', true);
+    setBarStyle.mockImplementationOnce(() => { throw new Error('原生接口不可用'); });
+    expect(() => syncNativeSystemBars('#111111', false)).not.toThrow();
+    expect(setBarStyle).toHaveBeenLastCalledWith('#111111', false);
+  });
+
   it('网页端不调用插件，取消订阅可以安全执行', async () => {
     capMock.nativePlatform = false;
     await keepScreenAwake();
@@ -558,6 +575,81 @@ describe('createCapacitorAdapter', () => {
     vi.unstubAllGlobals();
   });
 
+  it('并发启动只写入一次示例书，清空重启后仍为空，支持手动恢复', async () => {
+    const adapter = createCapacitorAdapter();
+    const [first, second, stats] = await Promise.all([adapter.libraryList(), adapter.libraryList(), adapter.getStats()]);
+    expect(first).toHaveLength(3);
+    expect(first).toEqual(second);
+    expect(stats.totalBooks).toBe(3);
+    expect(first.every(e => e.cached && e.minutesRead === 0 && !e.finished && e.progress.percent === 0)).toBe(true);
+    expect(vi.mocked(Preferences.set).mock.calls.filter(([opts]) => opts.key === LIBRARY_KEY)).toHaveLength(1);
+    expect(prefStore.get(BUNDLED_KEY)).toBe('true');
+    await Promise.all(first.map(entry => adapter.libraryRemove(entry.book.id)));
+    const fresh = createCapacitorAdapter();
+    expect(await fresh.libraryList()).toEqual([]);
+    expect((await fresh.restoreBundledBooks!()).map(e => e.book.id)).toEqual(first.map(e => e.book.id));
+    expect(capMock.get).not.toHaveBeenCalled();
+  });
+
+  it('编辑与存进度同时发生不丢数据，手动恢复不会覆盖仍在架上的示例书', async () => {
+    const adapter = createCapacitorAdapter();
+    const [kept, removed] = await adapter.libraryList();
+    const { id } = kept.book;
+    const patch = { title: ' 红楼 ', authors: [' 曹雪芹 ', ' '], subjects: [' 名著 ', '名著', ' ', '精读'], description: ' 节选 ' };
+    await Promise.all([
+      adapter.libraryUpdate!(id, patch),
+      ...[2, -1, 4].map(minutesReadDelta => adapter.progressSave({ ...kept.progress, percent: 35, minutesReadDelta })),
+      adapter.libraryRemove(removed.book.id),
+    ]);
+    const fresh = createCapacitorAdapter();
+    expect(await fresh.libraryList()).toHaveLength(2);
+    const restored = await fresh.restoreBundledBooks!();
+    expect(restored).toHaveLength(3);
+    expect(await fresh.restoreBundledBooks!()).toEqual(restored);
+    const updated = restored.find(entry => entry.book.id === id)!;
+    expect(updated).toMatchObject({
+      book: { title: '红楼', authors: ['曹雪芹'], subjects: ['名著', '精读'], description: '节选' },
+      progress: { percent: 35 }, minutesRead: 6,
+    });
+    expect((await fresh.getStats()).totalMinutesRead).toBe(6);
+    expect((await fresh.loadBook(updated.book)).title).toBe('红楼');
+    await expect(fresh.libraryUpdate!(id, { title: ' ' })).rejects.toThrow('书名不能为空');
+    await expect(fresh.libraryUpdate!('missing', patch)).rejects.toThrow('书架中没有这本书');
+    expect(await fresh.libraryList()).toEqual(restored);
+  });
+
+  it('仅内存模式清理缓存后示例书仍可直接离线打开，不访问文件、偏好或网络', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    prefStore.set(SETTINGS_KEY, JSON.stringify({ cache: { memoryOnly: true } }));
+    const adapter = createCapacitorAdapter();
+    const books = await adapter.libraryList();
+    await adapter.cacheRunCleanup();
+    await adapter.cacheClear();
+    vi.mocked(Filesystem.readFile).mockClear();
+    vi.mocked(Preferences.get).mockClear();
+    for (const { book } of books) {
+      const content = await adapter.loadBook(book);
+      expect(content.bookId).toBe(book.id);
+      expect(content.fromCache).toBe(true);
+      expect(content.chapters.length).toBeGreaterThanOrEqual(3);
+    }
+    await expect(adapter.loadBook({ ...books[0].book, localPath: 'bundled://missing' })).rejects.toThrow('未找到内置示例书内容');
+    expect(Preferences.get).not.toHaveBeenCalled();
+    expect(Filesystem.readFile).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(capMock.get).not.toHaveBeenCalled();
+  });
+
+  it('旧书架已有内容时保留原书，之后删除也不自动补书', async () => {
+    const original = { book: makeBook('local:existing', 'local'), minutesRead: 7 };
+    prefStore.set(LIBRARY_KEY, JSON.stringify([original]));
+    const adapter = createCapacitorAdapter();
+    expect(await adapter.libraryList()).toEqual([original]);
+    await adapter.libraryRemove(original.book.id);
+    expect(await createCapacitorAdapter().libraryList()).toEqual([]);
+  });
+
   it('限定搜索范围时不访问范围外的自定义 OPDS', async () => {
     prefStore.set(SETTINGS_KEY, JSON.stringify({
       customOpdsFeeds: [{ id: 'library', name: '书库', url: 'https://example.org/feed', enabled: true }],
@@ -571,13 +663,23 @@ describe('createCapacitorAdapter', () => {
     expect(fetchFeed).not.toHaveBeenCalled();
   });
 
-  it('升级旧六源，保存其他设置时一并写入新版推荐书源', async () => {
-    prefStore.set(SETTINGS_KEY, JSON.stringify({ enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() }));
-    const adapter = createCapacitorAdapter();
+  it('将旧六源与 v2 八源预设自动迁移为空预设，并拒绝带凭据的 OPDS 地址', async () => {
     const expected = { enabledSources: DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION };
-    expect(await adapter.settingsGet()).toMatchObject(expected);
-    await adapter.settingsUpdate({ fontSize: 20 });
-    expect(JSON.parse(prefStore.get(SETTINGS_KEY)!)).toMatchObject({ ...expected, fontSize: 20 });
+    for (const legacy of [
+      { enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() },
+      { enabledSources: [...LEGACY_V2_DEFAULT_ENABLED_SOURCES].reverse(), sourcesPresetVersion: 2 },
+    ]) {
+      prefStore.set(SETTINGS_KEY, JSON.stringify(legacy));
+      const adapter = createCapacitorAdapter();
+      expect(await adapter.settingsGet()).toMatchObject(expected);
+      await adapter.settingsUpdate({ fontSize: 20 });
+      expect(JSON.parse(prefStore.get(SETTINGS_KEY)!)).toMatchObject({ ...expected, fontSize: 20 });
+    }
+    const adapter = createCapacitorAdapter();
+    const updated = await adapter.settingsUpdate({
+      customOpdsFeeds: [{ id: 'cred', name: 'Bad', url: 'https://user:pass@example.org/opds', enabled: true }],
+    });
+    expect(updated.customOpdsFeeds).toEqual([]);
   });
 
   it('保留自选书源及旧版本，允许关闭全部，已升级的旧六源保持不变', async () => {
@@ -670,6 +772,28 @@ describe('createCapacitorAdapter', () => {
       customOpdsFeeds: [feed2, { id: 'x', name: 'Evil', url: 'file:///etc/passwd', enabled: true }],
     });
     expect(updated.customOpdsFeeds).toEqual([feed2]);
+  });
+
+  it('keeps custom_rule in enabledSources and sanitizes customRuleSources plus OPDS groups', async () => {
+    const adapter = createCapacitorAdapter();
+    const rule = {
+      id: 'rule-mobile',
+      name: 'Mobile Rule',
+      baseUrl: 'https://example.org',
+      enabled: true,
+      search: { url: 'https://example.org/search?q={{query}}', list: '.item', title: '.title', bookUrl: 'a@href' },
+      toc: { list: '.chap', title: '.name', url: 'a@href' },
+      content: { body: '.content' },
+    };
+    const saved = await adapter.settingsUpdate({
+      enabledSources: ['custom_rule', 'opds', 'feedbooks'] as unknown as ReaderSettings['enabledSources'],
+      customOpdsFeeds: [{ id: 'feed-m', name: 'Feed', url: 'https://example.org/opds', group: '移动', enabled: true }],
+      customRuleSources: [rule, { name: 'bad' } as CustomRuleSource],
+    });
+    expect(saved.enabledSources).toEqual(['custom_rule', 'opds']);
+    expect(saved.customOpdsFeeds?.[0].group).toBe('移动');
+    expect(saved.customRuleSources).toHaveLength(1);
+    expect(saved.customRuleSources?.[0].id).toBe('rule-mobile');
   });
 
   it('recovers from corrupt JSON values stored in Preferences without throwing', async () => {
@@ -891,6 +1015,8 @@ describe('createCapacitorAdapter', () => {
     });
     const loaded = await adapter.loadBook(localBook);
     expect(loaded.chapters.length).toBeGreaterThan(0);
+    const renamed = await adapter.loadBook({ ...localBook, title: '新书名', authors: ['新作者'] });
+    expect(renamed).toMatchObject({ fromCache: true, title: '新书名', authors: ['新作者'], chapters: loaded.chapters });
     expect(fsImpl.hasDir('folio-books/' + mobileBookKey(localBook.id))).toBe(true);
 
     // 切换到网页端，验证原有的文件选择框仍可用。
@@ -924,7 +1050,8 @@ describe('createCapacitorAdapter', () => {
     expect(added.length).toBe(1);
     expect(added[0].book.source).toBe('local');
     expect(added[0].book.title).toBe('Imported Book');
-    expect((await adapter.libraryList()).length).toBe(1);
+    expect(await adapter.libraryList()).toHaveLength(4);
+    expect((await adapter.libraryList())[0]).toEqual(added[0]);
     expect(fsImpl.hasDir(`folio-books/${mobileBookKey(localBook.id)}`)).toBe(true);
   });
 
@@ -937,6 +1064,7 @@ describe('createCapacitorAdapter', () => {
       { name: 'Scan', mimeType: 'application/pdf', path: 'file:///books/scan', size: 80_000_000 },
     ] });
     const adapter = createCapacitorAdapter();
+    const samples = await adapter.libraryList();
     const added = await adapter.importLocalBooks();
     expect(FilePicker.pickFiles).toHaveBeenCalledTimes(1);
     expect(FilePicker.pickFiles).toHaveBeenCalledWith({
@@ -958,7 +1086,7 @@ describe('createCapacitorAdapter', () => {
     expect(Filesystem.copy).toHaveBeenNthCalledWith(2, {
       from: 'file:///books/scan', to: `folio-local/${added[1].book.sourceId}/source.pdf`, toDirectory: Directory.Data,
     });
-    expect(await adapter.libraryList()).toEqual([added[1], added[0]]);
+    expect(await adapter.libraryList()).toEqual([added[1], added[0], ...samples]);
     expect(read).not.toHaveBeenCalled();
     expect(capMock.convertFileSrc).not.toHaveBeenCalled();
     expect(Filesystem.writeFile).not.toHaveBeenCalled();
@@ -967,6 +1095,7 @@ describe('createCapacitorAdapter', () => {
   it('取消、关闭或未选择文件时返回空列表，其他选择器错误继续上报', async () => {
     const adapter = createCapacitorAdapter();
     const pick = vi.mocked(FilePicker.pickFiles);
+    const before = await adapter.libraryList();
     for (const error of [new Error('Canceled'), { message: 'Picker dismissed' }, 'Aborted']) {
       pick.mockRejectedValueOnce(error);
       await expect(adapter.importLocalBooks()).resolves.toEqual([]);
@@ -976,7 +1105,7 @@ describe('createCapacitorAdapter', () => {
     pick.mockRejectedValueOnce(new Error('Permission denied'));
     await expect(adapter.importLocalBooks()).rejects.toThrow('Permission denied');
     expect(Filesystem.copy).not.toHaveBeenCalled();
-    expect(await adapter.libraryList()).toEqual([]);
+    expect(await adapter.libraryList()).toEqual(before);
   });
 
   it('文件提供方拒绝复制后，转换 URI 并按原始字节保存', async () => {
@@ -1026,9 +1155,10 @@ describe('createCapacitorAdapter', () => {
     vi.mocked(Filesystem.copy).mockRejectedValueOnce(new Error('Unsupported URI'));
     vi.stubGlobal('fetch', vi.fn(async () => new Response('Forbidden', { status: 403 })));
     const adapter = createCapacitorAdapter();
+    const before = await adapter.libraryList();
     await expect(adapter.importLocalBooks()).rejects.toThrow('HTTP 403');
     expect(Filesystem.writeFile).not.toHaveBeenCalled();
-    expect(await adapter.libraryList()).toEqual([]);
+    expect(await adapter.libraryList()).toEqual(before);
   });
 
   it('跳过不支持的后缀和缺少内容的文件，无路径时可从 Blob 导入', async () => {
@@ -1039,6 +1169,7 @@ describe('createCapacitorAdapter', () => {
       { name: 'Notes', mimeType: 'text/markdown', blob: new Blob(['# Notes']), size: 7 },
     ] });
     const adapter = createCapacitorAdapter();
+    const before = await adapter.libraryList();
     const added = await adapter.importLocalBooks();
     expect(added).toHaveLength(1);
     expect(added[0].book.localPath).toMatch(/\/source\.md$/);
@@ -1046,7 +1177,7 @@ describe('createCapacitorAdapter', () => {
     expect(Filesystem.writeFile).toHaveBeenCalledWith(expect.objectContaining({
       path: added[0].book.localPath, data: b64('# Notes'), directory: Directory.Data,
     }));
-    expect(await adapter.libraryList()).toEqual(added);
+    expect(await adapter.libraryList()).toEqual([...added, ...before]);
   });
 
   it('validates openExternal URLs via isAllowedExternalUrl before Browser.open', async () => {
@@ -1129,10 +1260,11 @@ describe('createCapacitorAdapter', () => {
 
   it('round-trips libraryAdd, progressSave, libraryList, and stats across fresh adapter instances', async () => {
     const adapter = createCapacitorAdapter();
+    const samples = await adapter.libraryList();
     const book = makeBook('gutenberg:1342', 'gutenberg', { title: 'Pride and Prejudice' });
     const entry = await adapter.libraryAdd(book);
     expect(entry.progress.percent).toBe(0);
-    expect(await adapter.libraryList()).toHaveLength(1);
+    expect(await adapter.libraryList()).toEqual([entry, ...samples]);
 
     const nowIso = new Date().toISOString();
     await adapter.progressSave({
@@ -1150,7 +1282,7 @@ describe('createCapacitorAdapter', () => {
     expect(list1[0].finished).toBe(false);
     expect('minutesReadDelta' in list1[0].progress).toBe(false);
     const stats1 = await adapter.getStats();
-    expect(stats1.totalBooks).toBe(1);
+    expect(stats1.totalBooks).toBe(4);
     expect(stats1.totalMinutesRead).toBe(12);
 
     await adapter.progressSave({
@@ -1165,7 +1297,8 @@ describe('createCapacitorAdapter', () => {
     // Fresh adapter instance rehydrates from @capacitor/preferences.
     const freshAdapter = createCapacitorAdapter();
     const persistedList = await freshAdapter.libraryList();
-    expect(persistedList).toHaveLength(1);
+    expect(persistedList).toHaveLength(4);
+    expect(persistedList[0].minutesRead).toBe(15);
     expect(persistedList[0].book.title).toBe('Pride and Prejudice');
     expect(persistedList[0].progress.percent).toBe(99);
     expect(persistedList[0].finished).toBe(true);
@@ -1174,6 +1307,6 @@ describe('createCapacitorAdapter', () => {
     expect(stats2.totalMinutesRead).toBe(15);
 
     await freshAdapter.libraryRemove(book.id);
-    expect(await adapter.libraryList()).toHaveLength(0);
+    expect(await adapter.libraryList()).toEqual(samples);
   });
 });

@@ -3,11 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { IPC_CHANNELS as C, type SaveAnnotationInput } from '../shared/ipc';
+import { isBundledPath } from '../shared/bundledBooks';
 import { LANGUAGE_OPTIONS, ONLINE_SEARCH_SOURCES } from '../shared/constants';
 import type { BookRecord, BookSource, ReaderSettings, ReadingProgress, SearchQuery } from '../shared/types';
 import { createLibraryStore, hashBookId, validSetting } from './store/libraryStore';
 import { createCacheManager } from './store/cacheManager';
 import { testOpdsFeed } from './providers/opdsProvider';
+import { fetchCustomSourceFromUrl, testCustomRuleSource } from './providers/customRuleProvider';
+import { validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
 import { checkSourceHealth } from './providers/healthCheck';
 import { getCuratedCatalog } from './data/curatedCatalog';
 import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
@@ -32,7 +35,14 @@ function validateBook(book: BookRecord) {
     book.formats && typeof book.formats === 'object' && !Array.isArray(book.formats) &&
     typeof book.copyright?.readableInApp === 'boolean' && id(book.id).startsWith(book.source + ':'));
   if (book.source === 'local') {
-    check(book.copyright.tier === 'local_user' && text(book.localPath) && path.isAbsolute(book.localPath));
+    check(book.copyright.tier === 'local_user' && text(book.localPath) &&
+      (isBundledPath(book.localPath) || path.isAbsolute(book.localPath)));
+    return;
+  }
+  if (book.source === 'custom_rule') {
+    check(text(book.customSourceId) && isAllowedExternalUrl(book.customBookUrl ?? '') && !book.localPath &&
+      ['public_domain', 'open_access', 'catalog_external'].includes(book.copyright.tier) &&
+      isAllowedExternalUrl(book.copyright.attributionUrl));
     return;
   }
   check((book.source === 'opds' || ONLINE_SEARCH_SOURCES.includes(book.source)) && !book.localPath &&
@@ -69,12 +79,42 @@ export function registerIpcHandlers() {
     check(isAllowedExternalUrl(url));
     return testOpdsFeed(url);
   });
+  ipcMain.handle(C.CUSTOM_RULE_TEST, (_, rule) => {
+    const validated = validateCustomRuleSource(rule);
+    check(validated.ok);
+    return testCustomRuleSource(validated.rule);
+  });
+  ipcMain.handle(C.CUSTOM_SOURCE_FETCH_URL, (_, url) => {
+    check(typeof url === 'string' && isAllowedExternalUrl(url));
+    try {
+      const parsed = new URL(url);
+      check(!parsed.username && !parsed.password);
+    } catch {
+      check(false);
+    }
+    return fetchCustomSourceFromUrl(url);
+  });
+  ipcMain.handle(C.CUSTOM_SOURCE_PICK_JSON, async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const filePath = result.filePaths[0];
+    check(path.isAbsolute(filePath) && /\.json$/i.test(filePath));
+    const stat = await fs.stat(filePath);
+    check(stat.isFile() && stat.size <= MAX_CUSTOM_IMPORT_BYTES);
+    const content = await fs.readFile(filePath, 'utf8');
+    check(Buffer.byteLength(content, 'utf8') <= MAX_CUSTOM_IMPORT_BYTES);
+    return { name: path.basename(filePath), content };
+  });
   ipcMain.handle(C.SOURCES_HEALTH_CHECK, (_, sources) => {
     check(sources === undefined || validSetting('enabledSources', sources));
     const settings = store.getSettings();
     return checkSourceHealth({
-      sources: sources as BookSource[] | undefined,
+      sources: (sources as BookSource[] | undefined) ?? [],
       customOpdsFeeds: settings.customOpdsFeeds,
+      customRuleSources: settings.customRuleSources,
       googleBooksApiKey: settings.googleBooksApiKey,
     });
   });
@@ -83,7 +123,7 @@ export function registerIpcHandlers() {
     validateBook(book);
     if (book.source !== 'local') return book;
     const local = store.getBook(book.id)?.book;
-    check(local && local.localPath === book.localPath);
+    check(local?.source === 'local' && local.localPath === book.localPath);
     return local;
   }
   async function importPaths(paths: string[]) {
@@ -108,6 +148,7 @@ export function registerIpcHandlers() {
     const query: SearchQuery = {
       ...q, sources: q.sources ?? settings.enabledSources,
       customOpdsFeeds: !q.sources || q.sources.includes('opds') ? settings.customOpdsFeeds : [],
+      customRuleSources: !q.sources || q.sources.includes('custom_rule') ? settings.customRuleSources : [],
       googleBooksApiKey: settings.googleBooksApiKey,
     };
     // 先让界面拿到编号，再发送可能立即命中缓存的结果。
@@ -130,9 +171,10 @@ export function registerIpcHandlers() {
   ipcMain.handle(C.CATALOG_GET, () => getCuratedCatalog());
   ipcMain.handle(C.BOOK_LOAD, async ({ sender }, input) => {
     const book = trustedBook(input);
-    const cacheSettings = store.getSettings().cache;
+    const settings = store.getSettings();
+    const cacheSettings = settings.cache;
     const result = await loadBookContent(book, booksDir, undefined, {
-      cacheSettings, cacheManager,
+      cacheSettings, cacheManager, customRuleSources: settings.customRuleSources,
       onProgress: progress => {
         if (!sender.isDestroyed()) sender.send(C.BOOK_LOAD_PROGRESS, progress);
       },
@@ -142,6 +184,7 @@ export function registerIpcHandlers() {
   });
   ipcMain.handle(C.BOOK_READ_PDF, (_, key) => readBookPdfBytes(id(key), booksDir));
   ipcMain.handle(C.LIBRARY_LIST, () => Promise.all(store.listLibrary().map(async entry => {
+    if (entry.book.source === 'local' && isBundledPath(entry.book.localPath)) return { ...entry, cached: true };
     if (!entry.cached || entry.book.source === 'local') return entry;
     const file = path.join(booksDir, hashBookId(entry.book.id), 'content.json');
     return { ...entry, cached: await fs.access(file).then(() => true, () => false) };
@@ -149,11 +192,18 @@ export function registerIpcHandlers() {
   ipcMain.handle(C.LIBRARY_ADD, async (_, input, download = false) => {
     const book = trustedBook(input);
     check(typeof download === 'boolean');
-    const cacheSettings = store.getSettings().cache;
-    if (download) await loadBookContent(book, booksDir, undefined, { cacheSettings, cacheManager });
+    const settings = store.getSettings();
+    const cacheSettings = settings.cache;
+    if (download) await loadBookContent(book, booksDir, undefined, { cacheSettings, cacheManager, customRuleSources: settings.customRuleSources });
     return store.addBook(book, download && !cacheSettings?.memoryOnly);
   });
   ipcMain.handle(C.LIBRARY_REMOVE, (_, key) => store.removeBook(id(key)));
+  ipcMain.handle(C.LIBRARY_UPDATE, (_, key, patch) => {
+    check(patch && typeof patch === 'object' &&
+      (Object.getPrototypeOf(patch) === Object.prototype || Object.getPrototypeOf(patch) === null));
+    return store.updateBook(id(key), patch);
+  });
+  ipcMain.handle(C.LIBRARY_RESTORE_SAMPLES, () => store.restoreBundledBooks());
   ipcMain.handle(C.PROGRESS_SAVE, (_, p: ReadingProgress) => {
     check(p && id(p.bookId) && Number.isSafeInteger(p.chapterIndex) && p.chapterIndex >= 0 &&
       range(p.percent, 100) && range(p.scrollFraction, 1) && text(p.updatedAt) && Number.isFinite(Date.parse(p.updatedAt)) &&
