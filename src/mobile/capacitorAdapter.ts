@@ -1,5 +1,6 @@
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
+import { FilePicker, type PickedFile } from '@capawesome/capacitor-file-picker';
 import {
   DEFAULT_CACHE_SETTINGS,
   DEFAULT_ENABLED_SOURCES,
@@ -273,6 +274,33 @@ function randomSlug(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const LOCAL_FORMATS = new Map([
+  ['application/epub+zip', 'epub'],
+  ['application/pdf', 'pdf'],
+  ['text/plain', 'txt'],
+  ['text/markdown', 'md'],
+]);
+const LOCAL_EXTENSIONS = new Set(LOCAL_FORMATS.values());
+
+async function pickBooksForImport(): Promise<PickedFile[]> {
+  if (!isCapacitorNative()) {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return [];
+    const files = await pickLocalFiles();
+    return files.map((blob) => ({ name: blob.name, size: blob.size, mimeType: blob.type, blob }));
+  }
+  try {
+    const result = await FilePicker.pickFiles({
+      types: [...LOCAL_FORMATS.keys(), 'application/octet-stream'],
+      readData: false,
+    });
+    return result.files;
+  } catch (error) {
+    const message = isPlainObject(error) ? error.message : error;
+    if (/cancel|dismiss|abort/i.test(String(message))) return [];
+    throw error;
+  }
 }
 
 function pickLocalFiles(): Promise<File[]> {
@@ -639,15 +667,21 @@ export function createCapacitorAdapter(): PlatformAdapter {
     },
 
     async importLocalBooks() {
-      if (typeof document === 'undefined' || typeof window === 'undefined') return [];
-      const files = await pickLocalFiles();
+      const files = await pickBooksForImport();
       const added: LibraryEntry[] = [];
       for (const file of files) {
-        const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-        if (!['epub', 'pdf', 'txt', 'md'].includes(ext)) continue;
+        const ext = file.name.match(/\.([^.]+)$/)?.[1].toLowerCase() ??
+          LOCAL_FORMATS.get(file.mimeType?.toLowerCase());
+        if (!ext || !LOCAL_EXTENSIONS.has(ext)) continue;
         const slug = randomSlug();
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const localPath = await cache.saveLocalImport(slug, ext, bytes);
+        let localPath: string;
+        if (file.path) {
+          localPath = await cache.saveLocalImportFromUri(slug, ext, file.path);
+        } else if (file.blob) {
+          localPath = await cache.saveLocalImport(slug, ext, new Uint8Array(await file.blob.arrayBuffer()));
+        } else {
+          continue;
+        }
         const title = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || '未命名本地书籍';
         const id = `local:${slug}`;
         const book: BookRecord = {

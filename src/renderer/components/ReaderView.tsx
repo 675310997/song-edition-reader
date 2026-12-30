@@ -32,6 +32,7 @@ import {
   copyTextToClipboard,
   formatHighlightLabel,
 } from '../lib/api';
+import { allowScreenSleep, keepScreenAwake } from '../lib/nativeLifecycle';
 import { useAppStore } from '../store/useAppStore';
 import { BookCover } from './BookCover';
 const PdfCanvasViewer = React.lazy(async () => {
@@ -92,6 +93,14 @@ function chapterBody(html: string, title: string, bookTitle: string) {
 
 export function ReaderView() {
   const { readerState, settings: { locale }, closeReader, retryOpenBook, openExternal } = useAppStore();
+  const readerActive = readerState.kind !== 'idle';
+  useEffect(() => {
+    if (!readerActive) return;
+    void keepScreenAwake();
+    return () => {
+      void allowScreenSleep();
+    };
+  }, [readerActive]);
   if (readerState.kind === 'idle') return null;
   if (readerState.kind === 'ready') return <OpenVolume key={readerState.book.id} readerState={readerState} />;
   const { book } = readerState;
@@ -176,9 +185,15 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   const [pageCount, setPageCount] = useState(1);
   const [pageStepPx, setPageStepPx] = useState(0);
   const pageIndex = Math.round(scrollFraction * (pageCount - 1));
-  const [pdfPercent, setPdfPercent] = useState(0);
+  const pdfPageRef = useRef<{ page: number; total: number } | null>(
+    saved?.pdfPage ? { page: saved.pdfPage, total: saved.totalPages ?? 0 } : null,
+  );
+  const pdfLoadedRef = useRef(false);
+  const [pdfPercent, setPdfPercent] = useState(saved?.percent ?? 0);
   const onPdfPage = useCallback((page: number, total: number) => {
-    setPdfPercent(Math.round(100 * page / total));
+    pdfLoadedRef.current = true;
+    pdfPageRef.current = { page, total };
+    setPdfPercent(Math.round(100 * page / Math.max(1, total)));
   }, []);
   const setFraction = useCallback((fraction: number) => {
     fractionRef.current = Math.max(0, Math.min(1, fraction));
@@ -275,9 +290,14 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
 
   // 快速退出也要保存最后一次滚动；只在位置变动时延迟写入。
   const pendingSave = useRef<(() => void) | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (isPdf || !activeChapter) return;
     const flush = () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
       pendingSave.current = null;
       const now = Date.now();
       const minutes = Math.floor((now - lastMinuteSyncRef.current) / 60000);
@@ -289,9 +309,97 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     };
     pendingSave.current = flush;
     const timer = window.setTimeout(flush, 650);
-    return () => window.clearTimeout(timer);
+    saveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (saveTimerRef.current === timer) saveTimerRef.current = null;
+    };
   }, [activeBook.id, activeChapter, chapterIndex, currentPercent, scrollFraction, isPdf, saveProgress]);
-  useEffect(() => () => pendingSave.current?.(), []);
+
+  const latestProgressRef = useRef({
+    bookId: activeBook.id, chapterIndex, scrollFraction, currentPercent, pdfPercent, isPdf,
+    hasChapter: Boolean(activeChapter), saveProgress,
+  });
+  latestProgressRef.current = {
+    bookId: activeBook.id, chapterIndex, scrollFraction, currentPercent, pdfPercent, isPdf,
+    hasChapter: Boolean(activeChapter), saveProgress,
+  };
+  const flushProgressNowRef = useRef<() => void>(() => {});
+  flushProgressNowRef.current = () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingSave.current = null;
+    const latest = latestProgressRef.current;
+    if (latest.isPdf) {
+      if (!pdfLoadedRef.current) return;
+      const now = Date.now();
+      const minutes = Math.floor((now - lastMinuteSyncRef.current) / 60000);
+      lastMinuteSyncRef.current += minutes * 60000;
+      void latest.saveProgress({
+        bookId: latest.bookId,
+        chapterIndex: 0,
+        scrollFraction: 0,
+        pdfPage: pdfPageRef.current?.page,
+        totalPages: pdfPageRef.current?.total || undefined,
+        percent: latest.pdfPercent,
+        minutesReadDelta: minutes || undefined,
+        updatedAt: new Date(now).toISOString(),
+      });
+      return;
+    }
+    if (!latest.hasChapter) return;
+    const now = Date.now();
+    const minutes = Math.floor((now - lastMinuteSyncRef.current) / 60000);
+    lastMinuteSyncRef.current += minutes * 60000;
+    void latest.saveProgress({
+      bookId: latest.bookId, chapterIndex: latest.chapterIndex, scrollFraction: latest.scrollFraction,
+      percent: latest.currentPercent, minutesReadDelta: minutes || undefined, updatedAt: new Date(now).toISOString(),
+    });
+  };
+
+  useEffect(() => {
+    const flush = () => flushProgressNowRef.current();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('folio:app-background', flush);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('folio:app-background', flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, []);
+
+  const overlayStateRef = useRef({ selectionBar, settingsOpen, ttsMenuOpen, drawerOpen, zenMode });
+  overlayStateRef.current = { selectionBar, settingsOpen, ttsMenuOpen, drawerOpen, zenMode };
+  useEffect(() => {
+    const onAndroidBack = (e: Event) => {
+      const s = overlayStateRef.current;
+      if (s.selectionBar) {
+        setSelectionBar(null);
+        e.preventDefault();
+      } else if (s.settingsOpen) {
+        setSettingsOpen(false);
+        e.preventDefault();
+      } else if (s.ttsMenuOpen) {
+        setTtsMenuOpen(false);
+        e.preventDefault();
+      } else if (s.drawerOpen) {
+        setDrawerOpen(false);
+        e.preventDefault();
+      } else if (s.zenMode) {
+        setZenMode(false);
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('folio:android-back', onAndroidBack);
+    return () => window.removeEventListener('folio:android-back', onAndroidBack);
+  }, []);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;

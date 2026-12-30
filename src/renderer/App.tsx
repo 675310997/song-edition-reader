@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, Upload, X } from 'lucide-react';
 import { t } from '../shared/i18n';
 import { api } from './lib/api';
+import { subscribeAndroidBackButton, subscribeAppBackground } from './lib/nativeLifecycle';
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { TitleBar } from './components/TitleBar';
 import { MobileBottomNav, Sidebar } from './components/Sidebar';
@@ -18,10 +19,13 @@ const SUPPORTED_EXT_RE = /\.(epub|pdf|txt|md)$/i;
 const AppShell: React.FC = () => {
   const {
     view,
+    setView,
     selectedBook,
     closeBookDetail,
+    closeReader,
     settings,
     settingsModalOpen,
+    closeSettings,
     importLocalPaths,
     toasts,
     dismissToast,
@@ -31,6 +35,46 @@ const AppShell: React.FC = () => {
   const titlebarSearchRef = useRef<HTMLInputElement | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
+
+  const backStateRef = useRef({ settingsModalOpen, selectedBook, view });
+  backStateRef.current = { settingsModalOpen, selectedBook, view };
+  const backActionsRef = useRef({ closeSettings, closeBookDetail, closeReader, setView });
+  backActionsRef.current = { closeSettings, closeBookDetail, closeReader, setView };
+
+  // Native Android physical Back button and background transitions
+  useEffect(() => {
+    return subscribeAndroidBackButton(() => {
+      const state = backStateRef.current;
+      const actions = backActionsRef.current;
+      if (state.settingsModalOpen) {
+        actions.closeSettings();
+        return true;
+      }
+      if (state.selectedBook) {
+        actions.closeBookDetail();
+        return true;
+      }
+      if (state.view === 'reader') {
+        const ev = new CustomEvent('folio:android-back', { cancelable: true });
+        window.dispatchEvent(ev);
+        if (ev.defaultPrevented) return true;
+        window.dispatchEvent(new CustomEvent('folio:app-background'));
+        actions.closeReader();
+        return true;
+      }
+      if (state.view !== 'discover') {
+        actions.setView('discover');
+        return true;
+      }
+      return false;
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeAppBackground(() => {
+      window.dispatchEvent(new CustomEvent('folio:app-background'));
+    });
+  }, []);
 
   // Global keyboard shortcuts: Ctrl+K and Escape
   useEffect(() => {

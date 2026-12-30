@@ -50,7 +50,7 @@ function HealthBadge({ result, zh }: { result?: SourceHealthResult; zh: boolean 
     limited: {
       dot: 'bg-[var(--folio-warn)]',
       text: 'text-[var(--folio-warn)]',
-      label: zh ? '受限' : 'Limited',
+      label: zh ? '受限不可用' : 'Unavailable',
     },
     error: {
       dot: 'bg-[var(--folio-accent)]',

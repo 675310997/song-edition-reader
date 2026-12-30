@@ -117,7 +117,20 @@ const fsImpl = vi.hoisted(() => {
 const capMock = vi.hoisted(() => ({
   nativePlatform: true,
   isNativePlatform: vi.fn(),
+  convertFileSrc: vi.fn((uri: string) => 'https://localhost/_capacitor_content_/' + uri.slice('content://'.length)),
   get: vi.fn(),
+}));
+
+const appMock = vi.hoisted(() => ({
+  addListener: vi.fn(),
+  minimizeApp: vi.fn(async () => {}),
+  exitApp: vi.fn(async () => {}),
+}));
+
+vi.mock('@capawesome/capacitor-file-picker', () => ({ FilePicker: { pickFiles: vi.fn() } }));
+vi.mock('@capacitor/app', () => ({ App: appMock }));
+vi.mock('@capacitor-community/keep-awake', () => ({
+  KeepAwake: { keepAwake: vi.fn(async () => {}), allowSleep: vi.fn(async () => {}) },
 }));
 
 const prefStore = vi.hoisted(() => new Map<string, string>());
@@ -133,6 +146,7 @@ vi.mock('@capacitor/core', async (importOriginal) => {
     ...actual,
     Capacitor: {
       ...actual.Capacitor,
+      convertFileSrc: capMock.convertFileSrc,
       isNativePlatform: (...args: unknown[]) => {
         capMock.isNativePlatform(...args);
         return capMock.nativePlatform;
@@ -147,6 +161,7 @@ vi.mock('@capacitor/filesystem', async (importOriginal) => {
   return {
     ...actual,
     Filesystem: {
+      copy: vi.fn(async ({ to }: { to: string }) => ({ uri: 'mock://DATA/' + to })),
       readFile: vi.fn(fsImpl.readFile),
       writeFile: vi.fn(fsImpl.writeFile),
       mkdir: vi.fn(fsImpl.mkdir),
@@ -185,12 +200,21 @@ vi.mock('../src/main/providers/wikisource', async (importOriginal) => {
 });
 
 import { Browser } from '@capacitor/browser';
+import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Preferences } from '@capacitor/preferences';
+import { FilePicker } from '@capawesome/capacitor-file-picker';
+import { KeepAwake } from '@capacitor-community/keep-awake';
 import { setHttpTransport } from '../src/main/net/httpClient';
 import { DEFAULT_ENABLED_SOURCES } from '../src/shared/constants';
 import { createCapacitorAdapter } from '../src/mobile/capacitorAdapter';
-import { mobileBookKey } from '../src/mobile/capacitorCache';
+import { createCapacitorCache, mobileBookKey } from '../src/mobile/capacitorCache';
 import { createCapacitorHttpTransport } from '../src/mobile/capacitorHttp';
+import {
+  allowScreenSleep,
+  keepScreenAwake,
+  subscribeAndroidBackButton,
+  subscribeAppBackground,
+} from '../src/mobile/nativeLifecycle';
 
 const SETTINGS_KEY = 'folio:settings:v1';
 const LIBRARY_KEY = 'folio:library:v1';
@@ -393,6 +417,121 @@ describe('createCapacitorHttpTransport', () => {
   });
 });
 
+describe('nativeLifecycle', () => {
+  beforeEach(() => {
+    capMock.nativePlatform = true;
+    appMock.addListener.mockReset();
+    appMock.minimizeApp.mockClear();
+    appMock.exitApp.mockClear();
+    vi.mocked(KeepAwake.keepAwake).mockClear();
+    vi.mocked(KeepAwake.allowSleep).mockClear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('网页端不调用插件，取消订阅可以安全执行', async () => {
+    capMock.nativePlatform = false;
+    await keepScreenAwake();
+    await allowScreenSleep();
+    subscribeAndroidBackButton(() => false)();
+    subscribeAppBackground(vi.fn())();
+    expect(KeepAwake.keepAwake).not.toHaveBeenCalled();
+    expect(KeepAwake.allowSleep).not.toHaveBeenCalled();
+    expect(appMock.addListener).not.toHaveBeenCalled();
+  });
+
+  it('原生端能开启和释放屏幕常亮，插件报错也能继续阅读', async () => {
+    await keepScreenAwake();
+    await allowScreenSleep();
+    expect(KeepAwake.keepAwake).toHaveBeenCalledTimes(1);
+    expect(KeepAwake.allowSleep).toHaveBeenCalledTimes(1);
+    vi.mocked(KeepAwake.keepAwake).mockRejectedValueOnce(new Error('Unavailable'));
+    vi.mocked(KeepAwake.allowSleep).mockRejectedValueOnce(new Error('Unavailable'));
+    await expect(keepScreenAwake()).resolves.toBeUndefined();
+    await expect(allowScreenSleep()).resolves.toBeUndefined();
+  });
+
+  it('快速进出阅读页时，过期的常亮请求不会覆盖 allowSleep', async () => {
+    const awakePromise = keepScreenAwake();
+    const sleepPromise = allowScreenSleep();
+    await Promise.all([awakePromise, sleepPromise]);
+    expect(KeepAwake.keepAwake).not.toHaveBeenCalled();
+    expect(KeepAwake.allowSleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('返回键先交给页面处理，再按历史记录回退或最小化，最小化失败才退出', async () => {
+    const back = vi.fn();
+    vi.stubGlobal('window', { history: { back } });
+    const remove = vi.fn(async () => {});
+    appMock.addListener.mockResolvedValueOnce({ remove });
+    const handler = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const unsubscribe = subscribeAndroidBackButton(handler);
+    await Promise.resolve();
+    expect(appMock.addListener).toHaveBeenCalledWith('backButton', expect.any(Function));
+    const onBack = appMock.addListener.mock.calls[0][1];
+    onBack({ canGoBack: true });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(back).not.toHaveBeenCalled();
+    expect(appMock.minimizeApp).not.toHaveBeenCalled();
+    onBack({ canGoBack: true });
+    expect(back).toHaveBeenCalledTimes(1);
+    onBack({ canGoBack: false });
+    expect(appMock.minimizeApp).toHaveBeenCalledTimes(1);
+    expect(appMock.exitApp).not.toHaveBeenCalled();
+    appMock.minimizeApp.mockRejectedValueOnce(new Error('Unavailable'));
+    onBack({ canGoBack: false });
+    await Promise.resolve();
+    expect(appMock.exitApp).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('同一次切后台的两个事件只触发一次，稍后仍可再次触发', async () => {
+    vi.useFakeTimers();
+    const removeState = vi.fn(async () => {});
+    const removePause = vi.fn(async () => {});
+    appMock.addListener.mockResolvedValueOnce({ remove: removeState }).mockResolvedValueOnce({ remove: removePause });
+    const handler = vi.fn();
+    const unsubscribe = subscribeAppBackground(handler);
+    await Promise.resolve();
+    const events = Object.fromEntries(appMock.addListener.mock.calls);
+    events.appStateChange({ isActive: true });
+    expect(handler).not.toHaveBeenCalled();
+    events.appStateChange({ isActive: false });
+    vi.advanceTimersByTime(150);
+    events.pause();
+    expect(handler).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(300);
+    events.pause();
+    events.appStateChange({ isActive: false });
+    expect(handler).toHaveBeenCalledTimes(2);
+    unsubscribe();
+    expect(removeState).toHaveBeenCalledTimes(1);
+    expect(removePause).toHaveBeenCalledTimes(1);
+  });
+
+  it('注册完成前取消订阅，忽略迟到事件并移除全部三个监听器', async () => {
+    const removals = [vi.fn(async () => {}), vi.fn(async () => {}), vi.fn(async () => {})];
+    for (const remove of removals) appMock.addListener.mockResolvedValueOnce({ remove });
+    const handler = vi.fn();
+    const stopBack = subscribeAndroidBackButton(handler);
+    const stopBackground = subscribeAppBackground(handler);
+    stopBack();
+    stopBackground();
+    const events = Object.fromEntries(appMock.addListener.mock.calls);
+    events.backButton({ canGoBack: false });
+    events.appStateChange({ isActive: false });
+    events.pause();
+    expect(handler).not.toHaveBeenCalled();
+    expect(appMock.minimizeApp).not.toHaveBeenCalled();
+    await Promise.resolve();
+    for (const remove of removals) expect(remove).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('createCapacitorAdapter', () => {
   beforeEach(() => {
     fsImpl.reset();
@@ -400,6 +539,11 @@ describe('createCapacitorAdapter', () => {
     setHttpTransport(null);
     capMock.nativePlatform = true;
     capMock.isNativePlatform.mockClear();
+    capMock.convertFileSrc.mockClear();
+    vi.mocked(FilePicker.pickFiles).mockReset();
+    vi.mocked(Filesystem.copy).mockClear();
+    vi.mocked(Filesystem.writeFile).mockClear();
+    vi.mocked(Filesystem.mkdir).mockClear();
     capMock.get.mockReset();
     capMock.get.mockImplementation(async () => { throw new Error('Unexpected CapacitorHttp.get call in test'); });
     vi.mocked(Browser.open).mockClear();
@@ -697,7 +841,8 @@ describe('createCapacitorAdapter', () => {
     expect(loaded.chapters.length).toBeGreaterThan(0);
     expect(fsImpl.hasDir('folio-books/' + mobileBookKey(localBook.id))).toBe(true);
 
-    // Simulate WebView file chooser through DOM <input type="file">.
+    // 切换到网页端，验证原有的文件选择框仍可用。
+    capMock.nativePlatform = false;
     const changeListeners: Array<() => void> = [];
     const fakeInput = {
       type: '',
@@ -723,11 +868,133 @@ describe('createCapacitorAdapter', () => {
 
     const { importLocalBooks } = adapter; // destructured call must not depend on `this`
     const added = await importLocalBooks();
+    expect(FilePicker.pickFiles).not.toHaveBeenCalled();
     expect(added.length).toBe(1);
     expect(added[0].book.source).toBe('local');
     expect(added[0].book.title).toBe('Imported Book');
     expect((await adapter.libraryList()).length).toBe(1);
     expect(fsImpl.hasDir(`folio-books/${mobileBookKey(localBook.id)}`)).toBe(true);
+  });
+
+  it('原生选择大文件时只复制路径，不读取 Blob 或写入 Base64', async () => {
+    const blob = new Blob(['unused']);
+    const read = vi.spyOn(blob, 'arrayBuffer');
+    const path = 'content://books/42';
+    vi.mocked(FilePicker.pickFiles).mockResolvedValueOnce({ files: [
+      { name: '宋_本.EPUB', mimeType: 'application/octet-stream', path, size: 100_000_000, blob },
+      { name: 'Scan', mimeType: 'application/pdf', path: 'file:///books/scan', size: 80_000_000 },
+    ] });
+    const adapter = createCapacitorAdapter();
+    const added = await adapter.importLocalBooks();
+    expect(FilePicker.pickFiles).toHaveBeenCalledTimes(1);
+    expect(FilePicker.pickFiles).toHaveBeenCalledWith({
+      types: ['application/epub+zip', 'application/pdf', 'text/plain', 'text/markdown', 'application/octet-stream'],
+      readData: false,
+    });
+    expect(added).toHaveLength(2);
+    const slug = added[0].book.sourceId;
+    const localPath = `folio-local/${slug}/source.epub`;
+    expect(added[0].book).toMatchObject({
+      id: `local:${slug}`, source: 'local', title: '宋 本', language: 'zh', localPath,
+      formats: { epub: localPath }, copyright: { tier: 'local_user', readableInApp: true },
+    });
+    expect(Filesystem.mkdir).toHaveBeenCalledWith({
+      path: `folio-local/${slug}`, directory: Directory.Data, recursive: true,
+    });
+    expect(Filesystem.copy).toHaveBeenCalledTimes(2);
+    expect(Filesystem.copy).toHaveBeenNthCalledWith(1, { from: path, to: localPath, toDirectory: Directory.Data });
+    expect(Filesystem.copy).toHaveBeenNthCalledWith(2, {
+      from: 'file:///books/scan', to: `folio-local/${added[1].book.sourceId}/source.pdf`, toDirectory: Directory.Data,
+    });
+    expect(await adapter.libraryList()).toEqual([added[1], added[0]]);
+    expect(read).not.toHaveBeenCalled();
+    expect(capMock.convertFileSrc).not.toHaveBeenCalled();
+    expect(Filesystem.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('取消、关闭或未选择文件时返回空列表，其他选择器错误继续上报', async () => {
+    const adapter = createCapacitorAdapter();
+    const pick = vi.mocked(FilePicker.pickFiles);
+    for (const error of [new Error('Canceled'), { message: 'Picker dismissed' }, 'Aborted']) {
+      pick.mockRejectedValueOnce(error);
+      await expect(adapter.importLocalBooks()).resolves.toEqual([]);
+    }
+    pick.mockResolvedValueOnce({ files: [] });
+    await expect(adapter.importLocalBooks()).resolves.toEqual([]);
+    pick.mockRejectedValueOnce(new Error('Permission denied'));
+    await expect(adapter.importLocalBooks()).rejects.toThrow('Permission denied');
+    expect(Filesystem.copy).not.toHaveBeenCalled();
+    expect(await adapter.libraryList()).toEqual([]);
+  });
+
+  it('文件提供方拒绝复制后，转换 URI 并按原始字节保存', async () => {
+    const path = 'content://books/scan';
+    vi.mocked(FilePicker.pickFiles).mockResolvedValueOnce({ files: [
+      { name: 'scan.pdf', mimeType: 'application/pdf', size: PDF_BYTES.length, path },
+    ] });
+    vi.mocked(Filesystem.copy).mockRejectedValueOnce(new Error('Unsupported URI'));
+    const fetchFile = vi.fn(async () => new Response(PDF_BYTES));
+    vi.stubGlobal('fetch', fetchFile);
+    const adapter = createCapacitorAdapter();
+    const [entry] = await adapter.importLocalBooks();
+    expect(capMock.convertFileSrc).toHaveBeenCalledWith(path);
+    expect(fetchFile).toHaveBeenCalledWith('https://localhost/_capacitor_content_/books/scan');
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(expect.objectContaining({
+      directory: Directory.Data, path: entry.book.localPath, data: b64(PDF_BYTES),
+    }));
+    expect((await adapter.loadBook(entry.book)).format).toBe('pdf');
+    expect(await adapter.readPdfBytes(entry.book.id)).toEqual(PDF_BYTES);
+  });
+
+  it('文件提供方拒绝复制且文件超过 60 MB 时，备用路径拒绝读入内存', async () => {
+    vi.mocked(Filesystem.copy).mockRejectedValueOnce(new Error('Unsupported URI'));
+    const arrayBuffer = vi.fn(async () => new ArrayBuffer(1));
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(61 * 1024 * 1024) }),
+      arrayBuffer,
+    })));
+    const cache = createCapacitorCache();
+    await expect(cache.saveLocalImportFromUri('big', 'pdf', 'content://books/big.pdf')).rejects.toThrow(/60 MB/);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(Filesystem.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('清理本地路径并在扩展名无效时默认保存为 txt', async () => {
+    const cache = createCapacitorCache();
+    await expect(cache.saveLocalImportFromUri('../Ab_1-x', '!?', 'content://a')).resolves.toBe('folio-local/Ab_1-x/source.txt');
+    await expect(cache.saveLocalImportFromUri('abc', '.P/D/F', 'content://b')).resolves.toBe('folio-local/abc/source.pdf');
+  });
+
+  it('原生复制与备用读取都失败时，书架中不留下错误页面', async () => {
+    vi.mocked(FilePicker.pickFiles).mockResolvedValueOnce({ files: [
+      { name: 'book.txt', mimeType: 'text/plain', size: 10, path: 'content://books/denied' },
+    ] });
+    vi.mocked(Filesystem.copy).mockRejectedValueOnce(new Error('Unsupported URI'));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Forbidden', { status: 403 })));
+    const adapter = createCapacitorAdapter();
+    await expect(adapter.importLocalBooks()).rejects.toThrow('HTTP 403');
+    expect(Filesystem.writeFile).not.toHaveBeenCalled();
+    expect(await adapter.libraryList()).toEqual([]);
+  });
+
+  it('跳过不支持的后缀和缺少内容的文件，无路径时可从 Blob 导入', async () => {
+    vi.mocked(FilePicker.pickFiles).mockResolvedValueOnce({ files: [
+      { name: 'skip.exe', mimeType: 'text/plain', path: 'content://skip', size: 12 },
+      { name: 'unknown', mimeType: 'application/octet-stream', path: 'content://unknown', size: 1 },
+      { name: 'empty.txt', mimeType: 'text/plain', size: 1 },
+      { name: 'Notes', mimeType: 'text/markdown', blob: new Blob(['# Notes']), size: 7 },
+    ] });
+    const adapter = createCapacitorAdapter();
+    const added = await adapter.importLocalBooks();
+    expect(added).toHaveLength(1);
+    expect(added[0].book.localPath).toMatch(/\/source\.md$/);
+    expect(Filesystem.copy).not.toHaveBeenCalled();
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(expect.objectContaining({
+      path: added[0].book.localPath, data: b64('# Notes'), directory: Directory.Data,
+    }));
+    expect(await adapter.libraryList()).toEqual(added);
   });
 
   it('validates openExternal URLs via isAllowedExternalUrl before Browser.open', async () => {

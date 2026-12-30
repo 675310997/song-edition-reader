@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { DEFAULT_CACHE_SETTINGS } from '../shared/constants';
 import type { CacheSettings, CacheStats, LoadedBookContent } from '../shared/types';
@@ -359,11 +360,15 @@ export function createCapacitorCache() {
     return readBinaryFile(`${CACHE_ROOT}/${key}/book.pdf`, Directory.Cache);
   }
 
-  async function saveLocalImport(slug: string, ext: string, bytes: Uint8Array): Promise<string> {
+  function localImportPaths(slug: string, ext: string) {
     const safeSlug = slug.replace(/[^a-zA-Z0-9_-]/g, '');
     const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'txt';
-    const relPath = `${LOCAL_ROOT}/${safeSlug}/source.${safeExt}`;
-    await Filesystem.mkdir({ path: `${LOCAL_ROOT}/${safeSlug}`, directory: Directory.Data, recursive: true }).catch(() => {});
+    const dir = `${LOCAL_ROOT}/${safeSlug}`;
+    return { dir, relPath: `${dir}/source.${safeExt}` };
+  }
+
+  async function saveLocalImport(slug: string, ext: string, bytes: Uint8Array): Promise<string> {
+    const { relPath } = localImportPaths(slug, ext);
     await Filesystem.writeFile({
       path: relPath,
       directory: Directory.Data,
@@ -371,6 +376,34 @@ export function createCapacitorCache() {
       recursive: true,
     });
     return relPath;
+  }
+
+  async function saveLocalImportFromUri(slug: string, ext: string, sourceUri: string): Promise<string> {
+    const { dir, relPath } = localImportPaths(slug, ext);
+    // copy 没有 writeFile 的 recursive 选项，需要先建目录。
+    try {
+      await Filesystem.mkdir({ path: dir, directory: Directory.Data, recursive: true });
+    } catch (error) {
+      if ((error as { code?: string })?.code !== 'OS-PLUG-FILE-0010') throw error;
+    }
+    try {
+      await Filesystem.copy({ from: sourceUri, to: relPath, toDirectory: Directory.Data });
+      return relPath;
+    } catch {
+      // 部分 Android 文件提供方不支持直接复制 content://，回退时严格限制 60 MB 上限避免 WebView OOM。
+      const MAX_FALLBACK_IMPORT_BYTES = 60 * 1024 * 1024;
+      const response = await fetch(Capacitor.convertFileSrc(sourceUri));
+      if (!response.ok) throw new Error(`读取本地文件失败（HTTP ${response.status}）`);
+      const contentLength = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(contentLength) && contentLength > MAX_FALLBACK_IMPORT_BYTES) {
+        throw new Error('原生复制失败且文件超过 60 MB，无法安全导入');
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > MAX_FALLBACK_IMPORT_BYTES) {
+        throw new Error('原生复制失败且文件超过 60 MB，无法安全导入');
+      }
+      return saveLocalImport(slug, ext, bytes);
+    }
   }
 
   async function readLocalImport(relPath: string): Promise<Uint8Array> {
@@ -433,6 +466,7 @@ export function createCapacitorCache() {
     writeCachedBook,
     readPdfBytes,
     saveLocalImport,
+    saveLocalImportFromUri,
     readLocalImport,
     getStats,
     cleanup: (settings?: CacheSettings) => runEviction('cleanup', settings),
