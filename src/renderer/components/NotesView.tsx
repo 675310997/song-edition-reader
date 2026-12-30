@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   BookmarkCheck,
   Copy,
   Download,
-  ExternalLink,
   Search,
   Trash2,
   X,
@@ -23,7 +23,6 @@ export const NotesView: React.FC = () => {
   const {
     annotations,
     libraryMap,
-    catalog,
     settings,
     exportMarkdown,
     deleteAnnotation,
@@ -85,27 +84,7 @@ export const NotesView: React.FC = () => {
       void openBook(fromLib, note.chapterIndex);
       return;
     }
-    // 摘录可能来自轮换推荐中未收藏的书。
-    if (catalog) {
-      const featured = [catalog.spotlightBook, ...(catalog.spotlightBooks ?? [])].find(book => book.id === note.bookId);
-      if (featured) {
-        void openBook(featured, note.chapterIndex);
-        return;
-      }
-      for (const shelf of catalog.shelves) {
-        const found = shelf.books.find((b) => b.id === note.bookId);
-        if (found) {
-          void openBook(found, note.chapterIndex);
-          return;
-        }
-      }
-    }
-    addToast(
-      settings.locale === 'zh'
-        ? '请先在书架或搜索中打开该书'
-        : 'Open this book from your bookshelf or search to jump to the chapter',
-      'info',
-    );
+    addToast('该书籍已从书架移除，重新导入后即可跳转。', 'info');
   };
 
   const handleCopy = async (note: BookAnnotation) => {
@@ -119,7 +98,7 @@ export const NotesView: React.FC = () => {
   };
 
   return (
-    <div className="folio-page">
+    <div data-testid="notes-view" className="folio-page">
       <div className="max-w-6xl mx-auto flex flex-col gap-6 pb-10">
         {/* Header */}
         <header className="flex flex-wrap items-center md:items-end justify-between gap-3 md:gap-4">
@@ -322,7 +301,7 @@ export const NotesView: React.FC = () => {
                             onClick={() => handleJump(note)}
                             className="h-10 md:h-7 px-2.5 md:px-2 rounded text-[12px] inline-flex items-center gap-1 cursor-pointer transition-colors hover:bg-[var(--folio-elevated)] text-[var(--folio-accent)]"
                           >
-                            <ExternalLink size={12} />
+                            <BookOpen size={12} />
                             {settings.locale === 'zh' ? '跳转章节' : 'Open'}
                           </button>
                           <button

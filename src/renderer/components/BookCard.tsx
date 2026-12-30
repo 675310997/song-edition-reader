@@ -1,58 +1,114 @@
-import { Bookmark, BookmarkCheck, HardDriveDownload } from 'lucide-react';
-import { SOURCE_META } from '../../shared/constants';
-import { t } from '../../shared/i18n';
 import type { BookRecord, LibraryEntry } from '../../shared/types';
+import { getBookFormatLabel } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { BookCover } from './BookCover';
 
+function plainDescription(text?: string): string {
+  if (!text) return '';
+  return text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 export function BookCard({ book, libraryEntry, compact = false }: {
-  book: BookRecord; libraryEntry?: LibraryEntry; compact?: boolean;
+  book: BookRecord;
+  libraryEntry?: LibraryEntry;
+  compact?: boolean;
 }) {
-  const { settings: { locale }, libraryMap, openBookDetail, openBook, toggleShelf, openExternal } = useAppStore();
-  const saved = libraryMap.has(book.id);
-  const meta = SOURCE_META[book.source];
-  const name = locale === 'zh' ? meta.nameZh : meta.nameEn;
-  const shortName = book.source === 'gutenberg' ? (locale === 'zh' ? '古腾堡' : 'Gutenberg')
-    : name.length > 10 ? meta.shortCode : name;
-  const extra = (book.alternatives?.length ?? 1) - 1;
-  const label = t(locale, saved ? 'removeFromShelf' : 'saveToShelf');
-  const tag = book.copyright.tier === 'catalog_external' ? (locale === 'zh' ? '外链' : 'Catalog')
-    : book.source === 'arxiv' ? 'PDF' : null;
+  const { libraryMap, openBookDetail, openBook, settings } = useAppStore();
+  const { locale } = settings;
+  const entry = libraryEntry ?? libraryMap.get(book.id);
+  const percent = entry?.progress?.percent ?? 0;
+  const isFinished = Boolean(entry?.finished) || percent >= 98;
+  const progressLabel = isFinished
+    ? (locale === 'zh' ? '已读完' : 'Finished')
+    : percent >= 1
+      ? (locale === 'zh' ? `已读 ${Math.round(percent)}%` : `${Math.round(percent)}% read`)
+      : (locale === 'zh' ? '未读' : 'Unread');
+  const isCustomSource = book.source === 'opds' || book.source === 'custom_rule';
+  const customSourceName = book.source === 'opds'
+    ? settings.customOpdsFeeds?.find(f => f.id === book.opdsFeedId)?.name || book.copyright?.licenseName || 'OPDS'
+    : settings.customRuleSources?.find(r => r.id === book.customSourceId)?.name || book.copyright?.licenseName || (locale === 'zh' ? '规则' : 'Rule');
+  const formatLabel = getBookFormatLabel(book);
+  const desc = plainDescription(book.description) || book.authors.join(' · ') || (locale === 'zh' ? '佚名' : 'Unknown');
 
   return (
-    <article data-testid="book-card" className={`group min-w-0 ${compact ? 'w-[152px] shrink-0 snap-start' : ''}`}>
-      <div className="relative transition-transform duration-200 group-hover:-translate-y-1 group-focus-within:-translate-y-1">
-        <button className="block w-full" aria-label={book.title} onClick={() => openBookDetail(book)}>
+    <article
+      data-testid="book-card"
+      className={`group min-w-0 rounded-xl bg-[var(--folio-surface)] border border-[var(--folio-border)] p-2.5 md:p-3 transition-shadow duration-200 hover:shadow-[var(--folio-shadow-md)] shadow-[var(--folio-shadow-sm)] ${compact ? 'w-[152px] shrink-0 snap-start' : ''}`}
+    >
+      <div className="relative">
+        <button
+          type="button"
+          className="block w-full rounded-lg focus:outline-none cursor-pointer"
+          aria-label={book.title}
+          title={book.title}
+          onClick={() => void openBook(book)}
+        >
           <BookCover book={book} />
         </button>
-        <div className="absolute inset-x-0 bottom-0 flex items-center justify-between p-2 pt-8 bg-linear-to-t from-black/80 to-transparent text-white text-[13px] transition-opacity opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-          <button className="px-1 h-8 hover:underline underline-offset-4" onClick={() => book.copyright.readableInApp
-            ? void openBook(book) : void openExternal(book.copyright.attributionUrl)}>
-            {book.copyright.readableInApp ? t(locale, 'readVolume') : locale === 'zh' ? '前往官网' : 'Open link'}
+        <button
+          type="button"
+          data-testid="book-card-more"
+          aria-label="书籍详情与标签"
+          title={locale === 'zh' ? '书籍详情与标签' : 'Details & tags'}
+          onClick={(e) => {
+            e.stopPropagation();
+            openBookDetail(book);
+          }}
+          className="absolute top-1.5 right-1.5 z-10 size-7 rounded-full flex items-center justify-center cursor-pointer transition-colors backdrop-blur-[3px] hover:scale-105"
+          style={{
+            backgroundColor: 'rgba(24,20,16,0.42)',
+            color: '#FAF6EC',
+            fontSize: '16px',
+            lineHeight: 1,
+          }}
+        >
+          <span className="translate-y-[2px] tracking-[1px]">···</span>
+        </button>
+      </div>
+
+      <div className="pt-2.5 px-0.5 pb-0.5">
+        <h3 className="font-folio-serif text-[14px] md:text-[15px] font-semibold line-clamp-1 text-[var(--folio-ink)] leading-[1.4]">
+          <button
+            type="button"
+            className="text-left max-w-full truncate hover:text-[var(--folio-accent)] transition-colors cursor-pointer"
+            onClick={() => void openBook(book)}
+            title={book.title}
+          >
+            {book.title}
           </button>
-          <button className="p-2" aria-label={label} title={label} onClick={() => void toggleShelf(book)}>
-            {saved ? <BookmarkCheck size={16} /> : <Bookmark size={16} />}
-          </button>
+        </h3>
+        <p className="mt-1 text-[12px] leading-[1.45] text-[var(--folio-muted)] line-clamp-2 min-h-[2.9em] break-words">
+          {desc}
+        </p>
+        <div className="mt-2.5 flex items-center justify-between gap-1.5 min-w-0">
+          <span
+            className="inline-flex shrink-0 items-center h-5.5 px-2 rounded-full text-[10.5px] leading-none whitespace-nowrap tabular-nums"
+            style={{
+              backgroundColor: isFinished
+                ? 'var(--folio-accent-soft)'
+                : percent >= 1
+                  ? 'var(--folio-accent-soft)'
+                  : 'var(--folio-elevated)',
+              color: isFinished || percent >= 1 ? 'var(--folio-accent)' : 'var(--folio-muted)',
+            }}
+          >
+            {progressLabel}
+          </span>
+          {isCustomSource ? (
+            <span
+              data-testid="book-card-source"
+              title={customSourceName}
+              className="inline-flex items-center min-w-0 max-w-[108px] h-5.5 px-2 rounded-full text-[10px] leading-none tracking-wide bg-[var(--folio-elevated)] text-[var(--folio-muted)] border border-[var(--folio-border)]"
+            >
+              <span className="truncate">{customSourceName || (book.source === 'opds' ? 'OPDS' : (locale === 'zh' ? '规则' : 'Rule'))}</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center h-5.5 px-2 rounded-full text-[10px] leading-none tracking-wide bg-[var(--folio-elevated)] text-[var(--folio-muted)] border border-[var(--folio-border)] whitespace-nowrap shrink-0">
+              {formatLabel}
+            </span>
+          )}
         </div>
       </div>
-      <h3 className="font-folio-serif text-[15px] font-semibold leading-snug mt-3">
-        <button className="line-clamp-2 text-left hover:text-[var(--folio-accent)]" onClick={() => openBookDetail(book)}>{book.title}</button>
-      </h3>
-      <p className="mt-1 flex gap-2 items-center text-[13px] text-[var(--folio-muted)]">
-        <span className="truncate">{book.authors.join(', ') || (locale === 'zh' ? '佚名' : 'Anonymous')}</span>
-        {tag && <span className="text-[12px] shrink-0">{tag}</span>}
-      </p>
-      <p data-testid="book-card-sources" title={name} className="mt-1 flex items-center gap-1 text-[12px] text-[var(--folio-muted)]">
-        <span className="truncate">{shortName}</span>
-        {extra > 0 && <span className="shrink-0">· +{extra} {locale === 'zh' ? '来源' : extra === 1 ? 'source' : 'sources'}</span>}
-      </p>
-      {libraryEntry && (
-        <div className="mt-2 flex items-center gap-2 text-[12px] text-[var(--folio-muted)]">
-          <progress className="h-0.5 flex-1 min-w-0 w-0" max={100} value={libraryEntry.progress.percent} />
-          {libraryEntry.finished ? t(locale, 'filterFinished') : `${Math.round(libraryEntry.progress.percent)}%`}
-          {libraryEntry.cached && <span title={t(locale, 'offlineCached')}><HardDriveDownload size={13} /></span>}
-        </div>
-      )}
     </article>
   );
 }

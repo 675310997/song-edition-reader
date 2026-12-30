@@ -162,8 +162,16 @@ function cleanProseChunkInner(chunk: string, preserveBreaks: boolean): string {
   return out;
 }
 
+function stripInlineReferences(html: string): string {
+  if (!html.includes('[')) return html;
+  return html.replace(/<[^>]*>|([\p{L}\p{N}\p{P}])(?:\[\d{1,3}\])+/gu, (match, before) => before ?? match);
+}
+
 function stripProseNoise(raw: string): string {
   let s = raw;
+  // 只清除短数字脚注，保留年份、文字批注和链接地址中的方括号。
+  s = s.replace(/<sup\b[^>]*>\s*(?:<a\b[^>]*>\s*)?(?:\[\d{1,3}\]|\d{1,3})\s*(?:<\/a\s*>\s*)?<\/sup\s*>/gi, '');
+  s = s.replace(/<a\b[^>]*>\s*\[\d{1,3}\]\s*<\/a\s*>/gi, '');
   // [编辑] / [編輯] / [edit] including spans/brackets split across tags.
   s = s.replace(/[\[［]\s*(?:<[^>]+>\s*)*(?:编辑|編輯|edit)(?:\s*<[^>]+>)*\s*[\]］]/gi, '');
   // Footnote back-link anchors (<a>↑</a>) and nested <sup>/<span> wrappers containing only back arrows.
@@ -181,7 +189,7 @@ function stripProseNoise(raw: string): string {
   // MediaWiki behavior switches and leftover category links.
   s = s.replace(/__(?:NOTOC|TOC|FORCETOC|NOEDITSECTION|INDEX|NOINDEX|NEWSECTIONLINK|NONEWSECTIONLINK)__/gi, '');
   s = s.replace(/\[\[(?:Category|分类|分類):[^\]]*\]\]/gi, '');
-  return s;
+  return stripInlineReferences(s);
 }
 
 function protectedBlockRanges(html: string): Array<{ start: number; end: number }> {
@@ -332,7 +340,8 @@ export function cleanBookProseHtml(html: string): string {
     out.push(tagToken);
   }
   flushPending();
-  s = out.join('');
+  // 合并断行后，原本位于下一行的脚注也可能紧贴正文。
+  s = stripInlineReferences(out.join(''));
 
   // Final tidy: 3+ <br> -> 2 <br>, drop stray <br> hugging block boundaries and trailing empty paragraphs.
   s = s.replace(/(?:\s*<br\s*\/?>){3,}\s*/gi, '<br><br>');

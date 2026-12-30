@@ -1,331 +1,273 @@
 import React, { useEffect, useState } from 'react';
-import {
-  BookOpen,
-  Bookmark,
-  BookmarkCheck,
-  ExternalLink,
-  Globe,
-  ShieldCheck,
-  X,
-  Calendar,
-  Download,
-  FileText,
-} from 'lucide-react';
-import { SOURCE_META } from '../../shared/constants';
-import { t } from '../../shared/i18n';
-import {
-  formatLanguageName,
-  formatYear,
-  getLicenseLabel,
-} from '../lib/api';
+import { BookOpen, Clock, FileText, Plus, Trash2, X } from 'lucide-react';
+import { getBookFormatLabel } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 import { BookCover } from './BookCover';
 
+const PRESET_TAGS = ['文学经典', '历史', '哲学', '技术', '随笔', '小说', '诗词'];
+
 export const BookDetailModal: React.FC = () => {
   const {
-    selectedBook: result,
+    selectedBook: selected,
     closeBookDetail,
     settings,
     libraryMap,
     openBook,
     toggleShelf,
-    openExternal,
+    removeFromShelf,
+    updateBookMeta,
   } = useAppStore();
+  const { locale } = settings;
 
-  const [variantId, setVariantId] = useState<string | null>(null);
-  useEffect(() => { setVariantId(null); }, [result?.id]);
+  const [tagDraft, setTagDraft] = useState('');
+  useEffect(() => { setTagDraft(''); }, [selected?.id]);
 
   useEffect(() => {
-    if (!result) return;
+    if (!selected) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         closeBookDetail();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [result, closeBookDetail]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [selected, closeBookDetail]);
 
-  if (!result) return null;
+  if (!selected) return null;
 
-  const zh = settings.locale === 'zh';
-  const alternatives = result.alternatives ?? [];
-  const variant = alternatives.find(item => item.id === variantId);
-  const selectedBook = variant ? { ...variant.book, alternatives } : result;
-  const isSaved = libraryMap.has(selectedBook.id);
-  const sourceMeta = SOURCE_META[selectedBook.source];
-  const licenseLabel = getLicenseLabel(selectedBook.copyright.tier, settings.locale);
-  const yearLabel = formatYear(selectedBook.publishYear, settings.locale);
-  const langLabel = formatLanguageName(selectedBook.language, settings.locale);
-  const formatKeys = Object.keys(selectedBook.formats).filter(
-    (k) => Boolean(selectedBook.formats[k as keyof typeof selectedBook.formats]),
-  );
+  const zh = locale === 'zh';
+  const liveBook = libraryMap.get(selected.id)?.book ?? selected;
+  const entry = libraryMap.get(liveBook.id);
+  const percent = entry?.progress?.percent ?? 0;
+  const isFinished = Boolean(entry?.finished) || percent >= 98;
+  const minutes = Math.round(entry?.minutesRead ?? 0);
+  const tags = liveBook.subjects ?? [];
+  const formatLabel = getBookFormatLabel(liveBook);
+  const hasProgress = percent > 0 || Boolean(entry?.lastOpenedAt) || minutes > 0;
+  const isCustomSource = liveBook.source === 'opds' || liveBook.source === 'custom_rule';
+  const customSourceName = liveBook.source === 'opds'
+    ? settings.customOpdsFeeds?.find(f => f.id === liveBook.opdsFeedId)?.name || liveBook.copyright?.licenseName || 'OPDS'
+    : settings.customRuleSources?.find(r => r.id === liveBook.customSourceId)?.name || liveBook.copyright?.licenseName || (zh ? '规则' : 'Rule');
+
+  const cleanDescription = (liveBook.description ?? '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const addTag = (raw: string) => {
+    const tag = raw.trim().slice(0, 24);
+    if (!tag) return;
+    const next = tags.includes(tag) ? tags : [...tags, tag];
+    setTagDraft('');
+    void updateBookMeta(liveBook.id, { subjects: next });
+  };
+
+  const removeTag = (tag: string) => {
+    void updateBookMeta(liveBook.id, { subjects: tags.filter(t => t !== tag) });
+  };
 
   return (
     <div
       data-testid="book-detail-modal"
-      className="fixed inset-0 z-50 flex items-end md:items-center justify-center p-0 md:p-6"
-      style={{
-        backgroundColor: 'var(--folio-backdrop)',
-        backdropFilter: 'blur(4px)',
-      }}
+      className="fixed inset-0 z-[60] flex items-end md:items-center justify-center p-0 md:p-6"
+      style={{ backgroundColor: 'var(--folio-backdrop)', backdropFilter: 'blur(4px)' }}
       onClick={closeBookDetail}
       role="dialog"
       aria-modal="true"
-      aria-label={selectedBook.title}
+      aria-label={liveBook.title}
     >
       <div
-        className="relative w-full max-w-3xl max-h-[92dvh] md:max-h-[88vh] overflow-y-auto overscroll-contain rounded-t-xl md:rounded-sm animate-folio-modal-in pb-[env(safe-area-inset-bottom)] md:pb-0"
-        style={{
-          backgroundColor: 'var(--folio-surface)',
-          border: '1px solid var(--folio-border)',
-          boxShadow: 'var(--folio-shadow-lg)',
-        }}
-        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-xl max-h-[88dvh] overflow-y-auto overflow-x-hidden overscroll-contain rounded-t-2xl md:rounded-xl animate-folio-modal-in bg-[var(--folio-surface)] text-[var(--folio-ink)] shadow-[var(--folio-shadow-lg)] border border-[var(--folio-border)] pb-[env(safe-area-inset-bottom)]"
+        onClick={e => e.stopPropagation()}
       >
         <div aria-hidden className="md:hidden mx-auto mt-2.5 h-1 w-9 rounded-full bg-[var(--folio-border-strong)]" />
-        {/* Close button */}
         <button
           type="button"
+          data-testid="book-detail-close"
           onClick={closeBookDetail}
-          aria-label={t(settings.locale, 'close')}
-          className="sticky md:absolute top-3 md:top-4 right-3 md:right-4 z-10 ml-auto mr-3 md:ml-0 md:mr-0 -mb-11 md:mb-0 w-11 h-11 md:w-8 md:h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--folio-hover)] shrink-0"
-          style={{
-            backgroundColor: 'var(--folio-elevated)',
-            color: 'var(--folio-muted)',
-          }}
+          aria-label={zh ? '关闭' : 'Close'}
+          className="absolute top-3 right-3 z-10 size-9 rounded-full flex items-center justify-center cursor-pointer bg-[var(--folio-elevated)] text-[var(--folio-muted)] hover:text-[var(--folio-ink)]"
         >
           <X size={16} />
         </button>
 
-        {alternatives.length > 1 && (
-          <section data-testid="detail-source-switcher" aria-label={zh ? '切换书源' : 'Choose edition'}
-            className="px-4 py-4 md:px-7 md:py-5 border-b border-[var(--folio-border)]">
-            <h3 className="pr-12 mb-3 font-folio-serif text-[15px] text-[var(--folio-secondary)]">
-              {zh ? '切换书源' : 'Choose edition'} · {alternatives.length}
-            </h3>
-            <div className="grid gap-2 sm:grid-cols-2 max-h-[28dvh] overflow-y-auto overscroll-contain">
-              {alternatives.map(item => {
-                const meta = SOURCE_META[item.source];
-                const formats = Object.keys(item.formats).filter(key => item.formats[key as keyof typeof item.formats]);
-                const feed = item.opdsFeedId && settings.customOpdsFeeds?.find(f => f.id === item.opdsFeedId);
-                const mode = !item.readableInApp ? (zh ? '官网阅览' : 'Official site')
-                  : item.source === 'standard_ebooks' ? (zh ? '应用内精排' : 'Typeset in app')
-                    : (zh ? '应用内直读' : 'Read in app');
-                return (
-                  <button type="button" key={item.id} aria-pressed={item.id === selectedBook.id}
-                    onClick={() => setVariantId(item.id)}
-                    className="min-w-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border border-[var(--folio-border)] px-3 py-2 text-left hover:bg-[var(--folio-hover)] aria-pressed:border-[var(--folio-accent)] aria-pressed:bg-[var(--folio-accent-soft)]">
-                    <span className="truncate font-folio-serif text-[14px]">{feed ? feed.name : zh ? meta.nameZh : meta.nameEn}</span>
-                    <span className="text-[12px] text-[var(--folio-muted)]">
-                      {mode}{formats.length > 0 && ' · ' + formats.join(' / ').toUpperCase()}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* Header dossier */}
-        <div
-          className="p-4 pb-5 pt-5 md:p-7 md:pb-6 flex flex-row items-start gap-4 md:gap-7 bg-[var(--folio-bg)]"
-          style={{ borderBottom: '1px solid var(--folio-border)' }}
-        >
-          <div className="shrink-0 flex justify-center md:justify-start">
-            <BookCover book={selectedBook} size="lg" className="max-md:!w-[92px]" />
+        {/* Header */}
+        <div className="p-4 pt-5 md:p-6 flex items-start gap-4 md:gap-5 bg-[var(--folio-bg)] border-b border-[var(--folio-border)]">
+          <div className="w-[88px] md:w-[116px] shrink-0">
+            <BookCover book={liveBook} />
           </div>
-
-          <div className="flex-1 min-w-0 flex flex-col">
-            <p className="mb-1.5 md:mb-3 pr-14 md:pr-10 text-[12px] md:text-[13px] text-[var(--folio-secondary)] break-words">
-              {licenseLabel} · {settings.locale === 'zh' ? sourceMeta.nameZh : sourceMeta.nameEn}
-            </p>
-            <h2 className="font-display font-semibold text-[22px] md:text-[40px] break-words leading-[1.26] md:leading-[1.28] text-[var(--folio-ink)] pr-1 md:pr-8 line-clamp-3 md:line-clamp-none">
-              {selectedBook.title}
+          <div className="flex-1 min-w-0 pr-8">
+            <div className="flex flex-wrap items-center gap-1.5 mb-2 text-[11px] text-[var(--folio-muted)] min-w-0">
+              {isCustomSource ? (
+                <span data-testid="book-detail-source" className="max-w-full truncate px-2 py-0.5 rounded-full bg-[var(--folio-accent-soft)] text-[var(--folio-accent)] border border-[var(--folio-accent)]/20">
+                  {customSourceName}
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-[var(--folio-elevated)] border border-[var(--folio-border)]">{formatLabel}</span>
+              )}
+              {liveBook.language && liveBook.language !== 'und' && (
+                <span className="px-1.5 uppercase tracking-wider text-[10px]">{liveBook.language.slice(0, 2)}</span>
+              )}
+            </div>
+            <h2 className="font-folio-serif font-semibold text-[18px] md:text-[24px] leading-[1.32] break-words text-[var(--folio-ink)]">
+              {liveBook.title}
             </h2>
+            <p className="text-[12px] md:text-[13px] text-[var(--folio-muted)] mt-1.5 break-words">
+              {liveBook.authors.length > 0 ? liveBook.authors.join(' · ') : (zh ? '佚名 / 未标注作者' : 'Unknown Author')}
+            </p>
 
-            {selectedBook.subtitle && (
-              <p className="font-folio-serif text-[13px] md:text-[15px] text-[var(--folio-muted)] mt-1 break-words">
-                {selectedBook.subtitle}
-              </p>
+            {(!isCustomSource || entry) && (
+              <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--folio-muted)] tabular-nums">
+                <span>{zh ? `进度 ${isFinished ? '100%' : `${Math.round(percent)}%`}` : `Progress ${Math.round(percent)}%`}</span>
+                <span className="inline-flex items-center gap-1">
+                  <Clock size={12} />
+                  {minutes > 0 ? (zh ? `已读 ${minutes} 分钟` : `${minutes} min read`) : (zh ? '未开始' : 'Not started')}
+                </span>
+              </div>
             )}
 
-            <p className="text-[12px] md:text-[13px] text-[var(--folio-ink-soft)] mt-2 md:mt-2.5 font-medium break-words">
-              {selectedBook.authors.length > 0
-                ? selectedBook.authors.join(' · ')
-                : settings.locale === 'zh'
-                  ? '佚名 / 未标注'
-                  : 'Unknown Author'}
-            </p>
-
-            {selectedBook.openingQuote && <blockquote className="font-folio-kai text-[15px] md:text-[18px] text-[var(--folio-secondary)] mt-3 md:mt-4 line-clamp-3 md:line-clamp-none break-words">{selectedBook.openingQuote}</blockquote>}
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 md:gap-x-4 md:gap-y-1.5 mt-3 md:mt-4 text-[12px] text-[var(--folio-muted)]">
-              <span className="inline-flex items-center gap-1">
-                <Globe size={13} />
-                {langLabel}
-              </span>
-              {yearLabel && (
-                <span className="inline-flex items-center gap-1 tabular-nums">
-                  <Calendar size={13} />
-                  {yearLabel}
-                </span>
-              )}
-              {selectedBook.pageCount && selectedBook.pageCount > 0 && (
-                <span className="inline-flex items-center gap-1 tabular-nums">
-                  <FileText size={13} />
-                  {selectedBook.pageCount} {settings.locale === 'zh' ? '页' : 'pages'}
-                </span>
-              )}
-              {selectedBook.downloads && selectedBook.downloads > 0 && (
-                <span className="inline-flex items-center gap-1 tabular-nums">
-                  <Download size={13} />
-                  {selectedBook.downloads.toLocaleString()}
-                </span>
-              )}
-              {formatKeys.length > 0 && (
-                <span className="uppercase text-[12px] font-semibold tracking-wider text-[var(--folio-faint)]">
-                  {formatKeys.join(' / ')}
-                </span>
-              )}
-            </div>
-
-            {/* Action buttons */}
-            <div className="flex flex-wrap items-center gap-2 md:gap-2.5 mt-4 md:mt-6 pt-1">
-              {selectedBook.copyright.readableInApp ? (
-                <button
-                  type="button"
-                  onClick={() => void openBook(selectedBook)}
-                  className="h-11 md:h-10 px-4 md:px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--folio-accent)',
-                    color: 'var(--folio-accent-ink)',
-                    boxShadow: 'var(--folio-shadow-sm)',
-                  }}
-                >
-                  <BookOpen size={15} />
-                  {t(settings.locale, 'readVolume')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void openExternal(selectedBook.copyright.attributionUrl)}
-                  className="h-11 md:h-10 px-4 md:px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--folio-accent)',
-                    color: 'var(--folio-accent-ink)',
-                    boxShadow: 'var(--folio-shadow-sm)',
-                  }}
-                >
-                  <ExternalLink size={15} />
-                  {t(settings.locale, 'openOfficial')}
-                </button>
-              )}
-
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void toggleShelf(selectedBook)}
-                className="h-11 md:h-10 px-3.5 md:px-4 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--folio-hover)]"
-                style={{
-                  backgroundColor: isSaved ? 'var(--folio-accent-soft)' : 'var(--folio-elevated)',
-                  color: isSaved ? 'var(--folio-accent)' : 'var(--folio-ink)',
-                  border: `1px solid ${isSaved ? 'color-mix(in srgb, var(--folio-accent) 32%, transparent)' : 'var(--folio-border)'}`,
-                }}
+                data-testid="book-detail-read-btn"
+                onClick={() => void openBook(liveBook)}
+                className="h-10 px-5 rounded-full inline-flex items-center justify-center gap-2 text-[13px] font-medium bg-[#B5322A] text-[#FAF7F0] hover:bg-[#98271F] shadow-[var(--folio-shadow-sm)] cursor-pointer transition-colors"
               >
-                {isSaved ? <BookmarkCheck size={15} /> : <Bookmark size={15} />}
-                {isSaved
-                  ? t(settings.locale, 'savedOnShelf')
-                  : t(settings.locale, 'saveToShelf')}
+                <BookOpen size={15} />
+                {zh ? (hasProgress ? '继续阅读' : '开始阅读') : (hasProgress ? 'Continue' : 'Start reading')}
               </button>
+              {isCustomSource && (
+                <button
+                  type="button"
+                  data-testid="book-detail-shelf-btn"
+                  onClick={() => { if (entry) void removeFromShelf(liveBook.id); else void toggleShelf(liveBook); }}
+                  className={`h-10 px-4 rounded-full inline-flex items-center justify-center gap-1.5 text-[13px] border cursor-pointer transition-colors ${
+                    entry
+                      ? 'border-[var(--folio-border-strong)] text-[var(--folio-ink-soft)] hover:text-[var(--folio-danger)] hover:border-[var(--folio-danger)]'
+                      : 'border-[var(--folio-accent)]/40 bg-[var(--folio-surface)] text-[var(--folio-accent)] hover:bg-[var(--folio-accent-soft)]'
+                  }`}
+                >
+                  {entry
+                    ? <><Trash2 size={13} />{zh ? '从书架移除' : 'Remove from shelf'}</>
+                    : <><Plus size={14} />{zh ? '加入书架' : 'Add to shelf'}</>}
+                </button>
+              )}
             </div>
           </div>
         </div>
 
         {/* Body */}
-        <div className="p-4 pt-5 md:p-7 md:pt-5 flex flex-col gap-4 md:gap-5">
+        <div className="p-4 md:p-6 space-y-5">
+          {/* Tag Editor — only for books saved on the shelf */}
+          {(!isCustomSource || Boolean(entry)) && (
+          <section data-testid="book-tag-editor" className="min-w-0">
+            <h3 className="text-[13px] font-semibold text-[var(--folio-ink)] mb-2.5 font-folio-serif">
+              {zh ? '书籍标签' : 'Tags'}
+            </h3>
+
+            <div className="flex flex-wrap gap-1.5 min-h-8">
+              {tags.length === 0 && (
+                <span className="text-[12px] text-[var(--folio-muted)] py-1">{zh ? '暂未添加标签' : 'No tags yet'}</span>
+              )}
+              {tags.map(tag => (
+                <span
+                  key={tag}
+                  className="max-w-full inline-flex items-center gap-1 pl-2.5 pr-1 h-7 rounded-full text-[12px] bg-[var(--folio-accent-soft)] text-[var(--folio-accent)] border border-[var(--folio-accent)]/20"
+                >
+                  <span className="truncate max-w-[180px]">{tag}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除标签 ${tag}`}
+                    title={`移除 ${tag}`}
+                    onClick={() => removeTag(tag)}
+                    className="size-5 rounded-full inline-flex items-center justify-center hover:bg-[var(--folio-accent)]/15 cursor-pointer shrink-0"
+                  >
+                    <X size={11} strokeWidth={2.2} />
+                  </button>
+                </span>
+              ))}
+            </div>
+
+            {/* Quick preset tags */}
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {PRESET_TAGS.map(preset => {
+                const active = tags.includes(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => { if (!active) addTag(preset); }}
+                    className={`h-7 px-2.5 rounded-full text-[11px] cursor-pointer border transition-colors ${
+                      active
+                        ? 'border-[var(--folio-accent)]/45 text-[var(--folio-accent)] bg-[var(--folio-accent-soft)]'
+                        : 'border-[var(--folio-border)] bg-[var(--folio-bg)] text-[var(--folio-muted)] hover:border-[var(--folio-border-strong)] hover:text-[var(--folio-ink)]'
+                    }`}
+                  >
+                    {active ? preset : `+ ${preset}`}
+                  </button>
+                );
+              })}
+            </div>
+
+            <form
+              className="mt-3 flex items-center gap-2"
+              onSubmit={e => {
+                e.preventDefault();
+                addTag(tagDraft);
+              }}
+            >
+              <input
+                type="text"
+                data-testid="book-tag-input"
+                value={tagDraft}
+                maxLength={24}
+                onChange={e => setTagDraft(e.target.value)}
+                placeholder={zh ? '输入自定义标签…' : 'Add a custom tag…'}
+                aria-label={zh ? '自定义标签' : 'Custom tag'}
+                className="flex-1 min-w-0 h-9 rounded-full bg-[var(--folio-bg)] border border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] outline-none px-3.5 text-[12px] max-md:text-[16px] text-[var(--folio-ink)] placeholder:text-[var(--folio-muted)]"
+              />
+              <button
+                type="submit"
+                data-testid="book-tag-add-btn"
+                disabled={!tagDraft.trim()}
+                className="shrink-0 h-9 px-4 rounded-full text-[12px] font-medium border border-[var(--folio-border-strong)] text-[var(--folio-accent)] hover:bg-[var(--folio-accent-soft)] disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
+              >
+                <Plus size={13} />{zh ? '添加' : 'Add'}
+              </button>
+            </form>
+          </section>
+          )}
+
           {/* Synopsis */}
-          {selectedBook.description && (
+          {cleanDescription && (
             <section>
-              <h3 className="text-[12px] font-semibold text-[var(--folio-muted)] mb-2">
-                {settings.locale === 'zh' ? '内容提要' : 'Synopsis'}
+              <h3 className="text-[12px] font-semibold text-[var(--folio-muted)] mb-2 flex items-center gap-1.5">
+                <FileText size={12} />{zh ? '内容提要' : 'Synopsis'}
               </h3>
-              <p className="font-folio-serif text-[14px] md:text-[15px] leading-[1.8] text-[var(--folio-ink-soft)] whitespace-pre-line break-words">
-                {selectedBook.description}
+              <p className="font-folio-serif text-[14px] leading-[1.8] text-[var(--folio-ink-soft)] whitespace-pre-line break-words">
+                {cleanDescription}
               </p>
             </section>
           )}
 
-          {/* Subjects */}
-          {selectedBook.subjects && selectedBook.subjects.length > 0 && (
-            <section>
-              <h3 className="text-[12px] font-semibold text-[var(--folio-muted)] mb-2">
-                {settings.locale === 'zh' ? '主题分类' : 'Subjects'}
-              </h3>
-              <div className="flex flex-wrap gap-1.5">
-                {selectedBook.subjects.slice(0, 10).map((subject) => (
-                  <span
-                    key={subject}
-                    className="max-w-full break-words px-2.5 py-1 rounded-full text-[12px]"
-                    style={{
-                      backgroundColor: 'var(--folio-elevated)',
-                      color: 'var(--folio-ink-soft)',
-                      border: '1px solid var(--folio-border)',
-                    }}
-                  >
-                    {subject}
-                  </span>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* Copyright & Provenance */}
-          <section
-            className="rounded-sm p-4"
-            style={{
-              backgroundColor: 'var(--folio-elevated)',
-              border: '1px solid var(--folio-border)',
-            }}
-          >
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <ShieldCheck
-                  size={17}
-                  className="shrink-0 mt-0.5"
-                  style={{ color: 'var(--folio-secondary)' }}
-                />
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-[13px] font-semibold text-[var(--folio-ink)]">
-                      {t(settings.locale, 'copyrightTitle')}
-                    </h3>
-                    <span className="text-[12px] text-[var(--folio-muted)]">
-                      · {selectedBook.copyright.licenseName}
-                    </span>
-                  </div>
-                  <p className="text-[12px] leading-[1.65] text-[var(--folio-ink-soft)] mt-1">
-                    {selectedBook.copyright.notice}
-                  </p>
-                </div>
-              </div>
+          {/* Remove from shelf */}
+          {entry && !isCustomSource && (
+            <div className="pt-2 border-t border-[var(--folio-border)] flex justify-end">
+              <button
+                type="button"
+                data-testid="book-remove-btn"
+                onClick={() => {
+                  closeBookDetail();
+                  void removeFromShelf(liveBook.id);
+                }}
+                className="h-9 px-3 rounded-full text-[12px] text-[var(--folio-muted)] hover:text-[var(--folio-danger)] hover:bg-[var(--folio-danger-soft)] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 size={13} />{zh ? '从书架移除' : 'Remove from shelf'}
+              </button>
             </div>
-
-            {selectedBook.copyright.attributionUrl && (
-              <div className="mt-3 pt-3 flex items-center justify-between gap-2" style={{ borderTop: '1px solid var(--folio-border)' }}>
-                <span className="text-[12px] text-[var(--folio-faint)] truncate min-w-0">
-                  {selectedBook.copyright.attributionUrl}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void openExternal(selectedBook.copyright.attributionUrl)}
-                  className="inline-flex items-center gap-1 text-[12px] font-medium shrink-0 cursor-pointer hover:underline max-md:py-2"
-                  style={{ color: 'var(--folio-accent)' }}
-                >
-                  {settings.locale === 'zh' ? '查看原始出处' : 'View Source'}
-                  <ExternalLink size={12} />
-                </button>
-              </div>
-            )}
-          </section>
+          )}
         </div>
       </div>
     </div>

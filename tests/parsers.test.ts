@@ -17,6 +17,52 @@ import {
   cleanBookProseHtml,
 } from '../src/main/content/htmlTextParser';
 import { importLocalBookFile } from '../src/main/content/localImporter';
+import { loadBookContent } from '../src/main/content/bookLoader';
+import { getBundledBookContent, getBundledSampleBooks, isBundledPath } from '../src/shared/bundledBooks';
+
+describe('离线示例书', () => {
+  it('三本书都可用书号和路径读取，章节纯文本、字数与正文一致', async () => {
+    const books = getBundledSampleBooks();
+    expect(books.map(book => book.localPath)).toEqual(['bundled://hongloumeng', 'bundled://songci', 'bundled://walden']);
+    for (const [i, book] of books.entries()) {
+      expect(book.source).toBe('local');
+      expect(isBundledPath(book.localPath)).toBe(true);
+      expect(book.copyright).toMatchObject({ tier: 'local_user', readableInApp: true, label: '内置典藏' });
+      const content = getBundledBookContent(book.id)!;
+      expect(content).toMatchObject({ bookId: book.id, fromCache: true, startChapterIndex: 0, format: 'chapters' });
+      expect(content.chapters).toHaveLength([3, 4, 3][i]);
+      expect(content.chapters).toEqual(getBundledBookContent(book.localPath!)!.chapters);
+      expect(content.totalWords).toBe(content.chapters.reduce((n, chapter) => n + chapter.wordCount, 0));
+      for (const [index, chapter] of content.chapters.entries()) {
+        expect(chapter.index).toBe(index);
+        expect(chapter.html).toMatch(/^(?:<p>[^<]+<\/p>)+$/);
+        expect(chapter.html).not.toMatch(/\[\d{1,3}\]/);
+        expect(chapter.plainText).toBe(htmlToPlainText(chapter.html));
+        expect(chapter.wordCount).toBe(countWords(chapter.plainText));
+        expect(chapter.wordCount).toBeGreaterThan(250);
+      }
+      const loaded = await loadBookContent(book, '不可读取\0');
+      expect(loaded.chapters).toEqual(content.chapters);
+      expect(loaded.fromCache).toBe(true);
+    }
+    const songci = getBundledBookContent('bundled://songci')!;
+    expect(songci.chapters.map(c => c.title.split(' · ')[0])).toEqual(['第一卷', '第一卷', '第二卷', '第二卷']);
+    expect(songci.chapters[0].plainText).toContain('明月几时有');
+    expect(getBundledBookContent('bundled://missing')).toBeNull();
+    await expect(loadBookContent({ ...books[0], localPath: 'bundled://missing' }, '')).rejects.toThrow('未找到内置示例书内容');
+  });
+
+  it('修改返回的书目和章节不影响下次读取', () => {
+    const [book] = getBundledSampleBooks();
+    book.authors.length = 0;
+    book.copyright.label = '';
+    const content = getBundledBookContent(book.id)!;
+    content.authors.push('其他作者');
+    content.chapters[0].title = '';
+    expect(getBundledSampleBooks()[0]).toMatchObject({ authors: ['曹雪芹'], copyright: { label: '内置典藏' } });
+    expect(getBundledBookContent(book.id)!.chapters[0].title).toBe('第一回 甄士隐梦幻识通灵');
+  });
+});
 
 const PNG_1PX = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -496,6 +542,17 @@ describe('cleanBookProseHtml', () => {
     expect(bqBr).toBe('<blockquote>诗行甲<br><br>诗行乙</blockquote>');
   });
 
+  it('清除短数字脚注，保留文字注解、年份、独立数字和预格式化文本，重复清理结果相同', () => {
+    const raw = '<p>句末。[1]word.[2]词牌[12][999]<sup>[2]</sup><sup><a href="#n">[3]</a></sup>' +
+      '<sup class="reference"><a href="#n">1</a></sup><a>[12]</a>原文[注][案]于[1854]年[2024]。</p>' +
+      '<p>[1] 选择项 <a href="https://example.org/o[1]">原文</a><sup>[1234]</sup></p><pre>code[1]</pre>';
+    const cleaned = cleanBookProseHtml(raw);
+    expect(cleaned).toBe('<p>句末。word.词牌原文[注][案]于[1854]年[2024]。</p>' +
+      '<p>[1] 选择项 <a href="https://example.org/o[1]">原文</a><sup>[1234]</sup></p><pre>code[1]</pre>');
+    expect(cleanBookProseHtml(cleaned)).toBe(cleaned);
+    expect(cleanBookProseHtml('<p>断行的中文\n[12]下一句。</p>')).toBe('<p>断行的中文下一句。</p>');
+  });
+
   it('strips [编辑]/[edit] markers and standalone back-link anchors plus MediaWiki crumbs', () => {
     const input = [
       '<h2>论语</h2><span>[</span>编辑<span>]</span>',
@@ -582,6 +639,15 @@ describe('importLocalBookFile', () => {
     expect(path.resolve(record.localPath!).startsWith(path.resolve(booksDir))).toBe(true);
     expect(existsSync(record.localPath!)).toBe(true);
     expect(readFileSync(record.localPath!, 'utf8')).toBe('Chapter 1\nHello from a text book.');
+  });
+
+  it('打开缓存中的本地书时使用最新书名和作者', async () => {
+    const src = path.join(tempDir, 'original.txt');
+    writeFileSync(src, '第一章 开篇\n\n这是一本本地书。', 'utf8');
+    const record = await importLocalBookFile(src, booksDir);
+    const first = await loadBookContent(record, booksDir);
+    const updated = await loadBookContent({ ...record, title: '新书名', authors: ['新作者'] }, booksDir);
+    expect(updated).toMatchObject({ fromCache: true, title: '新书名', authors: ['新作者'], chapters: first.chapters });
   });
 
   it('imports a .md file with md format', async () => {

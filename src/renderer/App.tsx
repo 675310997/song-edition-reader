@@ -6,9 +6,7 @@ import { subscribeAndroidBackButton, subscribeAppBackground } from './lib/native
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { TitleBar } from './components/TitleBar';
 import { MobileBottomNav, Sidebar } from './components/Sidebar';
-import { DiscoverView } from './components/DiscoverView';
 import { BrowseView } from './components/BrowseView';
-import { SearchView } from './components/SearchView';
 import { BookshelfView } from './components/BookshelfView';
 import { NotesView } from './components/NotesView';
 import { ReaderView } from './components/ReaderView';
@@ -16,6 +14,12 @@ import { BookDetailModal } from './components/BookDetailModal';
 import { SettingsModal } from './components/SettingsModal';
 
 const SUPPORTED_EXT_RE = /\.(epub|pdf|txt|md)$/i;
+
+function isVisibleElement(el: HTMLElement | null): el is HTMLElement {
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 && getComputedStyle(el).display !== 'none';
+}
 
 const AppShell: React.FC = () => {
   const {
@@ -27,7 +31,6 @@ const AppShell: React.FC = () => {
     settings,
     settingsModalOpen,
     closeSettings,
-    startSearch,
     importLocalPaths,
     toasts,
     dismissToast,
@@ -64,8 +67,8 @@ const AppShell: React.FC = () => {
         actions.closeReader();
         return true;
       }
-      if (state.view !== 'discover') {
-        actions.setView('discover');
+      if (state.view !== 'bookshelf') {
+        actions.setView('bookshelf');
         return true;
       }
       return false;
@@ -78,16 +81,29 @@ const AppShell: React.FC = () => {
     });
   }, []);
 
-  // Global keyboard shortcuts: Ctrl+K and Escape
+  // Global keyboard shortcuts: Ctrl+K focuses local bookshelf search; Escape closes detail modal.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsModalOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (settingsModalOpen) return;
         e.preventDefault();
-        const input = titlebarSearchRef.current ?? document.getElementById('folio-search');
-        if (input instanceof HTMLInputElement) {
-          input.focus();
-          input.select();
+        const titleInput = titlebarSearchRef.current;
+        const shelfInput = document.getElementById('folio-shelf-search');
+        const target = isVisibleElement(titleInput) ? titleInput : isVisibleElement(shelfInput) ? shelfInput : null;
+        if (target instanceof HTMLInputElement) {
+          target.focus();
+          target.select();
+        } else {
+          setView('bookshelf');
+          window.setTimeout(() => {
+            const fallback = isVisibleElement(titlebarSearchRef.current)
+              ? titlebarSearchRef.current
+              : document.getElementById('folio-shelf-search');
+            if (fallback instanceof HTMLInputElement) {
+              fallback.focus();
+              fallback.select();
+            }
+          }, 90);
         }
         return;
       }
@@ -99,7 +115,7 @@ const AppShell: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedBook, closeBookDetail, settingsModalOpen]);
+  }, [selectedBook, closeBookDetail, settingsModalOpen, setView]);
 
   // Global drag-and-drop overlay for local books
   useEffect(() => {
@@ -180,27 +196,18 @@ const AppShell: React.FC = () => {
     >
       {!inReader && <TitleBar searchInputRef={titlebarSearchRef} />}
 
-      {/* Workspace body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {!inReader && <Sidebar />}
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden relative">
-          {view === 'discover' && <DiscoverView />}
-          {view === 'browse' && (
-            <BrowseView
-              onSelectTag={(query, category, language) => void startSearch(query, { category, source: 'all', language: language ?? 'all' })}
-              onOpenSearch={() => setView('search')}
-            />
-          )}
-          {view === 'search' && <SearchView />}
           {view === 'bookshelf' && <BookshelfView />}
+          {view === 'categories' && <BrowseView />}
           {view === 'notes' && <NotesView />}
           {view === 'reader' && <ReaderView />}
         </main>
       </div>
       {!inReader && <MobileBottomNav />}
 
-      {/* Book Detail Dossier Modal */}
       <BookDetailModal />
       {settingsModalOpen && <SettingsModal />}
 
@@ -214,7 +221,7 @@ const AppShell: React.FC = () => {
           }}
         >
           <div
-            className="max-w-lg w-full rounded-sm p-12 flex flex-col items-center text-center animate-folio-modal-in"
+            className="max-w-lg w-full rounded-xl p-12 flex flex-col items-center text-center animate-folio-modal-in"
             style={{
               backgroundColor: 'var(--folio-surface)',
               border: '2px dashed var(--folio-accent)',
@@ -222,7 +229,7 @@ const AppShell: React.FC = () => {
             }}
           >
             <div
-              className="w-14 h-14 rounded-sm flex items-center justify-center mb-4"
+              className="w-14 h-14 rounded-full flex items-center justify-center mb-4"
               style={{
                 backgroundColor: 'var(--folio-accent-soft)',
                 color: 'var(--folio-accent)',
@@ -249,7 +256,7 @@ const AppShell: React.FC = () => {
           {toasts.map((toast) => (
             <div
               key={toast.id}
-              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-sm text-[13px] animate-folio-fade-up"
+              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-[13px] animate-folio-fade-up"
               style={{
                 backgroundColor: 'var(--folio-surface)',
                 color: 'var(--folio-ink)',
@@ -271,6 +278,7 @@ const AppShell: React.FC = () => {
                 type="button"
                 onClick={() => dismissToast(toast.id)}
                 className="text-[var(--folio-faint)] hover:text-[var(--folio-ink)] cursor-pointer shrink-0"
+                aria-label="关闭提示"
               >
                 <X size={13} />
               </button>
@@ -311,7 +319,7 @@ class AppErrorBoundary extends React.Component<
           }}
         >
           <div
-            className="max-w-md w-full p-8 rounded-sm text-center"
+            className="max-w-md w-full p-8 rounded-xl text-center"
             style={{
               backgroundColor: 'var(--folio-surface)',
               border: '1px solid var(--folio-border)',
@@ -319,7 +327,7 @@ class AppErrorBoundary extends React.Component<
             }}
           >
             <h1 className="font-folio-serif text-[24px] font-semibold">
-              Lumina Folio · 界面遇到异常
+              宋韵书阁 · 界面遇到异常
             </h1>
             <p className="text-[13px] text-[var(--folio-muted)] mt-2 break-words">
               {this.state.message}

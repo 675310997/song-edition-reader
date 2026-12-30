@@ -708,11 +708,11 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
 .folio-cover {
   container-type: inline-size;
   display: block;
-  aspect-ratio: 2 / 3;
+  aspect-ratio: 3 / 4;
   flex-shrink: 0;
   overflow: hidden;
   user-select: none;
-  border-radius: 2px;
+  border-radius: 8px;
   box-shadow: var(--folio-book-shadow);
 }
 .folio-binding {
@@ -916,6 +916,21 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
 .folio-prose p {
   margin: 0 0 var(--reader-para-spacing, 16px);
   text-align: justify;
+}
+
+.folio-prose.folio-indent p {
+  text-indent: 2em;
+}
+.folio-prose.folio-indent blockquote p,
+.folio-prose.folio-indent li p,
+.folio-prose.folio-indent p.folio-no-indent {
+  text-indent: 0;
+}
+.folio-prose sup {
+  font-size: 0.68em;
+  opacity: 0.42;
+  vertical-align: super;
+  line-height: 0;
 }
 .folio-prose-latin > p:first-of-type::first-letter {
   float: left;
