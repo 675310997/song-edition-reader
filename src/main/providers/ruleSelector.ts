@@ -167,7 +167,26 @@ export function nodeTextContent(node: HtmlNode | null | undefined): string {
 export function nodeOwnText(node: HtmlNode | null | undefined): string {
   if (!node) return '';
   if (node.type === 'text') return node.text;
-  return node.children.filter((child) => child.type === 'text').map((child) => child.text).join('');
+  const parts: string[] = [];
+  for (const child of node.children) {
+    if (child.type === 'text') parts.push(child.text);
+    else if (child.type === 'element' && child.tag === 'br') parts.push('\n');
+  }
+  return parts.join('');
+}
+
+const BLOCK_TAGS = new Set(['p', 'div', 'section', 'article', 'blockquote', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr']);
+
+function nodeFormattedText(node: HtmlNode | null | undefined): string {
+  if (!node) return '';
+  if (node.type === 'text') return node.text;
+  if (node.type === 'comment') return '';
+  if (node.type === 'element' && node.tag === 'br') return '\n';
+  const inner = node.children.map(nodeFormattedText).join('');
+  if (node.type === 'element' && BLOCK_TAGS.has(node.tag)) {
+    return '\n\n' + inner.trim() + '\n\n';
+  }
+  return inner;
 }
 
 function escapeAttr(value: string): string {
@@ -1075,15 +1094,36 @@ function isPlaceholderImageUrl(url: string): boolean {
   return !lower || lower.startsWith('data:image/') || lower === 'about:blank';
 }
 
-function readNodeValue(node: HtmlNode, mode: string): string {
+function normalizeProseText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function readNodeValue(node: HtmlNode, mode: string, preserveNewlines = false): string {
   const lower = mode.toLowerCase();
   switch (lower) {
     case 'html': return nodeInnerHtml(node);
     case 'all':
     case 'outerhtml': return nodeOuterHtml(node);
     case 'owntext':
-    case 'textnodes': return nodeOwnText(node).replace(/\s+/g, ' ').trim();
-    case 'text': return nodeTextContent(node).replace(/\s+/g, ' ').trim();
+    case 'textnodes': {
+      if (preserveNewlines) {
+        const own = normalizeProseText(nodeOwnText(node));
+        if (own) return own;
+        return normalizeProseText(nodeFormattedText(node));
+      }
+      return nodeOwnText(node).replace(/\s+/g, ' ').trim();
+    }
+    case 'text': {
+      if (preserveNewlines) {
+        return normalizeProseText(nodeFormattedText(node));
+      }
+      return nodeTextContent(node).replace(/\s+/g, ' ').trim();
+    }
     case 'src': {
       const direct = (node.attrs.src ?? '').trim();
       if (!isPlaceholderImageUrl(direct)) return direct;
@@ -1097,7 +1137,19 @@ function readNodeValue(node: HtmlNode, mode: string): string {
   }
 }
 
-function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string): string {
+function joinTargetValues(targets: HtmlNode[], mode: string, joinAll: boolean): string {
+  const lower = mode.toLowerCase();
+  const isHtmlMode = lower === 'html' || lower === 'all' || lower === 'outerhtml';
+  if (isHtmlMode) {
+    return targets.map((item) => readNodeValue(item, mode, false)).filter(Boolean).join('\n');
+  }
+  if (joinAll) {
+    return targets.map((item) => readNodeValue(item, mode, true)).filter(Boolean).join('\n\n');
+  }
+  return targets.map((item) => readNodeValue(item, mode, false)).find(Boolean) ?? '';
+}
+
+function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string, joinAll = false): string {
   const cleaned = stripLegadoPut(branch);
   const { body, regex } = splitRegexSuffix(cleaned);
   if (!body) return '';
@@ -1106,8 +1158,8 @@ function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string
   if (isXPathExpr(body)) {
     const res = evalXPath(node, body);
     const val = res.values.length
-      ? res.values.join(defaultMode === 'html' ? '\n' : ' ').trim()
-      : res.nodes.map((n) => readNodeValue(n, defaultMode)).find(Boolean) ?? '';
+      ? res.values.join(joinAll ? '\n\n' : (defaultMode === 'html' ? '\n' : ' ')).trim()
+      : joinTargetValues(res.nodes, defaultMode, joinAll);
     return val ? applyRegexSpec(val, regex) : '';
   }
 
@@ -1122,15 +1174,13 @@ function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string
       selector = parts.join('@').trim();
     }
     const targets = selector ? querySelectorAll(node, selector) : [node];
-    const value = mode.toLowerCase() === 'html'
-      ? targets.map((item) => readNodeValue(item, mode)).filter(Boolean).join('')
-      : targets.map((item) => readNodeValue(item, mode)).find(Boolean) ?? '';
+    const value = joinTargetValues(targets, mode, joinAll);
     return value ? applyRegexSpec(value, regex) : '';
   }
 
   // Bare mode token without @ (e.g., "text", "href", "ownText", "textNodes", "src")
   if (!body.includes('@') && isExtractionModeToken(body)) {
-    const val = readNodeValue(node, body);
+    const val = readNodeValue(node, body, joinAll);
     return val ? applyRegexSpec(val, regex) : '';
   }
 
@@ -1164,13 +1214,11 @@ function extractSingleBranch(node: HtmlNode, branch: string, defaultMode: string
   }
 
   if (!targets.length) return '';
-  const value = mode.toLowerCase() === 'html'
-    ? targets.map((item) => readNodeValue(item, mode)).filter(Boolean).join('')
-    : targets.map((item) => readNodeValue(item, mode)).find(Boolean) ?? '';
+  const value = joinTargetValues(targets, mode, joinAll);
   return value ? applyRegexSpec(value, regex) : '';
 }
 
-export function extractHtmlValue(node: HtmlNode, expr: string, defaultMode = 'text'): string {
+export function extractHtmlValue(node: HtmlNode, expr: string, defaultMode = 'text', joinAll = false): string {
   if (!node || typeof expr !== 'string' || !expr.trim()) return '';
   try {
     // 1. Fallback ||
@@ -1179,28 +1227,32 @@ export function extractHtmlValue(node: HtmlNode, expr: string, defaultMode = 'te
       // 2. Combine &&
       const andParts = splitTopLevel(orPart, '&&').map((p) => p.trim()).filter(Boolean);
       if (andParts.length > 1) {
-        const values = andParts.map((p) => extractHtmlValue(node, p, defaultMode)).filter(Boolean);
+        const values = andParts.map((p) => extractHtmlValue(node, p, defaultMode, joinAll)).filter(Boolean);
         if (values.length) {
-          return values.join(defaultMode === 'html' ? '\n' : ' ');
+          return values.join(joinAll ? '\n\n' : (defaultMode === 'html' ? '\n' : ' '));
         }
         continue;
       }
       // 3. Interleave %%
       const pctParts = splitTopLevel(orPart, '%%').map((p) => p.trim()).filter(Boolean);
       if (pctParts.length > 1) {
-        const values = pctParts.map((p) => extractHtmlValue(node, p, defaultMode)).filter(Boolean);
+        const values = pctParts.map((p) => extractHtmlValue(node, p, defaultMode, joinAll)).filter(Boolean);
         if (values.length) {
-          return values.join(' ');
+          return values.join(joinAll ? '\n\n' : ' ');
         }
         continue;
       }
-      const val = extractSingleBranch(node, orPart, defaultMode);
+      const val = extractSingleBranch(node, orPart, defaultMode, joinAll);
       if (val) return val;
     }
     return '';
   } catch {
     return '';
   }
+}
+
+export function extractHtmlContent(node: HtmlNode, expr: string): string {
+  return extractHtmlValue(node, expr, 'html', true);
 }
 
 function matchSelf(node: HtmlNode, selector: string): boolean {

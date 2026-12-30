@@ -96,8 +96,8 @@ function recordCustomSourceHealth(id: string, ok: boolean, itemCount: number, la
 function customRuleScore(id: string): [number, number] {
   const stat = customSourceHealth.get(id);
   if (!stat) return [2, 0];
-  if (stat.hits > 0) return [0, stat.avgLatencyMs];
-  if (stat.ok > 0) return [1, stat.avgLatencyMs];
+  if (stat.hits > 0) return [0, Math.floor(stat.avgLatencyMs / 500)];
+  if (stat.ok > 0) return [1, Math.floor(stat.avgLatencyMs / 500)];
   return [3, stat.fail];
 }
 

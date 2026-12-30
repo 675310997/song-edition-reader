@@ -12,6 +12,7 @@ import { t } from '../../shared/i18n';
 import type { SaveAnnotationInput } from '../../shared/ipc';
 import type {
   BookAnnotation,
+  BookDownloadProgressEvent,
   BookLoadStage,
   BookRecord,
   BookSource,
@@ -104,6 +105,10 @@ export interface AppContextValue {
   openBook: (book: BookRecord, targetChapterIndex?: number) => Promise<void>;
   retryOpenBook: () => Promise<void>;
   closeReader: () => void;
+  ensureChapterLoaded: (chapterIndex: number) => Promise<void>;
+  bookDownloadProgress: BookDownloadProgressEvent | null;
+  downloadFullBook: () => Promise<void>;
+  cancelFullBookDownload: () => Promise<void>;
   toggleShelf: (book: BookRecord) => Promise<void>;
   removeFromShelf: (bookId: string) => Promise<void>;
   updateBookMeta: (bookId: string, patch: UpdateBookMetaInput) => Promise<void>;
@@ -421,6 +426,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setViewState(prev === 'reader' ? 'bookshelf' : prev);
     void refreshStats();
   }, [refreshStats]);
+
+  const [bookDownloadProgress, setBookDownloadProgress] = useState<BookDownloadProgressEvent | null>(null);
+  const loadingChapterKeysRef = useRef<Set<string>>(new Set());
+  const readerStateRef = useRef(readerState);
+  readerStateRef.current = readerState;
+
+  useEffect(() => {
+    if (!api.onBookDownloadProgress) return;
+    return api.onBookDownloadProgress((ev) => {
+      setBookDownloadProgress(ev.done ? null : ev);
+    });
+  }, []);
+
+  const fetchOneChapter = useCallback(async (book: BookRecord, idx: number) => {
+    if (!api.loadBookChapter) return;
+    const key = book.id + ':' + idx;
+    if (loadingChapterKeysRef.current.has(key)) return;
+    loadingChapterKeysRef.current.add(key);
+    try {
+      const fetched = await api.loadBookChapter(book, idx);
+      setReaderState((prev) => {
+        if (prev.kind !== 'ready' || prev.book.id !== book.id) return prev;
+        const cur = prev.content.chapters[idx];
+        if (!cur || (cur.loaded !== false && cur.html === fetched.html)) return prev;
+        const nextChapters = prev.content.chapters.slice();
+        nextChapters[idx] = fetched;
+        return {
+          ...prev,
+          content: {
+            ...prev.content,
+            chapters: nextChapters,
+            totalWords: nextChapters.reduce((n, c) => n + c.wordCount, 0),
+          },
+        };
+      });
+    } catch {
+      // Keep placeholder so user can retry on next scroll/tap.
+    } finally {
+      loadingChapterKeysRef.current.delete(key);
+    }
+  }, []);
+
+  const ensureChapterLoaded = useCallback(async (chapterIndex: number) => {
+    const curState = readerStateRef.current;
+    if (curState.kind !== 'ready') return;
+    const { book, content } = curState;
+    if (content.format === 'pdf' || book.source !== 'custom_rule') return;
+    const indices = [chapterIndex, chapterIndex + 1, chapterIndex + 2, chapterIndex + 3]
+      .filter((i) => i >= 0 && i < content.chapters.length && content.chapters[i]?.loaded === false);
+    if (!indices.length) return;
+    const [first, ...rest] = indices;
+    await fetchOneChapter(book, first);
+    if (rest.length) {
+      void Promise.all(rest.map((idx) => fetchOneChapter(book, idx)));
+    }
+  }, [fetchOneChapter]);
+
+  const downloadFullBook = useCallback(async () => {
+    const curState = readerStateRef.current;
+    if (curState.kind !== 'ready' || !api.downloadAllChapters) return;
+    const { book } = curState;
+    try {
+      const updated = await api.downloadAllChapters(book);
+      setReaderState((prev) => (prev.kind === 'ready' && prev.book.id === book.id ? { ...prev, content: updated } : prev));
+      addToast('全本缓存已完成', 'success');
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : '全本缓存失败', 'error');
+    } finally {
+      setBookDownloadProgress(null);
+    }
+  }, [addToast]);
+
+  const cancelFullBookDownload = useCallback(async () => {
+    const curState = readerStateRef.current;
+    if (curState.kind !== 'ready' || !api.cancelDownloadAll) return;
+    await api.cancelDownloadAll(curState.book.id).catch(() => {});
+    setBookDownloadProgress(null);
+  }, []);
 
   const clearReaderTargetChapter = useCallback(() => {
     setReaderTargetChapter(null);
@@ -937,6 +1020,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       openBook,
       retryOpenBook,
       closeReader,
+      ensureChapterLoaded,
+      bookDownloadProgress,
+      downloadFullBook,
+      cancelFullBookDownload,
       toggleShelf,
       removeFromShelf,
       updateBookMeta,
@@ -1005,6 +1092,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clearSearch,
       closeBookDetail,
       closeReader,
+      ensureChapterLoaded,
+      bookDownloadProgress,
+      downloadFullBook,
+      cancelFullBookDownload,
       closeSettings,
       customSearchError,
       customSearchResults,

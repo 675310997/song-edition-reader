@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { getBundledBookContent, isBundledPath } from '../../shared/bundledBooks';
-import type { BookLoadProgressEvent, BookRecord, CacheSettings, ChapterContent, CustomRuleSource, LoadedBookContent } from '../../shared/types';
+import type { BookDownloadProgressEvent, BookLoadProgressEvent, BookRecord, CacheSettings, ChapterContent, CustomRuleSource, LoadedBookContent } from '../../shared/types';
 import type { createCacheManager } from '../store/cacheManager';
 import { fetchCtextChapters } from '../providers/chineseProviders';
 import { hashBookId } from '../store/libraryStore';
@@ -11,7 +11,7 @@ import { resolveArchiveDownload } from '../providers/internetArchive';
 import { fetchWikisourceChapters } from '../providers/wikisource';
 import { fetchDaizhigeMarkdown } from '../providers/daizhigeProvider';
 import { fetchPoetryChapters } from '../providers/poetryProvider';
-import { fetchCustomRuleChapters } from '../providers/customRuleProvider';
+import { fetchCustomRuleChapters, fetchCustomRuleOneChapter } from '../providers/customRuleProvider';
 import { parseEpubBuffer } from './epubParser';
 import { chapterFromHtml, detectStartChapterIndex, parseHtmlToChapters, parseMarkdownToChapters, parsePlainTextToChapters, sanitizeBookHtml, splitHtmlSectionByChapterHeadings } from './htmlTextParser';
 
@@ -122,9 +122,14 @@ export async function loadBookContent(
               return { ...cached, fromCache: true, pdfPath };
             }
           } else if (cached.chapters?.length) {
-            await touch(bytes.length);
-            return { ...cached, fromCache: true,
-              startChapterIndex: cached.startChapterIndex ?? detectStartChapterIndex(cached.chapters, book.title) };
+            const isLegacyTruncatedCustom = book.source === 'custom_rule'
+              && cached.chapters.length === 40
+              && cached.chapters.every(c => !c.sourceUrl);
+            if (!isLegacyTruncatedCustom) {
+              await touch(bytes.length);
+              return { ...cached, fromCache: true,
+                startChapterIndex: cached.startChapterIndex ?? detectStartChapterIndex(cached.chapters, book.title) };
+            }
           }
         }
       } catch (err) {
@@ -217,3 +222,169 @@ export async function loadBookContent(
   }
 }
 export { loadBookContent as loadBook };
+
+
+const inFlightChapters = new Map<string, Promise<ChapterContent>>();
+const bookWriteChains = new Map<string, Promise<void>>();
+
+function queueBookWrite(key: string, fn: () => Promise<void>): Promise<void> {
+  const prev = bookWriteChains.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  bookWriteChains.set(key, next);
+  next.finally(() => {
+    if (bookWriteChains.get(key) === next) bookWriteChains.delete(key);
+  });
+  return next;
+}
+
+async function persistBookContent(
+  book: BookRecord,
+  content: LoadedBookContent,
+  booksDir: string,
+  opts: LoadOptions,
+): Promise<void> {
+  const dir = inside(booksDir, hashBookId(book.id));
+  const json = inside(dir, 'content.json');
+  const memoryOnly = opts.cacheSettings?.memoryOnly === true;
+  if (memoryOnly) {
+    const existing = memory.get(dir);
+    memory.set(dir, { content, pdf: existing?.pdf });
+    return;
+  }
+  await queueBookWrite(dir, async () => {
+    await fs.mkdir(dir, { recursive: true });
+    const root = await fs.realpath(booksDir);
+    if (path.relative(root, await fs.realpath(dir)) !== hashBookId(book.id)) throw new Error('缓存目录无效');
+    const data = JSON.stringify({ ...content, schemaVersion: SCHEMA_VERSION });
+    await atomicWrite(json, data);
+    await opts.cacheManager?.touchEntry(book.id, Buffer.byteLength(data), book.source === 'local');
+  });
+}
+
+export async function loadBookChapter(
+  book: BookRecord,
+  chapterIndex: number,
+  booksDir: string,
+  signal?: AbortSignal,
+  opts: LoadOptions = {},
+): Promise<ChapterContent> {
+  const key = book.id + ':' + chapterIndex;
+  const existing = inFlightChapters.get(key);
+  if (existing) return existing;
+
+  const work = (async () => {
+    const content = await loadBookContent(book, booksDir, signal, opts);
+    const ch = content.chapters[chapterIndex];
+    if (!ch) throw new Error('章节索引超出范围');
+    if (ch.loaded !== false && ch.html) return ch;
+    if (book.source !== 'custom_rule' || !ch.sourceUrl) return ch;
+    const rule = (opts.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
+    if (!rule) throw new Error('未找到对应的自定义规则');
+
+    const nextChapterUrl = content.chapters[chapterIndex + 1]?.sourceUrl;
+    const fetched = await fetchCustomRuleOneChapter(ch.sourceUrl, ch.title, chapterIndex, rule, { nextChapterUrl, signal });
+
+    // Re-read latest cached content before writing so parallel chapter loads never clobber each other.
+    const latest = await loadBookContent(book, booksDir, undefined, opts);
+    const updatedChapters = latest.chapters.slice();
+    updatedChapters[chapterIndex] = fetched;
+    const updated: LoadedBookContent = {
+      ...latest,
+      chapters: updatedChapters,
+      totalWords: updatedChapters.reduce((n, c) => n + c.wordCount, 0),
+    };
+    await persistBookContent(book, updated, booksDir, opts);
+    return fetched;
+  })();
+
+  inFlightChapters.set(key, work);
+  work.finally(() => {
+    if (inFlightChapters.get(key) === work) inFlightChapters.delete(key);
+  });
+  return work;
+}
+
+export async function downloadAllBookChapters(
+  book: BookRecord,
+  booksDir: string,
+  signal?: AbortSignal,
+  opts: LoadOptions & { onDownloadProgress?: (event: BookDownloadProgressEvent) => void } = {},
+): Promise<LoadedBookContent> {
+  const content = await loadBookContent(book, booksDir, signal, opts);
+  const total = content.chapters.length;
+  if (book.source !== 'custom_rule') {
+    opts.onDownloadProgress?.({ bookId: book.id, loaded: total, total, done: true });
+    return content;
+  }
+  const rule = (opts.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
+  if (!rule) throw new Error('未找到对应的自定义规则');
+
+  const chapters = content.chapters.slice();
+  const pendingIndices: number[] = [];
+  let loaded = 0;
+  for (let i = 0; i < chapters.length; i++) {
+    if (chapters[i].loaded === false && chapters[i].sourceUrl) {
+      pendingIndices.push(i);
+    } else {
+      loaded += 1;
+    }
+  }
+  opts.onDownloadProgress?.({ bookId: book.id, loaded, total });
+
+  const BATCH = 5;
+  let dirtySinceSave = 0;
+  try {
+    for (let i = 0; i < pendingIndices.length; i += BATCH) {
+      if (signal?.aborted) break;
+      const slice = pendingIndices.slice(i, i + BATCH);
+      const fetched = await Promise.all(slice.map(async (idx) => {
+        const ch = chapters[idx];
+        const nextChapterUrl = chapters[idx + 1]?.sourceUrl;
+        try {
+          return await fetchCustomRuleOneChapter(ch.sourceUrl!, ch.title, idx, rule, { nextChapterUrl, signal });
+        } catch {
+          if (signal?.aborted) return ch;
+          return ch;
+        }
+      }));
+      fetched.forEach((ch, offset) => {
+        const idx = slice[offset];
+        if (ch.loaded !== false) {
+          chapters[idx] = ch;
+          loaded += 1;
+          dirtySinceSave += 1;
+        }
+      });
+      opts.onDownloadProgress?.({ bookId: book.id, loaded, total });
+      if (dirtySinceSave >= 25) {
+        dirtySinceSave = 0;
+        await persistBookContent(book, {
+          ...content,
+          chapters: chapters.slice(),
+          totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+        }, booksDir, opts);
+      }
+    }
+  } finally {
+    const finalContent: LoadedBookContent = {
+      ...content,
+      chapters,
+      totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+    };
+    if (dirtySinceSave > 0) {
+      await persistBookContent(book, finalContent, booksDir, opts).catch(() => {});
+    }
+    opts.onDownloadProgress?.({
+      bookId: book.id,
+      loaded,
+      total,
+      done: true,
+      canceled: Boolean(signal?.aborted),
+    });
+  }
+  return {
+    ...content,
+    chapters,
+    totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+  };
+}

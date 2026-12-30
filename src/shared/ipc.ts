@@ -1,5 +1,6 @@
 import type {
   BookAnnotation,
+  BookDownloadProgressEvent,
   BookLoadProgressEvent,
   BookRecord,
   BookSource,
@@ -8,6 +9,7 @@ import type {
   CustomRuleSource,
   CustomSourceImportProgressEvent,
   CustomSourceImportResult,
+  ChapterContent,
   CustomSourceTestResult,
   LibraryEntry,
   LoadedBookContent,
@@ -28,6 +30,10 @@ export const IPC_CHANNELS = {
   CATALOG_GET: 'folio:catalog:get',
   BOOK_LOAD: 'folio:book:load',
   BOOK_LOAD_PROGRESS: 'folio:book:loadProgress',
+  BOOK_LOAD_CHAPTER: 'folio:book:loadChapter',
+  BOOK_DOWNLOAD_ALL: 'folio:book:downloadAll',
+  BOOK_DOWNLOAD_ALL_CANCEL: 'folio:book:downloadAllCancel',
+  BOOK_DOWNLOAD_PROGRESS: 'folio:book:downloadProgress',
   BOOK_READ_PDF: 'folio:book:readPdf',
   CACHE_STATS: 'folio:cache:stats',
   CACHE_CLEAR: 'folio:cache:clear',
@@ -85,6 +91,10 @@ export interface FolioApi {
   getCuratedCatalog(): Promise<CuratedCatalogResponse>;
   loadBook(book: BookRecord): Promise<LoadedBookContent>;
   onBookLoadProgress(cb: (event: BookLoadProgressEvent) => void): () => void;
+  loadBookChapter?(book: BookRecord, chapterIndex: number): Promise<ChapterContent>;
+  downloadAllChapters?(book: BookRecord): Promise<LoadedBookContent>;
+  cancelDownloadAll?(bookId: string): Promise<void>;
+  onBookDownloadProgress?(cb: (event: BookDownloadProgressEvent) => void): () => void;
   readPdfBytes(bookId: string): Promise<Uint8Array>;
   cacheGetStats(): Promise<CacheStats>;
   cacheClear(): Promise<CacheStats>;

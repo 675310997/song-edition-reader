@@ -23,6 +23,7 @@ import type {
 import type { PlatformAdapter } from '../shared/platform';
 import type {
   BookAnnotation,
+  BookDownloadProgressEvent,
   BookLoadProgressEvent,
   BookRecord,
   BookSource,
@@ -43,7 +44,7 @@ import { getCuratedCatalog } from '../main/data/curatedCatalog';
 import { fetchBuffer, isAllowedExternalUrl, setHttpTransport } from '../main/net/httpClient';
 import { cancelSearch, runFederatedSearch } from '../main/providers/registry';
 import { testOpdsFeed } from '../main/providers/opdsProvider';
-import { fetchCustomRuleChapters, fetchCustomSourceFromUrl, testCustomRuleSource } from '../main/providers/customRuleProvider';
+import { fetchCustomRuleChapters, fetchCustomRuleOneChapter, fetchCustomSourceFromUrl, testCustomRuleSource } from '../main/providers/customRuleProvider';
 import {
   customImportLimitError, isAllowedSourceTemplate, MAX_CUSTOM_IMPORT_BYTES,
   sanitizeCustomRuleSources, utf8ByteLength, validateCustomRuleSource,
@@ -394,6 +395,9 @@ export function createCapacitorAdapter(): PlatformAdapter {
   const cache = createCapacitorCache();
   const searchListeners = new Set<(event: SearchStreamEvent) => void>();
   const progressListeners = new Set<(event: BookLoadProgressEvent) => void>();
+  const downloadProgressListeners = new Set<(event: BookDownloadProgressEvent) => void>();
+  const activeMobileDownloads = new Map<string, AbortController>();
+  const inFlightMobileChapters = new Map<string, Promise<ChapterContent>>();
   let searchSeq = 0;
 
   const importListeners = new Set<(event: CustomSourceImportProgressEvent) => void>();

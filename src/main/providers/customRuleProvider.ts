@@ -20,21 +20,25 @@ import type {
 import { chapterFromHtml, sanitizeBookHtml } from '../content/htmlTextParser';
 import { fetchLargeText, fetchTextWithMeta, type HttpTextResponse } from '../net/httpClient';
 import {
+  extractHtmlContent,
   extractHtmlValue,
   extractJsonValue,
   nodeInnerHtml,
+  nodeTextContent,
   parseHtmlTree,
   queryJsonPath,
+  querySelectorAll,
   removeMatchingNodes,
   resolveFormat,
   selectHtmlNodes,
   type HtmlNode,
 } from './ruleSelector';
 
-export const MAX_CUSTOM_RULE_CHAPTERS = 40;
-const CHAPTER_BATCH = 3;
-const CHAPTER_DELAY_MS = 100;
-const MAX_NEXT_PAGES = 5;
+export const INITIAL_CUSTOM_RULE_CHAPTERS = 6;
+const CHAPTER_BATCH = 5;
+const CHAPTER_DELAY_MS = 60;
+const MAX_NEXT_TOC_PAGES = 200;
+const MAX_NEXT_CONTENT_PAGES = 50;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -292,6 +296,93 @@ export interface CustomRuleTocItem {
   url: string;
 }
 
+const NEXT_PAGE_TEXT_RE = /^(?:下一页|下页|下一节|下节|继续阅读|点击下一页.*)$/;
+const NEXT_CHAPTER_TEXT_RE = /(?:下一章|下章|下一回|下回|目录|章节列表|返回书页)/;
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeUrlForCompare(url: string): string {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    return u.href;
+  } catch {
+    return url;
+  }
+}
+
+function looksLikeChapterSubpage(currentUrl: string, candidateUrl: string): boolean {
+  try {
+    const cur = new URL(currentUrl);
+    const cand = new URL(candidateUrl);
+    if (cur.origin !== cand.origin) return false;
+    const curBase = cur.pathname.replace(/(?:[_-]\d+)?(?:\.[a-z0-9]+)?$/i, '');
+    const candBase = cand.pathname.replace(/(?:[_-]\d+)?(?:\.[a-z0-9]+)?$/i, '');
+    if (curBase && curBase === candBase && cand.href !== cur.href) return true;
+    if (cur.pathname === cand.pathname && cur.search !== cand.search && /[?&](?:page|p|pg)=\d+/i.test(cand.search)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function findFallbackNextContentUrl(
+  tree: HtmlNode,
+  pageUrl: string,
+  ruleBaseUrl: string,
+  nextChapterUrl?: string,
+): string | undefined {
+  const normPage = normalizeUrlForCompare(pageUrl);
+  const normNextCh = nextChapterUrl ? normalizeUrlForCompare(nextChapterUrl) : undefined;
+  const links = querySelectorAll(tree, 'a');
+  for (const link of links) {
+    const text = nodeTextContent(link).replace(/\s+/g, '').trim();
+    if (!text || NEXT_CHAPTER_TEXT_RE.test(text) || !NEXT_PAGE_TEXT_RE.test(text)) continue;
+    const href = (link.attrs.href ?? '').trim();
+    if (!href) continue;
+    const resolved = resolveUrl(href, pageUrl, ruleBaseUrl);
+    if (!resolved || !sameOrigin(resolved, pageUrl)) continue;
+    const normCand = normalizeUrlForCompare(resolved);
+    if (normCand === normPage || (normNextCh && normCand === normNextCh)) continue;
+    if (normNextCh || looksLikeChapterSubpage(pageUrl, resolved)) {
+      return resolved;
+    }
+  }
+  return undefined;
+}
+
+function findFallbackNextTocUrl(tree: HtmlNode, pageUrl: string, ruleBaseUrl: string): string | undefined {
+  const normPage = normalizeUrlForCompare(pageUrl);
+  let curDir = '';
+  try {
+    const u = new URL(pageUrl);
+    curDir = u.pathname.replace(/\/[^/]*$/, '/');
+  } catch {
+    return undefined;
+  }
+  for (const link of querySelectorAll(tree, 'a')) {
+    const text = nodeTextContent(link).replace(/\s+/g, '').trim();
+    if (!text || !/^(?:下一页|下页|下一页目录)$/.test(text)) continue;
+    const href = (link.attrs.href ?? '').trim();
+    if (!href) continue;
+    const resolved = resolveUrl(href, pageUrl, ruleBaseUrl);
+    if (!resolved || !sameOrigin(resolved, pageUrl)) continue;
+    if (normalizeUrlForCompare(resolved) === normPage) continue;
+    try {
+      if (new URL(resolved).pathname.startsWith(curDir)) return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 function parseTocPage(
   raw: string,
   pageUrl: string,
@@ -300,6 +391,7 @@ function parseTocPage(
   const format = resolveFormat(raw, rule.toc.format);
   const items: CustomRuleTocItem[] = [];
   let nextHref = '';
+  let fallbackNext: string | undefined;
   if (format === 'json') {
     const data = parseJson(raw);
     const list = queryJsonPath(data, rule.toc.list);
@@ -321,9 +413,11 @@ function parseTocPage(
     }
     if (rule.toc.nextTocUrl) {
       nextHref = extractHtmlValue(tree, rule.toc.nextTocUrl, 'href') || extractHtmlValue(tree, rule.toc.nextTocUrl);
+    } else if (items.length > 0) {
+      fallbackNext = findFallbackNextTocUrl(tree, pageUrl, rule.baseUrl);
     }
   }
-  const nextUrl = nextHref ? resolveUrl(nextHref, pageUrl, rule.baseUrl) : undefined;
+  const nextUrl = (nextHref ? resolveUrl(nextHref, pageUrl, rule.baseUrl) : undefined) ?? fallbackNext;
   return { items, nextUrl };
 }
 
@@ -374,7 +468,8 @@ export async function fetchCustomRuleDetailAndToc(
   let currentUrl: string | undefined = tocUrl;
   let firstRaw: string | undefined = tocUrl === detailBaseUrl && detailFormat !== 'json' ? detailRaw : undefined;
 
-  for (let pageIdx = 0; pageIdx < MAX_NEXT_PAGES && currentUrl; pageIdx++) {
+  for (let pageIdx = 0; pageIdx < MAX_NEXT_TOC_PAGES && currentUrl; pageIdx++) {
+    signal?.throwIfAborted();
     if (visitedPages.has(currentUrl)) break;
     visitedPages.add(currentUrl);
     let raw: string;
@@ -388,12 +483,15 @@ export async function fetchCustomRuleDetailAndToc(
       resolvedPageUrl = res.finalUrl || currentUrl;
     }
     const { items, nextUrl } = parseTocPage(raw, resolvedPageUrl, rule);
+    let addedOnPage = 0;
     for (const ch of items) {
       if (!seenChapters.has(ch.url)) {
         seenChapters.add(ch.url);
         chapters.push(ch);
+        addedOnPage += 1;
       }
     }
+    if (pageIdx > 0 && addedOnPage === 0) break;
     currentUrl = nextUrl && !visitedPages.has(nextUrl) ? nextUrl : undefined;
   }
 
@@ -405,10 +503,12 @@ function parseContentPage(
   raw: string,
   pageUrl: string,
   rule: CustomRuleSource,
+  nextChapterUrl?: string,
 ): { html: string; nextUrl?: string } {
   const format = resolveFormat(raw, rule.content.format);
   let html = '';
   let nextHref = '';
+  let fallbackNext: string | undefined;
   if (format === 'json') {
     const data = parseJson(raw);
     html = extractJsonValue(data, rule.content.body);
@@ -419,70 +519,117 @@ function parseContentPage(
     if (rule.content.nextContentUrl) {
       nextHref = extractHtmlValue(tree, rule.content.nextContentUrl, 'href')
         || extractHtmlValue(tree, rule.content.nextContentUrl);
+    } else {
+      fallbackNext = findFallbackNextContentUrl(tree, pageUrl, rule.baseUrl, nextChapterUrl);
     }
     const hasExplicitMode = /@(?:text|textNodes|ownText|html|all|outerHtml)(?:##|$)/i.test(rule.content.body)
       || /^@xpath:|^(?:\.\/)?\//i.test(rule.content.body);
     if (hasExplicitMode) {
-      html = extractHtmlValue(tree, rule.content.body, 'html');
+      html = extractHtmlContent(tree, rule.content.body);
     } else {
       const nodes = rule.content.body === '.' ? [tree] : selectHtmlNodes(tree, rule.content.body);
-      html = nodes.map((node) => nodeInnerHtml(node) || extractHtmlValue(node, '.', 'html')).join('');
-      if (!html) html = extractHtmlValue(tree, rule.content.body, 'html');
+      html = nodes.map((node) => nodeInnerHtml(node) || extractHtmlContent(node, '.')).join('\n');
+      if (!html) html = extractHtmlContent(tree, rule.content.body);
     }
   }
-  const nextUrl = nextHref ? resolveUrl(nextHref, pageUrl, rule.baseUrl) : undefined;
+  const explicitNext = nextHref ? resolveUrl(nextHref, pageUrl, rule.baseUrl) : undefined;
+  const normNextCh = nextChapterUrl ? normalizeUrlForCompare(nextChapterUrl) : undefined;
+  const candidate = explicitNext ?? fallbackNext;
+  const nextUrl = candidate && (!normNextCh || normalizeUrlForCompare(candidate) !== normNextCh)
+    ? candidate
+    : undefined;
   return { html, nextUrl };
 }
 
-async function fetchOneChapter(
+async function fetchOneChapterHtml(
   item: CustomRuleTocItem,
   rule: CustomRuleSource,
+  nextChapterUrl?: string,
   signal?: AbortSignal,
 ): Promise<string> {
   const parts: string[] = [];
   const visited = new Set<string>();
   let currentUrl: string | undefined = item.url;
-  for (let pageIdx = 0; pageIdx < MAX_NEXT_PAGES && currentUrl; pageIdx++) {
+  for (let pageIdx = 0; pageIdx < MAX_NEXT_CONTENT_PAGES && currentUrl; pageIdx++) {
+    signal?.throwIfAborted();
     if (visited.has(currentUrl)) break;
     visited.add(currentUrl);
     const res = await fetchRulePage(currentUrl, rule, { headers: rule.content.headers }, signal);
     const pageUrl = res.finalUrl || currentUrl;
-    const { html, nextUrl } = parseContentPage(res.text, pageUrl, rule);
+    const { html, nextUrl } = parseContentPage(res.text, pageUrl, rule, nextChapterUrl);
     if (html) parts.push(html);
     currentUrl = nextUrl && !visited.has(nextUrl) ? nextUrl : undefined;
   }
-  const combined = applyReplacePatterns(parts.join('\n'), rule);
+  const combined = applyReplacePatterns(parts.join('\n\n'), rule);
   return wrapPlainText(combined);
+}
+
+export async function fetchCustomRuleOneChapter(
+  chapterUrl: string,
+  title: string,
+  index: number,
+  rule: CustomRuleSource,
+  opts?: { nextChapterUrl?: string; signal?: AbortSignal },
+): Promise<ChapterContent> {
+  if (!isPublicSourceUrl(chapterUrl)) throw new Error('无效章节网址');
+  const rawHtml = await fetchOneChapterHtml({ title, url: chapterUrl }, rule, opts?.nextChapterUrl, opts?.signal);
+  const sanitized = sanitizeBookHtml(rawHtml || '<p></p>');
+  const ch = chapterFromHtml(title || ('第 ' + (index + 1) + ' 章'), sanitized, index);
+  return { ...ch, sourceUrl: chapterUrl, loaded: true };
 }
 
 export async function fetchCustomRuleChapters(
   book: BookRecord,
   rule: CustomRuleSource,
   signal?: AbortSignal,
+  opts?: {
+    initialBatch?: number;
+    all?: boolean;
+    onProgress?: (loaded: number, total: number) => void;
+  },
 ): Promise<ChapterContent[]> {
   const { chapters: toc } = await fetchCustomRuleDetailAndToc(book, rule, signal);
-  const limited = toc.slice(0, MAX_CUSTOM_RULE_CHAPTERS);
-  const htmls: string[] = new Array(limited.length).fill('');
-  for (let i = 0; i < limited.length; i += CHAPTER_BATCH) {
+  const chapters: ChapterContent[] = toc.map((item, index) => ({
+    id: 'chapter-' + index,
+    index,
+    title: item.title || ('第 ' + (index + 1) + ' 章'),
+    html: '',
+    plainText: '',
+    wordCount: 0,
+    sourceUrl: item.url,
+    loaded: false,
+  }));
+
+  const fetchCount = opts?.all
+    ? toc.length
+    : Math.min(toc.length, Math.max(1, opts?.initialBatch ?? INITIAL_CUSTOM_RULE_CHAPTERS));
+
+  let loadedCount = 0;
+  for (let i = 0; i < fetchCount; i += CHAPTER_BATCH) {
     signal?.throwIfAborted();
-    const batch = limited.slice(i, i + CHAPTER_BATCH);
-    const results = await Promise.all(batch.map(async (item) => {
+    const end = Math.min(fetchCount, i + CHAPTER_BATCH);
+    const batch = toc.slice(i, end);
+    const results = await Promise.all(batch.map(async (item, offset) => {
+      const idx = i + offset;
+      const nextChapterUrl = toc[idx + 1]?.url;
       try {
-        return await fetchOneChapter(item, rule, signal);
+        const html = await fetchOneChapterHtml(item, rule, nextChapterUrl, signal);
+        const sanitized = sanitizeBookHtml(html || '<p></p>');
+        const ch = chapterFromHtml(item.title || ('第 ' + (idx + 1) + ' 章'), sanitized, idx);
+        return { ...ch, sourceUrl: item.url, loaded: true };
       } catch {
         signal?.throwIfAborted();
-        return '';
+        return chapters[idx];
       }
     }));
-    results.forEach((html, offset) => {
-      htmls[i + offset] = html;
+    results.forEach((ch, offset) => {
+      chapters[i + offset] = ch;
     });
-    if (i + CHAPTER_BATCH < limited.length) await sleep(CHAPTER_DELAY_MS, signal);
+    loadedCount += results.length;
+    opts?.onProgress?.(loadedCount, toc.length);
+    if (end < fetchCount) await sleep(CHAPTER_DELAY_MS, signal);
   }
-  return limited.map((item, index) => {
-    const html = sanitizeBookHtml(htmls[index] || '<p></p>');
-    return chapterFromHtml(item.title || ('第 ' + (index + 1) + ' 章'), html, index);
-  });
+  return chapters;
 }
 
 export async function testCustomRuleSource(

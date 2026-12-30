@@ -13,7 +13,7 @@ import { fetchCustomSourceFromUrl, testCustomRuleSource } from './providers/cust
 import { customImportLimitError, isAllowedSourceTemplate, validateCustomRuleSource, MAX_CUSTOM_IMPORT_BYTES } from '../shared/customSourceParser';
 import { checkSourceHealth } from './providers/healthCheck';
 import { getCuratedCatalog } from './data/curatedCatalog';
-import { clearOnlineMemoryCache, loadBookContent, readBookPdfBytes } from './content/bookLoader';
+import { clearOnlineMemoryCache, downloadAllBookChapters, loadBookChapter, loadBookContent, readBookPdfBytes } from './content/bookLoader';
 import { importLocalBookFile } from './content/localImporter';
 import { cancelSearch, runFederatedSearch } from './providers/registry';
 import { isAllowedExternalUrl } from './net/httpClient';
@@ -197,6 +197,43 @@ export function registerIpcHandlers() {
     });
     store.addBook(book, book.source === 'local' || !cacheSettings?.memoryOnly, true);
     return result;
+  });
+  const activeBookDownloads = new Map<string, AbortController>();
+  ipcMain.handle(C.BOOK_LOAD_CHAPTER, async (_, input, chapterIndex: number) => {
+    const book = trustedBook(input);
+    check(Number.isSafeInteger(chapterIndex) && chapterIndex >= 0);
+    const cacheSettings = store.getCacheSettings();
+    return loadBookChapter(book, chapterIndex, booksDir, undefined, {
+      cacheSettings,
+      cacheManager,
+      customRuleSources: book.source === 'custom_rule' ? store.getSettings().customRuleSources : undefined,
+    });
+  });
+  ipcMain.handle(C.BOOK_DOWNLOAD_ALL, async ({ sender }, input) => {
+    const book = trustedBook(input);
+    activeBookDownloads.get(book.id)?.abort();
+    const controller = new AbortController();
+    activeBookDownloads.set(book.id, controller);
+    const cacheSettings = store.getCacheSettings();
+    try {
+      const result = await downloadAllBookChapters(book, booksDir, controller.signal, {
+        cacheSettings,
+        cacheManager,
+        customRuleSources: book.source === 'custom_rule' ? store.getSettings().customRuleSources : undefined,
+        onDownloadProgress: ev => {
+          if (!sender.isDestroyed()) sender.send(C.BOOK_DOWNLOAD_PROGRESS, ev);
+        },
+      });
+      store.addBook(book, book.source === 'local' || !cacheSettings?.memoryOnly, true);
+      return result;
+    } finally {
+      if (activeBookDownloads.get(book.id) === controller) activeBookDownloads.delete(book.id);
+    }
+  });
+  ipcMain.handle(C.BOOK_DOWNLOAD_ALL_CANCEL, (_, bookId: string) => {
+    const key = id(bookId);
+    activeBookDownloads.get(key)?.abort();
+    activeBookDownloads.delete(key);
   });
   ipcMain.handle(C.BOOK_READ_PDF, (_, key) => readBookPdfBytes(id(key), booksDir));
   ipcMain.handle(C.LIBRARY_LIST, () => Promise.all(store.listLibrary().map(async entry => {

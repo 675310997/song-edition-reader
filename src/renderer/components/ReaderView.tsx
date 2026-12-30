@@ -304,7 +304,7 @@ export function ReaderView() {
 
 function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { kind: 'ready' }> }) {
   const {
-    readerTargetChapter, clearReaderTargetChapter, closeReader, settings, updateSettings,
+    readerTargetChapter, clearReaderTargetChapter, closeReader, ensureChapterLoaded, bookDownloadProgress, downloadFullBook, cancelFullBookDownload, settings, updateSettings,
     libraryMap, toggleShelf, openBookDetail, annotations, saveAnnotation, deleteAnnotation, saveProgress, addToast,
   } = useAppStore();
   const { book: activeBook, content: loadedContent } = readerState;
@@ -325,8 +325,17 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const activeChapter = loadedContent.chapters[chapterIndex] ?? loadedContent.chapters[0];
-  const body = useMemo(() => activeChapter
-    ? chapterBody(activeChapter.html, activeChapter.title, activeBook.title) : '', [activeChapter, activeBook.title]);
+  const body = useMemo(() => {
+    if (!activeChapter) return '';
+    if (activeChapter.loaded === false) {
+      return `<p class="folio-chapter-empty">${zh ? '正在加载本章全文…' : 'Loading chapter…'}</p>`;
+    }
+    return chapterBody(activeChapter.html, activeChapter.title, activeBook.title);
+  }, [activeChapter, activeBook.title, zh]);
+
+  useEffect(() => {
+    if (!isPdf) void ensureChapterLoaded(chapterIndex);
+  }, [activeBook.id, chapterIndex, isPdf, ensureChapterLoaded]);
   const isSaved = Boolean(saved);
   useEffect(() => { clearReaderTargetChapter(); }, [clearReaderTargetChapter]);
 
@@ -1879,7 +1888,9 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
       const fallbackText = cleanHtml.replace(/<[^>]+>/g, '').replace(/\s+/g, '').trim();
       const hasMedia = /<img\b/i.test(cleanHtml);
       const isEmpty = !plain && !fallbackText && !hasMedia;
-      const fallbackHtml = `<p class="folio-chapter-empty">${zh ? '（本章暂无正文）' : 'This chapter has no text content.'}</p>`;
+      const fallbackHtml = ch.loaded === false
+        ? `<p class="folio-chapter-empty">${zh ? '正在加载本章全文…' : 'Loading chapter…'}</p>`
+        : `<p class="folio-chapter-empty">${zh ? '（本章暂无正文）' : 'This chapter has no text content.'}</p>`;
       items.push({
         index: idx,
         id: ch.id || `chapter-${idx}`,
@@ -2918,16 +2929,51 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
 
               {drawerTab === 'toc' && (
                 <div data-testid="reader-booktab-toc-panel" className="flex flex-col min-h-full">
-                  <div className="px-3.5 pt-3 pb-2 flex items-center justify-between text-[12px] text-[var(--folio-muted)] sticky top-0 z-10 bg-[var(--folio-surface)]">
-                    <span className="tabular-nums">共 {totalChapters} 章 · 阅读进度 {formatPercent(currentPercent)}</span>
-                    <button
-                      type="button"
-                      data-testid="reader-toc-order-toggle"
-                      onClick={() => setTocReversed(v => !v)}
-                      className="h-7 px-2.5 rounded-full border border-[var(--folio-border-strong)] text-[11px] text-[var(--folio-ink-soft)] hover:text-[#B5322A] cursor-pointer"
-                    >
-                      {tocReversed ? '倒序' : '正序'} / {tocReversed ? '正序' : '倒序'}
-                    </button>
+                  <div className="px-3.5 pt-3 pb-2 flex flex-col gap-2 text-[12px] text-[var(--folio-muted)] sticky top-0 z-10 bg-[var(--folio-surface)]">
+                    <div className="flex items-center justify-between">
+                      <span className="tabular-nums">共 {totalChapters} 章 · 阅读进度 {formatPercent(currentPercent)}</span>
+                      <button
+                        type="button"
+                        data-testid="reader-toc-order-toggle"
+                        onClick={() => setTocReversed(v => !v)}
+                        className="h-7 px-2.5 rounded-full border border-[var(--folio-border-strong)] text-[11px] text-[var(--folio-ink-soft)] hover:text-[#B5322A] cursor-pointer"
+                      >
+                        {tocReversed ? '倒序' : '正序'} / {tocReversed ? '正序' : '倒序'}
+                      </button>
+                    </div>
+                    {activeBook.source === 'custom_rule' && (loadedContent.chapters.some(c => c.loaded === false) || bookDownloadProgress?.bookId === activeBook.id) && (
+                      <div className="flex items-center justify-between gap-2 py-1 px-2 rounded-sm bg-[var(--folio-bg)] border border-[var(--folio-border)]">
+                        {bookDownloadProgress?.bookId === activeBook.id ? (
+                          <>
+                            <span className="text-[11px] tabular-nums text-[var(--folio-ink-soft)]">
+                              正在缓存全本 {bookDownloadProgress.loaded} / {bookDownloadProgress.total} 章
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="reader-toc-cancel-download"
+                              onClick={() => void cancelFullBookDownload()}
+                              className="h-6 px-2 rounded-full border border-[var(--folio-border-strong)] text-[11px] text-[#B5322A] cursor-pointer"
+                            >
+                              暂停
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-[11px] tabular-nums">
+                              已缓存 {loadedContent.chapters.filter(c => c.loaded !== false).length} / {totalChapters} 章
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="reader-toc-download-all"
+                              onClick={() => void downloadFullBook()}
+                              className="h-6 px-2.5 rounded-full border border-[#B5322A]/50 text-[11px] text-[#B5322A] hover:bg-[var(--folio-accent-soft)] cursor-pointer"
+                            >
+                              全本缓存
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="px-2 pb-3 flex flex-col gap-0.5">
                     {displayTocGroups.map(group => {

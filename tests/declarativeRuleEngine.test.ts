@@ -283,3 +283,155 @@ describe('Custom Rule Provider, Pagination & Multi-Source Scheduler', () => {
     expect(events.at(-1)?.merged).toHaveLength(1);
   });
 });
+
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { extractHtmlContent } from '../src/main/providers/ruleSelector';
+import { fetchCustomRuleOneChapter } from '../src/main/providers/customRuleProvider';
+import { downloadAllBookChapters, loadBookChapter, loadBookContent } from '../src/main/content/bookLoader';
+import type { BookRecord } from '../src/shared/types';
+
+describe('Unlimited Full TOC, On-Demand Chapter Loading & Full-Length Chapters', () => {
+  const makeBook = (id: string, ruleId: string, url: string): BookRecord => ({
+    id,
+    source: 'custom_rule',
+    sourceId: id,
+    title: '长篇测试小说',
+    authors: ['测试作者'],
+    language: 'zh',
+    coverAccent: '#8C2E26',
+    formats: { html: url },
+    customSourceId: ruleId,
+    customBookUrl: url,
+    copyright: {
+      tier: 'open_access',
+      readableInApp: true,
+      label: '自定义规则',
+      licenseName: '测试源',
+      attributionUrl: url,
+      notice: 'test',
+    },
+  });
+
+  it('preserves 100% of a 500-chapter TOC (no 40-chapter cap), loads chapter 350 on demand, and downloads full book', async () => {
+    const totalChapters = 500;
+    const tocHtml = '<div id="toc">' + Array.from({ length: totalChapters }, (_, i) =>
+      `<a href="/ch/${i}">第${i + 1}章</a>`,
+    ).join('') + '</div>';
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === 'https://longbook.example.org/book/1') return new Response(tocHtml);
+      const m = /\/ch\/(\d+)$/.exec(url);
+      if (m) {
+        const idx = Number(m[1]);
+        return new Response(`<div class="content"><p>这是第${idx + 1}章的正文第一段。</p><p>这是第${idx + 1}章的正文第二段。</p></div>`);
+      }
+      return new Response('Not Found', { status: 404 });
+    }));
+
+    const rule: CustomRuleSource = {
+      id: 'rule-long-500',
+      name: '长篇源',
+      baseUrl: 'https://longbook.example.org',
+      enabled: true,
+      search: { url: '/s?q={{key}}', list: '.item', title: 'a@text', bookUrl: 'a@href' },
+      toc: { list: '#toc a', title: 'text', url: 'href' },
+      content: { body: '.content@p@textNodes' },
+    };
+    const book = makeBook('custom_rule:long:1', rule.id, 'https://longbook.example.org/book/1');
+    const dir = mkdtempSync(path.join(tmpdir(), 'song-longbook-'));
+    try {
+      // Initial open preserves all 500 chapters in TOC while fast-loading only the initial batch
+      const loaded = await loadBookContent(book, dir, undefined, { customRuleSources: [rule] });
+      expect(loaded.chapters).toHaveLength(500);
+      expect(loaded.chapters[0].loaded).toBe(true);
+      expect(loaded.chapters[0].plainText).toContain('正文第一段');
+      expect(loaded.chapters[0].plainText).toContain('正文第二段');
+      expect(loaded.chapters[350].loaded).toBe(false);
+      expect(loaded.chapters[350].sourceUrl).toBe('https://longbook.example.org/ch/350');
+
+      // On-demand jump to chapter 350 loads full text and caches it to disk
+      const ch350 = await loadBookChapter(book, 350, dir, undefined, { customRuleSources: [rule] });
+      expect(ch350.loaded).toBe(true);
+      expect(ch350.plainText).toContain('这是第351章的正文第一段');
+      expect(ch350.plainText).toContain('这是第351章的正文第二段');
+
+      // Verify chapter 350 persisted in cached content.json
+      const fromCache = await loadBookContent(book, dir, undefined, { customRuleSources: [rule] });
+      expect(fromCache.chapters[350].loaded).toBe(true);
+      expect(fromCache.chapters[350].plainText).toContain('第351章');
+
+      // Full-book download fetches a smaller 15-chapter book completely with progress events
+      const smallRule: CustomRuleSource = { ...rule, id: 'rule-small-15' };
+      const smallToc = '<div id="toc">' + Array.from({ length: 15 }, (_, i) => `<a href="/ch/${i}">第${i + 1}章</a>`).join('') + '</div>';
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url === 'https://longbook.example.org/book/small') return new Response(smallToc);
+        const m = /\/ch\/(\d+)$/.exec(url);
+        if (m) return new Response(`<div class="content"><p>全本缓存第${Number(m[1]) + 1}章内容。</p></div>`);
+        return new Response('Not Found', { status: 404 });
+      }));
+      const smallBook = makeBook('custom_rule:small:1', smallRule.id, 'https://longbook.example.org/book/small');
+      const progressEvents: number[] = [];
+      const full = await downloadAllBookChapters(smallBook, dir, undefined, {
+        customRuleSources: [smallRule],
+        onDownloadProgress: (ev) => progressEvents.push(ev.loaded),
+      });
+      expect(full.chapters).toHaveLength(15);
+      expect(full.chapters.every((c) => c.loaded === true && c.plainText.includes('全本缓存'))).toBe(true);
+      expect(progressEvents.at(-1)).toBe(15);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts >15,000-char multi-paragraph @textNodes chapters without truncating to first paragraph, and follows heuristic 下一页 subpages', async () => {
+    // 1. Multi-paragraph >15,000-char single page with @textNodes
+    const longParagraph = '萧炎站在测验魔石碑前，感受着体内斗之气的流动，心中思绪万千。'.repeat(10); // ~300 chars
+    const fiftyParagraphs = Array.from({ length: 60 }, (_, i) => `<p>第${i + 1}段：${longParagraph}</p>`).join('');
+    const tree = parseHtmlTree(`<div class="content">${fiftyParagraphs}</div>`);
+    const extracted = extractHtmlContent(tree, 'class.content@p@textNodes');
+    expect(extracted.length).toBeGreaterThan(15000);
+    expect(extracted).toContain('第1段：');
+    expect(extracted).toContain('第60段：');
+
+    // 2. Multi-page chapter via heuristic 下一页 (without nextContentUrl set) stops before next chapter URL
+    const p1 = '第一页正文内容。'.repeat(200);
+    const p2 = '第二页正文内容。'.repeat(200);
+    const p3 = '第三页正文内容。'.repeat(200);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === 'https://pages.example.org/ch/100.html') {
+        return new Response(`<div id="nr"><p>${p1}</p></div><a href="/ch/100_2.html">下一页</a>`);
+      }
+      if (url === 'https://pages.example.org/ch/100_2.html') {
+        return new Response(`<div id="nr"><p>${p2}</p></div><a href="/ch/100_3.html">下一页</a>`);
+      }
+      if (url === 'https://pages.example.org/ch/100_3.html') {
+        return new Response(`<div id="nr"><p>${p3}</p></div><a href="/ch/101.html">下一页</a>`);
+      }
+      return new Response('Should not fetch next chapter', { status: 500 });
+    }));
+
+    const rule: CustomRuleSource = {
+      id: 'rule-multipage',
+      name: '分页源',
+      baseUrl: 'https://pages.example.org',
+      enabled: true,
+      search: { url: '/s?q={{key}}', list: '.item', title: 'a@text', bookUrl: 'a@href' },
+      toc: { list: 'a', title: 'text', url: 'href' },
+      content: { body: '#nr@p@text' },
+    };
+    const ch = await fetchCustomRuleOneChapter(
+      'https://pages.example.org/ch/100.html',
+      '第一百章',
+      99,
+      rule,
+      { nextChapterUrl: 'https://pages.example.org/ch/101.html' },
+    );
+    expect(ch.plainText).toContain('第一页正文内容');
+    expect(ch.plainText).toContain('第二页正文内容');
+    expect(ch.plainText).toContain('第三页正文内容');
+    expect(ch.plainText.length).toBeGreaterThan(4500);
+  });
+});

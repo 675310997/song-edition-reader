@@ -12,6 +12,14 @@ const api: FolioApi = {
   },
   getCuratedCatalog: () => ipcRenderer.invoke(C.CATALOG_GET),
   loadBook: book => ipcRenderer.invoke(C.BOOK_LOAD, book),
+  loadBookChapter: (book, chapterIndex) => ipcRenderer.invoke(C.BOOK_LOAD_CHAPTER, book, chapterIndex),
+  downloadAllChapters: book => ipcRenderer.invoke(C.BOOK_DOWNLOAD_ALL, book),
+  cancelDownloadAll: bookId => ipcRenderer.invoke(C.BOOK_DOWNLOAD_ALL_CANCEL, bookId),
+  onBookDownloadProgress: cb => {
+    const listener = (_: unknown, event: Parameters<typeof cb>[0]) => cb(event);
+    ipcRenderer.on(C.BOOK_DOWNLOAD_PROGRESS, listener);
+    return () => { ipcRenderer.removeListener(C.BOOK_DOWNLOAD_PROGRESS, listener); };
+  },
   onBookLoadProgress(cb) {
     const listener = (_: IpcRendererEvent, event: BookLoadProgressEvent) => cb(event);
     ipcRenderer.on(C.BOOK_LOAD_PROGRESS, listener);

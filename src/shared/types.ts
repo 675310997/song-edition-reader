@@ -293,6 +293,17 @@ export interface ChapterContent {
   plainText: string;
   wordCount: number;
   index: number;
+  sourceUrl?: string;
+  loaded?: boolean;
+}
+
+export interface BookDownloadProgressEvent {
+  bookId: string;
+  loaded: number;
+  total: number;
+  done?: boolean;
+  canceled?: boolean;
+  error?: string;
 }
 
 export interface LoadedBookContent {
