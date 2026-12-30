@@ -1,103 +1,121 @@
-# Lumina Folio · 寰宇书阁（宋刻新印 Song Edition）
+# 宋刻新印（Lumina Folio）
 
-全球免费、版权合规的电子书阅读器（桌面端 + Android 移动端）。基于 Electron + Capacitor + React + TypeScript，聚合 **15 个经实测验证的合法开放书源 + 自定义 OPDS 1.2/2.0**，支持自动过期临时缓存（7天 TTL / 300 MB LRU / 仅内存阅读）、应用内全文阅读、本地导入、摘录笔记与沉浸式排版。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
+**A minimal, local-first ebook reader for desktop and Android, built with Electron, React/Vite, and Capacitor 9.**
 
-A free, copyright-compliant desktop book reader aggregating five legal open sources, with in-app full-text reading, local import, annotations and an immersive reader. The current UI is **Scheme 3 · "Song Edition"**: xuan-paper tones, vermilion seals and wusilan rules, with offline-bundled Cormorant Garamond & Source Serif 4 fonts.
+## 项目定位与作用
 
-## 功能特性 / Features
+宋刻新印（Lumina Folio）是一款基于 **Electron + React/Vite + Capacitor 9** 的极简桌面与安卓双端纯本地电子书阅读框架。桌面端和安卓端共用一套 React + TypeScript 界面，帮助用户在自己的设备上导入、整理和阅读电子书，并记录阅读进度、书签与笔记。
 
-- **宋刻新印视觉**：宣纸 × 朱砂印章美学，乌丝栏界行；Cormorant Garamond 与 Source Serif 4 字体离线内置，无网络亦可排版。
-- **书脊墙（Book-Spine Wall）**：东方经典以布面书脊陈列，悬停/聚焦切换函套书志，点击书脊开卷阅读。
-- **竖排古籍（Vertical-RTL）**：中文典籍自右向左竖排阅读，滚动 / 分页 / 竖排三种排版一键切换。
-- **开放书源 + 自定义 OPDS**：内置 15 个合法开放书源（分「经典公版」「中文古籍」「开放教材与学术」三类）并支持添加/测试自定义 OPDS 1.2 / 2.0 书源，按快/慢源分档超时并行流式返回。
-- **自动过期临时缓存**：在线书籍默认 7 天 TTL + 300 MB LRU 自动清理，永不误删本地导入原件；可选「仅内存阅读（不落盘）」与一键清空临时缓存。
-- **章节智能切分**：支持多文件 Gutenberg EPUB 拼接与散文标题/纯罗马数字/剧本幕场切分，自动定位 Chapter I / 第一回 / ACT I 正文起读点。
-- **应用内阅读**：EPUB / HTML / TXT / Markdown 章节化渲染，PDF 画布阅读；正文经 XSS 消毒。
-- **本地导入**：拖拽或选择 `.epub` / `.pdf` / `.txt` / `.md`，自动提取 EPUB 元数据并入库。
-- **摘录与笔记**：高亮选段、批注，一键导出 Markdown。
-- **阅读统计**：进度记忆、读完标记、阅读时长与连续天数。
-- **沉浸体验**：4 主题 × 4 字体、字号/行距/版心可调、禅模式、TTS 朗读、中英双语界面。
+应用默认离线可用，书架数据和阅读记录保存在本地设备中。在线书源列表默认为空；如需扩展在线阅读，可由用户自行导入符合规范的自定义书源。开发者也可以在此框架上继续扩展阅读、排版或书源解析功能。
 
-## 免费合规书源 / Free & Compliant Sources
+## 核心特性
 
-| 分类 Category | 书源 Source | 说明 Content |
-| --- | --- | --- |
-| 经典公版小说 | Project Gutenberg、Internet Archive、Open Library、Standard Ebooks、Library of Congress | 公版全文直读或官方书目入口 |
-| 中文古籍与典籍 | 维基文库 Wikisource、书格 Shuge (`/portfolio`)、中国哲学书电子化计划 CText（简繁检索） | 中文古籍竖排直读、高清善本与官网入口 |
-| 开放教材与学术 | arXiv、OpenStax、Open Textbook Library (`?q=`)、Pressbooks Directory (OPDS 2.0)、DOAB、OAPEN、Google Books (free-ebooks) | 开放获取论文与 CC 许可大学教材（受限源默认关闭） |
-| 自定义书源 | OPDS 1.2 (Atom/XML) & OPDS 2.0 (JSON) | 设置内一键测速、添加与启停 |
+### 笔记式多章上下连续滚动
 
-受版权保护且未确认公开授权的书籍**不会**提供全文，仅展示正版书目与合法外部入口。
+- 默认采用连续上下滚动模式，将多个章节铺成连贯的长文，支持触控滑动与原生惯性滚动。
+- 接近章节边界时自动加载前后章节，实现跨章无缝衔接；滚动到新章节时自动更新当前章节和进度，并保存阅读位置，下次打开可继续阅读。
+- 偏好分页阅读的用户，可以点击屏幕中间打开阅读面板，切换到仿真、覆盖、平移或无动画等其他翻页模式。
 
-## 快捷键 / Keyboard Shortcuts
+### 极简沉浸排版与移动端适配
 
-| 按键 Key | 作用 Action |
+- 简洁的首页和阅读页，减少阅读时的干扰；Android 端通过 `WindowInsetsCompat` 适配状态栏、刘海和底部手势区域。
+- 提供护眼模式、夜间模式和多种阅读主题，可调整字号、字体、行距、段距和页边距，并可在纯白、宣纸、豆沙绿、纯黑等多种阅读背景中自由切换。
+- 悬浮「听」按钮，支持 TTS 语音朗读。
+- 三栏书内抽屉集中展示书籍详情、目录和笔记，支持书内全文检索、书签、划线高亮与批注，笔记可导出为 Markdown。
+- 支持中文竖排阅读和中英双语界面，PDF 使用独立画布阅读。
+
+### 纯本地导书
+
+- 支持导入 **EPUB、TXT、PDF、Markdown** 文件，导入后在双列书架中统一管理。
+- 自动识别章节、提取 EPUB 元数据，并对渲染的正文进行 XSS 消毒。
+- 内置少量经典公版示例书（含节选），安装后无需联网即可体验阅读。
+
+### 中立的自定义书源导入器
+
+- **默认空列表，零内置第三方在线书源。** 只有用户主动导入并启用书源后，才能使用对应的在线搜索。
+- 入口位于 **设置 → 自定义书源**，提供三种导入方式：**网络导入**（输入 URL）、**本地文件**（选择 `.json` 文件）、**粘贴 JSON**。
+- 兼容标准 **OPDS 1.2 / 2.0** 目录和**声明式 JSON 规则**。声明式规则只支持纯声明式选择器，不执行书源中的脚本；规则字段可参考 [`src/shared/types.ts`](src/shared/types.ts) 和 [`tests/customSources.test.ts`](tests/customSources.test.ts)。
+- 导入前可预览并勾选要添加的书源；导入后可按分组启用或停用，并进行单个或批量校验。
+- OPDS 搜索在缺少搜索链接、OpenSearch 描述文件不可用或根目录仅包含分类导航时，会尝试回退检索。
+- 在线阅读内容使用自动过期的临时缓存（默认 7 天、300 MB LRU），也可选择仅内存阅读或手动清空缓存。
+
+## 快速开始
+
+1. 打开应用，在书架上点击内置示例书，或导入自己的 EPUB、TXT、PDF、Markdown 文件。
+2. 在阅读页上下滑动即可连续阅读；点击屏幕中间可调整排版、切换阅读模式或打开目录。
+3. （可选）进入 **设置 → 自定义书源**，导入 OPDS 地址或 JSON 规则，勾选确认后启用。
+
+## 键盘快捷键
+
+| 按键 | 作用 |
 | --- | --- |
-| `Ctrl+K` | 聚焦全局搜索框 Focus global search |
-| `Ctrl+B` | 阅读器目录抽屉 Reader TOC drawer |
-| `Ctrl+F` | 书内全文搜索 In-book search |
-| `F11` | 禅模式开关 Toggle zen mode |
-| `Esc` | 关闭弹层/抽屉、退出禅模式 Close overlays / exit zen |
-| `←` / `→` | 分页模式翻页；PDF 上/下一页 Page turn (paginated) / PDF pages |
+| `Ctrl+K` | 聚焦书架搜索框 |
+| `Ctrl+B` | 打开或关闭阅读器目录抽屉 |
+| `Ctrl+F` | 书内全文搜索 |
+| `F11` | 切换禅模式 |
+| `Esc` | 关闭弹层或抽屉，退出禅模式 |
+| `←` / `→` | 分页模式翻页；PDF 上一页 / 下一页 |
 
-## 架构 / Architecture
+## 本地开发与打包
 
+### 桌面端
+
+安装 Node.js 和 npm，然后在项目根目录执行：
+
+```powershell
+npm install            # 安装依赖
+npm run typecheck      # TypeScript 类型检查
+npm test               # 运行单元与集成测试
+npm run build          # 构建 Electron 主进程和前端
+npm start              # 构建并启动桌面端
 ```
+
+只调试前端界面时，运行 `npm run dev:renderer`。已有构建产物时，可运行 `./scripts/launch.ps1` 启动；脚本会在产物缺失时自动构建。真实 Electron 冒烟测试可运行 `node tests/electron-smoke.mjs`，截图输出到 `test-artifacts/`。
+
+> 如果 Windows PowerShell 的执行策略阻止运行 `npm` 或 `npx`，请改用 `npm.cmd` 和 `npx.cmd`。
+
+### 安卓端
+
+需要 Node.js、**JDK 21**，以及 Android Studio（安装 **Android SDK Platform 37** 和对应的 Build-Tools）。配置 `JAVA_HOME` 和 `ANDROID_HOME`（Windows 默认 SDK 路径为 `%LOCALAPPDATA%\Android\Sdk`）。应用最低支持 Android 8.0（API 26）。
+
+在项目根目录执行：
+
+```powershell
+npm install
+npm run build
+npx cap sync android
+Push-Location android
+.\gradlew.bat assembleDebug
+Pop-Location
+
+# 也可以从项目根目录运行：
+# .\android\gradlew.bat -p android assembleDebug
+```
+
+也可以用 `npm run cap:sync` 一步完成前端构建与同步。生成的调试安装包位于 `android/app/build/outputs/apk/debug/app-debug.apk`。在 macOS 或 Linux 上，将最后一步替换为 `cd android && ./gradlew assembleDebug`。
+
+## 项目结构
+
+```text
 src/
-  main/            Electron 主进程 (esbuild → dist-electron/*.cjs)
-    providers/     5 个书源适配器 + 联邦搜索去重排序 (registry)
-    content/       EPUB/HTML/TXT/Markdown 解析、XSS 消毒、本地导入、缓存加载
-    store/         folio-state.json 原子持久化（书架/进度/摘录/设置/统计）
-    net/           fetch 封装：超时、缓存、URL 白名单
-    ipcHandlers.ts IPC 契约实现（参数校验 + 路径越界防护）
-  renderer/        React 19 + Tailwind 4 UI (vite → dist/)
-  shared/          类型、常量、IPC 通道契约
+  main/            Electron 主进程：本地导书、格式解析、书源解析与本地存储
+  mobile/          Capacitor 适配层：Android 网络、存储与生命周期
+  renderer/        React 界面：书架、阅读器、笔记与设置
+  shared/          共享类型、常量、示例书与自定义书源解析
+android/           Capacitor Android 工程
+scripts/           启动脚本
+tests/             自动化测试
 ```
 
-用户数据存于 Electron `userData` 目录：`folio-state.json`（状态）与 `books/`（书籍缓存）。
+桌面端的书架、进度、笔记和设置保存在 Electron `userData` 目录的 `folio-state.json` 中，书籍数据保存在同级的 `books/` 目录。
 
-## 开发与测试 / Dev, Test & Build
+## 合规与免责声明
 
-Windows PowerShell 5.1 请使用 `npm.cmd` / `npx.cmd`（ExecutionPolicy 会拦截 `.ps1` 版 npm）。
+- 本软件仅为通用的电子书阅读与协议解析框架，不预装、不提供、不托管任何第三方在线书源，也不提供任何版权受限的书籍内容。
+- 软件内置的示例书仅为公版作品或其节选。仓库中保留的部分历史书源适配代码默认处于停用状态，不会作为预装书源提供给用户。
+- 用户自行导入的外部书源及文件，其内容、可用性、安全性和合法性由导入者自行判断。**用户须自行承担导入和使用外部书源的合规责任**，仅可访问公版内容、获得授权的内容或依法允许使用的内容，并遵守适用法律法规及相关服务条款。
+- 本项目与用户自行导入的任何第三方书源均无隶属或合作关系。在线阅读缓存由用户设备按需生成，本项目不运营在线内容服务器。
 
-```powershell
-npm.cmd install            # 安装依赖 install deps
-npm.cmd run dev:renderer   # 仅渲染层热更新 renderer-only dev (vite)
-npm.cmd run build          # 构建主进程 + 渲染层 build main + renderer
-npm.cmd test               # Vitest 单元/集成测试 unit/integration tests
-npm.cmd run typecheck      # tsc --noEmit
-node tests/electron-smoke.mjs   # 真实 Electron 冒烟测试 + CDP 截图 live smoke + screenshots
-```
+## 开源协议
 
-冒烟测试驱动真实 Electron + CDP，输出 5 张截图到 `test-artifacts/`：`song-discover`（发现页 + 书脊墙）、`song-search`（联邦搜索）、`song-reader-en`（英文正文自动定位 Chapter 1）、`song-reader-zh-vertical`（道德經竖排古籍）、`song-bookshelf`（书阁）。全部步骤通过且 0 未捕获 JS 异常时退出码为 0。
-
-## 一键启动 / One-click Launch
-
-```powershell
-npm.cmd start              # 构建并启动桌面端 build + launch desktop
-.\scripts\launch.ps1       # 缺失产物时自动构建，然后启动 auto-build if needed, then launch
-```
-
-## 安卓端构建 / Android (Capacitor)
-
-项目已通过 Capacitor 封装为完整可同步的 Android 工程（`android/`），通过 `PlatformAdapter` 自动切换 Electron IPC 与 Capacitor 原生能力（`CapacitorHttp` 免 CORS 直连全部 17 个书源与 OPDS、`Filesystem` 7 天 TTL / 300 MB LRU 临时缓存、`Preferences` 持久化、`Browser` 官方外链，以及竖屏单手底栏与触摸翻页交互）。
-
-```powershell
-npm.cmd run cap:sync       # 构建前端并同步到 android/
-```
-
-**生成 APK 所需环境（本地机器需安装）**：
-1. 安装 **JDK 17+**（如 Eclipse Temurin 17）并配置 `JAVA_HOME`。
-2. 安装 **Android Studio**（含 Android SDK Platform 35 与 Build-Tools），配置 `ANDROID_HOME`（默认 `%LOCALAPPDATA%\Android\Sdk`）。
-3. 在项目目录执行：
-   ```powershell
-   cd android
-   .\gradlew.bat assembleDebug
-   ```
-   生成的安装包位于 `android\app\build\outputs\apk\debug\app-debug.apk`（亦可直接用 Android Studio 打开 `android/` 目录一键真机运行或打包 Release APK）。
-
----
-
-## English Summary
-
-**Lumina Folio (寰宇书阁)** is an Electron + React + TypeScript desktop reader for free, copyright-compliant books, now wearing the **Song Edition (宋刻新印)** skin: xuan-paper & vermilion-seal aesthetic with offline-bundled Cormorant Garamond and Source Serif 4 fonts, an interactive **Book-Spine Wall (书脊墙)** for the Chinese classics, and an authentic **Vertical-RTL (竖排古籍)** reading mode. It federates search across Project Gutenberg, Wikisource, Internet Archive (unrestricted texts only), Open Library and arXiv, deduplicates and ranks results with readable public-domain/open-access entries first, and renders EPUB/HTML/TXT/Markdown as sanitized chapters plus PDF via canvas. The parser auto-detects the Chapter 1 / 第一回 body start (skipping prefaces, contents and illustration walls) and splits oversized EPUB chapters. Copyrighted titles without confirmed open access are catalog-only with legal external links. Features: local import (`.epub/.pdf/.txt/.md`), highlights & notes with Markdown export, reading progress/stats/streaks, 4 themes × 4 fonts, zen mode, TTS, bilingual zh/en UI. State persists atomically in the Electron `userData` dir. Run `npm.cmd test`, `npm.cmd run typecheck`, and `node tests/electron-smoke.mjs` (CDP-driven live smoke capturing 5 screenshots — song-discover / song-search / song-reader-en / song-reader-zh-vertical / song-bookshelf — in `test-artifacts/`); launch via `npm.cmd start` or `.\scripts\launch.ps1`.
+本项目代码基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。第三方依赖和公版示例作品分别遵循其各自的许可或版权状态。

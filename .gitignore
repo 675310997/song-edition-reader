@@ -7,3 +7,14 @@ release/
 test-artifacts/
 .DS_Store
 Thumbs.db
+
+# Android local configuration and build artifacts
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Local environment variables
+.env
+.env.*
