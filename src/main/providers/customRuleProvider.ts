@@ -564,18 +564,40 @@ async function fetchOneChapterHtml(
   return wrapPlainText(combined);
 }
 
+function isRetryableChapterError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (typeof status === 'number') {
+    return status === 429 || status === 408 || (status >= 500 && status <= 599);
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return !/无效(?:网址|章节网址)/.test(msg);
+}
+
 export async function fetchCustomRuleOneChapter(
   chapterUrl: string,
   title: string,
   index: number,
   rule: CustomRuleSource,
-  opts?: { nextChapterUrl?: string; signal?: AbortSignal },
+  opts?: { nextChapterUrl?: string; signal?: AbortSignal; retries?: number },
 ): Promise<ChapterContent> {
   if (!isPublicSourceUrl(chapterUrl)) throw new Error('无效章节网址');
-  const rawHtml = await fetchOneChapterHtml({ title, url: chapterUrl }, rule, opts?.nextChapterUrl, opts?.signal);
-  const sanitized = sanitizeBookHtml(rawHtml || '<p></p>');
-  const ch = chapterFromHtml(title || ('第 ' + (index + 1) + ' 章'), sanitized, index);
-  return { ...ch, sourceUrl: chapterUrl, loaded: true };
+  const maxRetries = Math.max(0, opts?.retries ?? 2);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    opts?.signal?.throwIfAborted();
+    try {
+      const rawHtml = await fetchOneChapterHtml({ title, url: chapterUrl }, rule, opts?.nextChapterUrl, opts?.signal);
+      const sanitized = sanitizeBookHtml(rawHtml || '<p></p>');
+      const ch = chapterFromHtml(title || ('第 ' + (index + 1) + ' 章'), sanitized, index);
+      return { ...ch, sourceUrl: chapterUrl, loaded: true };
+    } catch (err) {
+      opts?.signal?.throwIfAborted();
+      lastErr = err;
+      if (attempt >= maxRetries || !isRetryableChapterError(err)) throw err;
+      await sleep(400 * (attempt + 1) * (attempt + 1), opts?.signal);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('章节加载失败');
 }
 
 export async function fetchCustomRuleChapters(

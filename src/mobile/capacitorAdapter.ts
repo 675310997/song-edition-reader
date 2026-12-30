@@ -398,6 +398,22 @@ export function createCapacitorAdapter(): PlatformAdapter {
   const downloadProgressListeners = new Set<(event: BookDownloadProgressEvent) => void>();
   const activeMobileDownloads = new Map<string, AbortController>();
   const inFlightMobileChapters = new Map<string, Promise<ChapterContent>>();
+  const activeMobileContent = new Map<string, LoadedBookContent>();
+  const mobilePersistChains = new Map<string, Promise<void>>();
+  const queueMobilePersist = (bookId: string, content: LoadedBookContent, cacheSettings: CacheSettings) => {
+    const prev = mobilePersistChains.get(bookId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => cache.writeCachedBook(content, undefined, cacheSettings)).catch(() => {});
+    mobilePersistChains.set(bookId, next);
+    next.finally(() => {
+      if (mobilePersistChains.get(bookId) === next) mobilePersistChains.delete(bookId);
+    });
+    return next;
+  };
+  const waitMobileMs = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+    if (ms <= 0 || signal?.aborted) { resolve(); return; }
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
   let searchSeq = 0;
 
   const importListeners = new Set<(event: CustomSourceImportProgressEvent) => void>();
@@ -604,9 +620,11 @@ export function createCapacitorAdapter(): PlatformAdapter {
 
         const cached = await cache.readCachedBook(book.id, cacheSettings);
         if (cached) {
-          progress('ready', '已就绪', 100);
-          return book.source === 'local'
+          const out = book.source === 'local'
             ? { ...cached.content, title: book.title, authors: [...book.authors] } : cached.content;
+          activeMobileContent.set(book.id, out);
+          progress('ready', '已就绪', 100);
+          return out;
         }
 
         let chapters: ChapterContent[] = [];
@@ -688,6 +706,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
           fromCache: false,
           startChapterIndex: pdf ? undefined : detectStartChapterIndex(chapters, book.title),
         };
+        activeMobileContent.set(book.id, result);
         await cache.writeCachedBook(result, pdf, cacheSettings);
         progress('ready', '已就绪', 100);
         return result;
@@ -702,6 +721,169 @@ export function createCapacitorAdapter(): PlatformAdapter {
       return () => progressListeners.delete(cb);
     },
 
+    async loadBookChapter(book: BookRecord, chapterIndex: number): Promise<ChapterContent> {
+      const key = book.id + ':' + chapterIndex;
+      const existing = inFlightMobileChapters.get(key);
+      if (existing) return existing;
+      const work = (async () => {
+        const content = activeMobileContent.get(book.id) ?? await this.loadBook(book);
+        activeMobileContent.set(book.id, content);
+        const ch = content.chapters[chapterIndex];
+        if (!ch) throw new Error('章节索引超出范围');
+        if (ch.loaded !== false && ch.html) return ch;
+        if (book.source !== 'custom_rule' || !ch.sourceUrl) return ch;
+        const rule = cachedSources.customRuleSources.find((item) => item.id === book.customSourceId);
+        if (!rule) throw new Error('未找到对应的自定义规则');
+        const nextChapterUrl = content.chapters[chapterIndex + 1]?.sourceUrl;
+        const fetched = await fetchCustomRuleOneChapter(ch.sourceUrl, ch.title, chapterIndex, rule, { nextChapterUrl, retries: 2 });
+        const latest = activeMobileContent.get(book.id) ?? content;
+        const updatedChapters = latest.chapters.slice();
+        updatedChapters[chapterIndex] = fetched;
+        const updated: LoadedBookContent = {
+          ...latest,
+          chapters: updatedChapters,
+          totalWords: updatedChapters.reduce((n, c) => n + c.wordCount, 0),
+        };
+        activeMobileContent.set(book.id, updated);
+        const cacheSettings = await getCacheSettings();
+        void queueMobilePersist(book.id, updated, cacheSettings);
+        return fetched;
+      })();
+      inFlightMobileChapters.set(key, work);
+      work.finally(() => {
+        if (inFlightMobileChapters.get(key) === work) inFlightMobileChapters.delete(key);
+      });
+      return work;
+    },
+
+    async downloadAllChapters(book: BookRecord): Promise<LoadedBookContent> {
+      activeMobileDownloads.get(book.id)?.abort();
+      const controller = new AbortController();
+      activeMobileDownloads.set(book.id, controller);
+      const emit = (ev: BookDownloadProgressEvent) => {
+        downloadProgressListeners.forEach((cb) => {
+          try { cb(ev); } catch {}
+        });
+      };
+      try {
+        const content = activeMobileContent.get(book.id) ?? await this.loadBook(book);
+        activeMobileContent.set(book.id, content);
+        const total = content.chapters.length;
+        if (book.source !== 'custom_rule') {
+          emit({ bookId: book.id, loaded: total, total, failed: 0, done: true });
+          return content;
+        }
+        const rule = cachedSources.customRuleSources.find((item) => item.id === book.customSourceId);
+        if (!rule) throw new Error('未找到对应的自定义规则');
+        const cacheSettings = await getCacheSettings();
+        const chapters = content.chapters.slice();
+        const pendingIndices: number[] = [];
+        let loaded = 0;
+        for (let i = 0; i < chapters.length; i += 1) {
+          if (chapters[i].loaded === false && chapters[i].sourceUrl) pendingIndices.push(i);
+          else loaded += 1;
+        }
+        emit({ bookId: book.id, loaded, total, failed: 0 });
+        const BATCH = 3;
+        let dirty = 0;
+        const failedFirstPass: number[] = [];
+        for (let i = 0; i < pendingIndices.length; i += BATCH) {
+          if (controller.signal.aborted) break;
+          const slice = pendingIndices.slice(i, i + BATCH);
+          let batchErrors = 0;
+          const fetched = await Promise.all(slice.map(async (idx) => {
+            const ch = chapters[idx];
+            const nextChapterUrl = chapters[idx + 1]?.sourceUrl;
+            try {
+              return await fetchCustomRuleOneChapter(ch.sourceUrl!, ch.title, idx, rule, {
+                nextChapterUrl,
+                signal: controller.signal,
+                retries: 2,
+              });
+            } catch {
+              batchErrors += 1;
+              return ch;
+            }
+          }));
+          fetched.forEach((ch, offset) => {
+            const idx = slice[offset];
+            if (ch.loaded !== false) {
+              chapters[idx] = ch;
+              loaded += 1;
+              dirty += 1;
+            } else {
+              failedFirstPass.push(idx);
+            }
+          });
+          emit({ bookId: book.id, loaded, total, failed: failedFirstPass.length });
+          if (dirty >= 50) {
+            dirty = 0;
+            const snap: LoadedBookContent = {
+              ...content,
+              chapters: chapters.slice(),
+              totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+            };
+            activeMobileContent.set(book.id, snap);
+            await queueMobilePersist(book.id, snap, cacheSettings);
+          }
+          if (i + BATCH < pendingIndices.length && !controller.signal.aborted) {
+            await waitMobileMs(batchErrors > 0 ? 600 : 120, controller.signal);
+          }
+        }
+        if (failedFirstPass.length > 0 && !controller.signal.aborted) {
+          let remainingFailed = failedFirstPass.length;
+          for (const idx of failedFirstPass) {
+            if (controller.signal.aborted) break;
+            const ch = chapters[idx];
+            if (!ch?.sourceUrl || ch.loaded !== false) continue;
+            const nextChapterUrl = chapters[idx + 1]?.sourceUrl;
+            try {
+              const retried = await fetchCustomRuleOneChapter(ch.sourceUrl, ch.title, idx, rule, {
+                nextChapterUrl,
+                signal: controller.signal,
+                retries: 2,
+              });
+              chapters[idx] = retried;
+              loaded += 1;
+              remainingFailed -= 1;
+              dirty += 1;
+              emit({ bookId: book.id, loaded, total, failed: remainingFailed });
+            } catch {
+              // Keep unloaded so user can retry individually or resume later.
+            }
+            if (!controller.signal.aborted) await waitMobileMs(250, controller.signal);
+          }
+        }
+        const finalFailed = chapters.filter((c) => c.loaded === false && c.sourceUrl).length;
+        const finalContent: LoadedBookContent = {
+          ...content,
+          chapters,
+          totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
+        };
+        activeMobileContent.set(book.id, finalContent);
+        if (dirty > 0) {
+          await queueMobilePersist(book.id, finalContent, cacheSettings);
+        }
+        emit({ bookId: book.id, loaded, total, failed: finalFailed, done: true, canceled: controller.signal.aborted });
+        return finalContent;
+      } finally {
+        if (activeMobileDownloads.get(book.id) === controller) activeMobileDownloads.delete(book.id);
+      }
+    },
+
+    async cancelDownloadAll(bookId: string): Promise<void> {
+      const ctrl = activeMobileDownloads.get(bookId);
+      if (ctrl) {
+        ctrl.abort();
+        activeMobileDownloads.delete(bookId);
+      }
+    },
+
+    onBookDownloadProgress(cb) {
+      downloadProgressListeners.add(cb);
+      return () => downloadProgressListeners.delete(cb);
+    },
+
     async readPdfBytes(bookId: string) {
       return cache.readPdfBytes(bookId);
     },
@@ -711,6 +893,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
     },
 
     async cacheClear() {
+      activeMobileContent.clear();
       return cache.clearOnlineCache(await getCacheSettings());
     },
 

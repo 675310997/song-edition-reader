@@ -291,7 +291,11 @@ export function createCapacitorCache() {
         await removeCorruptEntry(key);
         return null;
       }
-    } else if (!Array.isArray(parsed.chapters) || parsed.chapters.length === 0) {
+    } else if (
+      !Array.isArray(parsed.chapters)
+      || parsed.chapters.length === 0
+      || (parsed.source === 'custom_rule' && parsed.chapters.every((c) => !c.sourceUrl))
+    ) {
       await removeCorruptEntry(key);
       return null;
     }

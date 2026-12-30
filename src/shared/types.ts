@@ -301,6 +301,7 @@ export interface BookDownloadProgressEvent {
   bookId: string;
   loaded: number;
   total: number;
+  failed?: number;
   done?: boolean;
   canceled?: boolean;
   error?: string;

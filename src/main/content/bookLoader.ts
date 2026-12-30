@@ -123,7 +123,6 @@ export async function loadBookContent(
             }
           } else if (cached.chapters?.length) {
             const isLegacyTruncatedCustom = book.source === 'custom_rule'
-              && cached.chapters.length === 40
               && cached.chapters.every(c => !c.sourceUrl);
             if (!isLegacyTruncatedCustom) {
               await touch(bytes.length);
@@ -304,16 +303,25 @@ export async function loadBookChapter(
   return work;
 }
 
+function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+}
+
 export async function downloadAllBookChapters(
   book: BookRecord,
   booksDir: string,
   signal?: AbortSignal,
-  opts: LoadOptions & { onDownloadProgress?: (event: BookDownloadProgressEvent) => void } = {},
+  opts: LoadOptions & { onDownloadProgress?: (event: BookDownloadProgressEvent) => void; batchDelayMs?: number } = {},
 ): Promise<LoadedBookContent> {
   const content = await loadBookContent(book, booksDir, signal, opts);
   const total = content.chapters.length;
   if (book.source !== 'custom_rule') {
-    opts.onDownloadProgress?.({ bookId: book.id, loaded: total, total, done: true });
+    opts.onDownloadProgress?.({ bookId: book.id, loaded: total, total, failed: 0, done: true });
     return content;
   }
   const rule = (opts.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
@@ -329,21 +337,25 @@ export async function downloadAllBookChapters(
       loaded += 1;
     }
   }
-  opts.onDownloadProgress?.({ bookId: book.id, loaded, total });
+  opts.onDownloadProgress?.({ bookId: book.id, loaded, total, failed: 0 });
 
-  const BATCH = 5;
+  const BATCH = 3;
+  const baseDelay = opts.batchDelayMs ?? 120;
   let dirtySinceSave = 0;
+  const failedFirstPass: number[] = [];
+
   try {
     for (let i = 0; i < pendingIndices.length; i += BATCH) {
       if (signal?.aborted) break;
       const slice = pendingIndices.slice(i, i + BATCH);
+      let batchErrors = 0;
       const fetched = await Promise.all(slice.map(async (idx) => {
         const ch = chapters[idx];
         const nextChapterUrl = chapters[idx + 1]?.sourceUrl;
         try {
-          return await fetchCustomRuleOneChapter(ch.sourceUrl!, ch.title, idx, rule, { nextChapterUrl, signal });
+          return await fetchCustomRuleOneChapter(ch.sourceUrl!, ch.title, idx, rule, { nextChapterUrl, signal, retries: 2 });
         } catch {
-          if (signal?.aborted) return ch;
+          batchErrors += 1;
           return ch;
         }
       }));
@@ -353,10 +365,12 @@ export async function downloadAllBookChapters(
           chapters[idx] = ch;
           loaded += 1;
           dirtySinceSave += 1;
+        } else {
+          failedFirstPass.push(idx);
         }
       });
-      opts.onDownloadProgress?.({ bookId: book.id, loaded, total });
-      if (dirtySinceSave >= 25) {
+      opts.onDownloadProgress?.({ bookId: book.id, loaded, total, failed: failedFirstPass.length });
+      if (dirtySinceSave >= 50) {
         dirtySinceSave = 0;
         await persistBookContent(book, {
           ...content,
@@ -364,8 +378,34 @@ export async function downloadAllBookChapters(
           totalWords: chapters.reduce((n, c) => n + c.wordCount, 0),
         }, booksDir, opts);
       }
+      if (i + BATCH < pendingIndices.length && !signal?.aborted) {
+        await waitMs(batchErrors > 0 ? Math.max(baseDelay, 600) : baseDelay, signal);
+      }
+    }
+
+    // Automatic gentle retry pass for any chapters that failed due to transient rate-limiting.
+    if (failedFirstPass.length > 0 && !signal?.aborted) {
+      let remainingFailed = failedFirstPass.length;
+      for (const idx of failedFirstPass) {
+        if (signal?.aborted) break;
+        const ch = chapters[idx];
+        if (!ch?.sourceUrl || ch.loaded !== false) continue;
+        const nextChapterUrl = chapters[idx + 1]?.sourceUrl;
+        try {
+          const retried = await fetchCustomRuleOneChapter(ch.sourceUrl, ch.title, idx, rule, { nextChapterUrl, signal, retries: 2 });
+          chapters[idx] = retried;
+          loaded += 1;
+          remainingFailed -= 1;
+          dirtySinceSave += 1;
+          opts.onDownloadProgress?.({ bookId: book.id, loaded, total, failed: remainingFailed });
+        } catch {
+          // Keep unloaded so user can retry individually or resume full-book cache later.
+        }
+        if (!signal?.aborted) await waitMs(Math.min(300, baseDelay * 2), signal);
+      }
     }
   } finally {
+    const finalFailed = chapters.filter((c) => c.loaded === false && c.sourceUrl).length;
     const finalContent: LoadedBookContent = {
       ...content,
       chapters,
@@ -378,6 +418,7 @@ export async function downloadAllBookChapters(
       bookId: book.id,
       loaded,
       total,
+      failed: finalFailed,
       done: true,
       canceled: Boolean(signal?.aborted),
     });

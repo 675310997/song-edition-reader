@@ -434,4 +434,58 @@ describe('Unlimited Full TOC, On-Demand Chapter Loading & Full-Length Chapters',
     expect(ch.plainText).toContain('第三页正文内容');
     expect(ch.plainText.length).toBeGreaterThan(4500);
   });
+
+  it('loads and downloads a 250-chapter novel (>600,000 chars) completely past 100k words, recovering from transient HTTP 429', async () => {
+    const TOTAL = 250;
+    const para = '大奉京城风云再起，许七安提刀立于长街之上，目光如炬，静待黎明破晓。'.repeat(85); // ~2475 chars/chapter -> >618,000 chars total
+    const tocLinks = Array.from({ length: TOTAL }, (_, i) => `<li><a href="/ch/${i + 1}.html">第${i + 1}章</a></li>`).join('');
+    const seenAttempts = new Map<number, number>();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/book/big')) {
+        return new Response(`<ul class="toc">${tocLinks}</ul>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      const m = /\/ch\/(\d+)\.html$/.exec(url);
+      if (m) {
+        const n = Number(m[1]);
+        const prev = seenAttempts.get(n) ?? 0;
+        seenAttempts.set(n, prev + 1);
+        if (n >= 40 && n <= 44 && prev === 0) {
+          return new Response('Too Many Requests', { status: 429 });
+        }
+        return new Response(`<div id="content"><p>第${n}章正文：</p><p>${para}</p></div>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    }));
+
+    const rule: CustomRuleSource = {
+      id: 'rule-big-600k',
+      name: '大书全本测试源',
+      baseUrl: 'https://big.example.org',
+      enabled: true,
+      search: { url: '/s?q={{key}}', list: '.item', title: 'a@text', bookUrl: 'a@href' },
+      toc: { list: '.toc li', title: 'a@text', url: 'a@href' },
+      content: { body: '#content@p@text' },
+    };
+
+    const book = makeBook('custom_rule:rule-big-600k:big', rule.id, 'https://big.example.org/book/big');
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'song-big-book-'));
+    try {
+      const downloaded = await downloadAllBookChapters(book, tmpDir, undefined, {
+        customRuleSources: [rule],
+        batchDelayMs: 0,
+      });
+      expect(downloaded.chapters).toHaveLength(TOTAL);
+      expect(downloaded.chapters.every((c) => c.loaded !== false)).toBe(true);
+      expect(downloaded.totalWords).toBeGreaterThan(600_000);
+      expect(downloaded.chapters[41].plainText).toContain('第42章正文');
+      expect(downloaded.chapters[TOTAL - 1].plainText).toContain(`第${TOTAL}章正文`);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

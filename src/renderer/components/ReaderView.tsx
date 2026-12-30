@@ -304,7 +304,7 @@ export function ReaderView() {
 
 function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { kind: 'ready' }> }) {
   const {
-    readerTargetChapter, clearReaderTargetChapter, closeReader, ensureChapterLoaded, bookDownloadProgress, downloadFullBook, cancelFullBookDownload, settings, updateSettings,
+    readerTargetChapter, clearReaderTargetChapter, closeReader, ensureChapterLoaded, failedChapterIndices, retryChapterLoad, bookDownloadProgress, downloadFullBook, cancelFullBookDownload, settings, updateSettings,
     libraryMap, toggleShelf, openBookDetail, annotations, saveAnnotation, deleteAnnotation, saveProgress, addToast,
   } = useAppStore();
   const { book: activeBook, content: loadedContent } = readerState;
@@ -333,9 +333,7 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     return chapterBody(activeChapter.html, activeChapter.title, activeBook.title);
   }, [activeChapter, activeBook.title, zh]);
 
-  useEffect(() => {
-    if (!isPdf) void ensureChapterLoaded(chapterIndex);
-  }, [activeBook.id, chapterIndex, isPdf, ensureChapterLoaded]);
+  // Keep initial chapter & continuous-scroll window chapters fetched on demand.
   const isSaved = Boolean(saved);
   useEffect(() => { clearReaderTargetChapter(); }, [clearReaderTargetChapter]);
 
@@ -425,6 +423,15 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     createInitialWindow(initialChapterIndex, totalChapters));
   const streamWindowRef = useRef(streamWindow);
   streamWindowRef.current = streamWindow;
+
+  useEffect(() => {
+    if (isPdf) return;
+    if (layout === 'vertical') {
+      void ensureChapterLoaded(Math.min(chapterIndex, streamWindow.start), Math.max(chapterIndex, streamWindow.end));
+    } else {
+      void ensureChapterLoaded(chapterIndex);
+    }
+  }, [activeBook.id, chapterIndex, layout, streamWindow.start, streamWindow.end, isPdf, ensureChapterLoaded]);
   const sectionRefs = useRef<Map<number, HTMLElement>>(new Map());
   const pendingAnchorRef = useRef<{ chapterIndex: number; beforeTop: number } | null>(null);
   const programmaticTargetRef = useRef<{ chapterIndex: number; scrollFraction: number } | null>(null);
@@ -2198,12 +2205,27 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
                         {item.title && <h1 className="font-display font-semibold">{item.title}</h1>}
                       </div>
                     )}
-                    <div
-                      lang={loadedContent.language || activeBook.language}
-                      className={proseClasses}
-                      style={activeFontChoice.family ? { fontFamily: activeFontChoice.family } : undefined}
-                      dangerouslySetInnerHTML={{ __html: item.html }}
-                    />
+                    {loadedContent.chapters[item.index]?.loaded === false && failedChapterIndices.has(item.index) ? (
+                      <div className="my-8 py-6 text-center">
+                        <p className="text-[13px] text-[var(--folio-muted)] mb-3">
+                          {zh ? '本章加载失败，可能是书源限流或网络波动' : 'Failed to load chapter'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void retryChapterLoad(item.index)}
+                          className="h-8 px-4 rounded-full border border-[#B5322A]/50 text-[12px] text-[#B5322A] hover:bg-[var(--folio-accent-soft)] cursor-pointer"
+                        >
+                          {zh ? '点击重试本章' : 'Retry chapter'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        lang={loadedContent.language || activeBook.language}
+                        className={proseClasses}
+                        style={activeFontChoice.family ? { fontFamily: activeFontChoice.family } : undefined}
+                        dangerouslySetInnerHTML={{ __html: item.html }}
+                      />
+                    )}
                   </section>
                 ))}
                 {totalChapters > 0 && streamWindow.end === totalChapters - 1 && (
@@ -2968,7 +2990,7 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
                               onClick={() => void downloadFullBook()}
                               className="h-6 px-2.5 rounded-full border border-[#B5322A]/50 text-[11px] text-[#B5322A] hover:bg-[var(--folio-accent-soft)] cursor-pointer"
                             >
-                              全本缓存
+                              {loadedContent.chapters.some(c => c.loaded !== false) && loadedContent.chapters.some(c => c.loaded === false) ? '继续缓存' : '全本缓存'}
                             </button>
                           </>
                         )}

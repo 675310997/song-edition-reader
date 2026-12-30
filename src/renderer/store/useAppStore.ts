@@ -105,7 +105,9 @@ export interface AppContextValue {
   openBook: (book: BookRecord, targetChapterIndex?: number) => Promise<void>;
   retryOpenBook: () => Promise<void>;
   closeReader: () => void;
-  ensureChapterLoaded: (chapterIndex: number) => Promise<void>;
+  ensureChapterLoaded: (chapterIndex: number, windowEnd?: number) => Promise<void>;
+  failedChapterIndices: Set<number>;
+  retryChapterLoad: (chapterIndex: number) => Promise<void>;
   bookDownloadProgress: BookDownloadProgressEvent | null;
   downloadFullBook: () => Promise<void>;
   cancelFullBookDownload: () => Promise<void>;
@@ -422,12 +424,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     activeBookLoadSeqRef.current += 1;
     setReaderState({ kind: 'idle' });
     setReaderTargetChapter(null);
+    setFailedChapterIndices(new Set());
     const prev = previousViewRef.current;
     setViewState(prev === 'reader' ? 'bookshelf' : prev);
     void refreshStats();
   }, [refreshStats]);
 
   const [bookDownloadProgress, setBookDownloadProgress] = useState<BookDownloadProgressEvent | null>(null);
+  const [failedChapterIndices, setFailedChapterIndices] = useState<Set<number>>(() => new Set());
   const loadingChapterKeysRef = useRef<Set<string>>(new Set());
   const readerStateRef = useRef(readerState);
   readerStateRef.current = readerState;
@@ -444,6 +448,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const key = book.id + ':' + idx;
     if (loadingChapterKeysRef.current.has(key)) return;
     loadingChapterKeysRef.current.add(key);
+    setFailedChapterIndices((prev) => {
+      if (!prev.has(idx)) return prev;
+      const next = new Set(prev);
+      next.delete(idx);
+      return next;
+    });
     try {
       const fetched = await api.loadBookChapter(book, idx);
       setReaderState((prev) => {
@@ -462,19 +472,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
     } catch {
-      // Keep placeholder so user can retry on next scroll/tap.
+      setFailedChapterIndices((prev) => {
+        if (prev.has(idx)) return prev;
+        const next = new Set(prev);
+        next.add(idx);
+        return next;
+      });
     } finally {
       loadingChapterKeysRef.current.delete(key);
     }
   }, []);
 
-  const ensureChapterLoaded = useCallback(async (chapterIndex: number) => {
+  const retryChapterLoad = useCallback(async (chapterIndex: number) => {
+    const curState = readerStateRef.current;
+    if (curState.kind !== 'ready') return;
+    const { book, content } = curState;
+    if (chapterIndex < 0 || chapterIndex >= content.chapters.length) return;
+    await fetchOneChapter(book, chapterIndex);
+  }, [fetchOneChapter]);
+
+  const ensureChapterLoaded = useCallback(async (chapterIndex: number, windowEnd?: number) => {
     const curState = readerStateRef.current;
     if (curState.kind !== 'ready') return;
     const { book, content } = curState;
     if (content.format === 'pdf' || book.source !== 'custom_rule') return;
-    const indices = [chapterIndex, chapterIndex + 1, chapterIndex + 2, chapterIndex + 3]
-      .filter((i) => i >= 0 && i < content.chapters.length && content.chapters[i]?.loaded === false);
+    const start = Math.max(0, chapterIndex);
+    const end = Math.min(content.chapters.length - 1, Math.max(start, windowEnd ?? start) + 3);
+    const indices: number[] = [];
+    for (let i = start; i <= end; i += 1) {
+      if (content.chapters[i]?.loaded === false) indices.push(i);
+    }
     if (!indices.length) return;
     const [first, ...rest] = indices;
     await fetchOneChapter(book, first);
@@ -490,7 +517,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const updated = await api.downloadAllChapters(book);
       setReaderState((prev) => (prev.kind === 'ready' && prev.book.id === book.id ? { ...prev, content: updated } : prev));
-      addToast('全本缓存已完成', 'success');
+      setFailedChapterIndices(new Set());
+      const remaining = updated.chapters.filter((c) => c.loaded === false && c.sourceUrl).length;
+      const total = updated.chapters.length;
+      if (remaining === 0) {
+        addToast('全本缓存已完成', 'success');
+      } else {
+        addToast('已缓存 ' + (total - remaining) + '/' + total + ' 章，剩余 ' + remaining + ' 章可再次点击继续缓存', 'info');
+      }
     } catch (err) {
       addToast(err instanceof Error ? err.message : '全本缓存失败', 'error');
     } finally {
@@ -1021,6 +1055,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       retryOpenBook,
       closeReader,
       ensureChapterLoaded,
+      failedChapterIndices,
+      retryChapterLoad,
       bookDownloadProgress,
       downloadFullBook,
       cancelFullBookDownload,

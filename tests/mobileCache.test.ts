@@ -526,4 +526,34 @@ describe('createCapacitorCache (disk-backed with mocked Capacitor Filesystem)', 
     expect(Buffer.from(await cache.readLocalImport(rel)).equals(Buffer.from(bytes))).toBe(true);
     await expect(cache.readLocalImport('../etc/passwd')).rejects.toThrow();
   });
+
+  it('auto-invalidates legacy custom_rule caches missing sourceUrl (old 40-chapter ~100k-word cap)', async () => {
+    const cache = createCapacitorCache();
+    const legacy = makeContent('custom_rule:rule-old:book1', {
+      source: 'custom_rule',
+      chapters: Array.from({ length: 40 }, (_, i) => ({
+        id: `ch-${i}`,
+        index: i,
+        title: `第${i + 1}章`,
+        html: '<p>正文内容</p>',
+        plainText: '正文内容',
+        wordCount: 2500,
+      })),
+    });
+    await cache.writeCachedBook(legacy, undefined, diskSettings);
+    const hit = await cache.readCachedBook('custom_rule:rule-old:book1', diskSettings);
+    expect(hit).toBeNull();
+
+    const modern = makeContent('custom_rule:rule-old:book2', {
+      source: 'custom_rule',
+      chapters: [
+        { id: 'ch-0', index: 0, title: '第1章', html: '<p>正文</p>', plainText: '正文', wordCount: 2, sourceUrl: 'https://example.org/1.html', loaded: true },
+        { id: 'ch-1', index: 1, title: '第2章', html: '', plainText: '', wordCount: 0, sourceUrl: 'https://example.org/2.html', loaded: false },
+      ],
+    });
+    await cache.writeCachedBook(modern, undefined, diskSettings);
+    const validHit = await cache.readCachedBook('custom_rule:rule-old:book2', diskSettings);
+    expect(validHit?.content.chapters).toHaveLength(2);
+    expect(validHit?.content.chapters[1].loaded).toBe(false);
+  });
 });
