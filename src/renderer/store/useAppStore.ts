@@ -29,6 +29,7 @@ import type {
   ReadingStats,
   SearchLanguageFilter,
   SearchStreamEvent,
+  SourceHealthResult,
 } from '../../shared/types';
 import { api } from '../lib/api';
 
@@ -116,6 +117,7 @@ export interface AppContextValue {
   clearCache: () => Promise<void>;
   runCacheCleanup: () => Promise<void>;
   opdsTestFeed: (url: string) => Promise<OpdsTestResult>;
+  checkSourceHealth: (sources?: BookSource[]) => Promise<SourceHealthResult[]>;
   openExternal: (url: string) => Promise<void>;
   refreshStats: () => Promise<void>;
   toasts: ToastItem[];
@@ -692,6 +694,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearCache = useCallback(() => cacheAction('cacheClear'), [cacheAction]);
   const runCacheCleanup = useCallback(() => cacheAction('cacheRunCleanup'), [cacheAction]);
   const opdsTestFeed = useCallback((url: string) => api.opdsTestFeed(url), []);
+  const checkSourceHealth = useCallback(
+    (sources?: BookSource[]) => api.checkSourceHealth ? api.checkSourceHealth(sources) : Promise.resolve([]),
+    [],
+  );
 
   const updateSettings = useCallback(async ({ cache, ...fields }: SettingsPatch) => {
     const patch: Partial<ReaderSettings> = { ...fields };
@@ -777,7 +783,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       importLocalPaths,
       updateSettings,
       settingsModalOpen, settingsModalTab, openSettings, closeSettings,
-      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed,
+      cacheStats, refreshCacheStats, clearCache, runCacheCleanup, opdsTestFeed, checkSourceHealth,
       openExternal,
       refreshStats,
       toasts,
@@ -789,6 +795,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       annotations,
       catalog,
       catalogError,
+      checkSourceHealth,
       clearReaderTargetChapter,
       clearSearch,
       closeBookDetail,

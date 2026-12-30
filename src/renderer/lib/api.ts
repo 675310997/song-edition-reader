@@ -1,4 +1,4 @@
-import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS } from '../../shared/constants';
+import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES, SOURCE_META } from '../../shared/constants';
 import type {
   AppMeta,
   ExportMarkdownResult,
@@ -6,6 +6,7 @@ import type {
   SaveAnnotationInput,
   WindowControlAction,
 } from '../../shared/ipc';
+import { detectRuntime, type RuntimeKind } from '../../shared/platform';
 import type {
   AppLocale,
   BookAnnotation,
@@ -21,6 +22,7 @@ import type {
   ReadingStats,
   SearchQuery,
   SearchStreamEvent,
+  SourceHealthResult,
 } from '../../shared/types';
 
 function createMockBookContent(book: BookRecord): LoadedBookContent {
@@ -168,6 +170,18 @@ function createMockFolioApi(): FolioApi {
         error: settings.locale === 'zh' ? '请在桌面版测试 OPDS 连接。' : 'Test OPDS connections in the desktop app.',
       };
     },
+    async checkSourceHealth(sources?: BookSource[]): Promise<SourceHealthResult[]> {
+      const list = sources?.length ? sources : [...ONLINE_SEARCH_SOURCES];
+      const now = new Date().toISOString();
+      return list.map((source) => ({
+        source,
+        label: SOURCE_META[source]?.nameZh ?? source,
+        state: 'limited',
+        latencyMs: 0,
+        message: '浏览器预览模式无法直连测速，请在桌面版或 Android 端检测',
+        checkedAt: now,
+      }));
+    },
     async readPdfBytes() {
       return new Uint8Array();
     },
@@ -279,10 +293,76 @@ function createMockFolioApi(): FolioApi {
 }
 
 let cachedMock: FolioApi | null = null;
+let cachedCapacitor: FolioApi | null = null;
+let capacitorPromise: Promise<FolioApi> | null = null;
+
+function createLazyCapacitorProxy(): FolioApi {
+  const load = () => {
+    if (!capacitorPromise) {
+      capacitorPromise = import('../../mobile/capacitorAdapter').then((m) => m.createCapacitorAdapter());
+    }
+    return capacitorPromise;
+  };
+  return {
+    searchStart: (q) => load().then((a) => a.searchStart(q)),
+    searchCancel: (id) => load().then((a) => a.searchCancel(id)),
+    onSearchChunk(cb) {
+      let unsub: (() => void) | null = null;
+      let disposed = false;
+      void load().then((a) => {
+        if (disposed) return;
+        unsub = a.onSearchChunk(cb);
+      });
+      return () => { disposed = true; unsub?.(); };
+    },
+    getCuratedCatalog: () => load().then((a) => a.getCuratedCatalog()),
+    loadBook: (b) => load().then((a) => a.loadBook(b)),
+    onBookLoadProgress(cb) {
+      let unsub: (() => void) | null = null;
+      let disposed = false;
+      void load().then((a) => {
+        if (disposed) return;
+        unsub = a.onBookLoadProgress(cb);
+      });
+      return () => { disposed = true; unsub?.(); };
+    },
+    readPdfBytes: (id) => load().then((a) => a.readPdfBytes(id)),
+    cacheGetStats: () => load().then((a) => a.cacheGetStats()),
+    cacheClear: () => load().then((a) => a.cacheClear()),
+    cacheRunCleanup: () => load().then((a) => a.cacheRunCleanup()),
+    opdsTestFeed: (url) => load().then((a) => a.opdsTestFeed(url)),
+    checkSourceHealth: (sources) => load().then((a) => a.checkSourceHealth ? a.checkSourceHealth(sources) : []),
+    libraryList: () => load().then((a) => a.libraryList()),
+    libraryAdd: (b, dl) => load().then((a) => a.libraryAdd(b, dl)),
+    libraryRemove: (id) => load().then((a) => a.libraryRemove(id)),
+    progressSave: (p) => load().then((a) => a.progressSave(p)),
+    annotationsList: (id) => load().then((a) => a.annotationsList(id)),
+    annotationSave: (input) => load().then((a) => a.annotationSave(input)),
+    annotationDelete: (id) => load().then((a) => a.annotationDelete(id)),
+    annotationsExportMarkdown: (id) => load().then((a) => a.annotationsExportMarkdown(id)),
+    settingsGet: () => load().then((a) => a.settingsGet()),
+    settingsUpdate: (patch) => load().then((a) => a.settingsUpdate(patch)),
+    importLocalBooks: () => load().then((a) => a.importLocalBooks()),
+    importLocalPaths: (paths) => load().then((a) => a.importLocalPaths(paths)),
+    openExternal: (url) => load().then((a) => a.openExternal(url)),
+    windowControl: (action) => load().then((a) => a.windowControl(action)),
+    getStats: () => load().then((a) => a.getStats()),
+    getAppMeta: () => load().then((a) => a.getAppMeta()),
+  };
+}
+
+export function getRuntimeKind(): RuntimeKind {
+  return detectRuntime();
+}
 
 export function getFolioApi(): FolioApi {
-  if (typeof window !== 'undefined' && window.folio) {
+  const runtime = detectRuntime();
+  if (runtime === 'electron' && typeof window !== 'undefined' && window.folio) {
     return window.folio;
+  }
+  if (runtime === 'capacitor') {
+    if (!cachedCapacitor) cachedCapacitor = createLazyCapacitorProxy();
+    return cachedCapacitor;
   }
   if (!cachedMock) {
     cachedMock = createMockFolioApi();
@@ -290,8 +370,8 @@ export function getFolioApi(): FolioApi {
   return cachedMock;
 }
 
-export const isElectronRuntime = (): boolean =>
-  typeof window !== 'undefined' && Boolean(window.folio);
+export const isElectronRuntime = (): boolean => detectRuntime() === 'electron';
+export const isNativeMobileRuntime = (): boolean => detectRuntime() === 'capacitor';
 
 export const api: FolioApi = new Proxy({} as FolioApi, {
   get(_target, prop: keyof FolioApi) {

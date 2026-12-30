@@ -1,6 +1,6 @@
 # Lumina Folio · 寰宇书阁（宋刻新印 Song Edition）
 
-全球免费、版权合规的电子书阅读器（桌面端 + Android 移动端）。基于 Electron + Capacitor + React + TypeScript，聚合 **17 个合法开放书源 + 自定义 OPDS 1.2/2.0**，支持自动过期临时缓存（7天 TTL / 300 MB LRU / 仅内存阅读）、应用内全文阅读、本地导入、摘录笔记与沉浸式排版。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
+全球免费、版权合规的电子书阅读器（桌面端 + Android 移动端）。基于 Electron + Capacitor + React + TypeScript，聚合 **15 个经实测验证的合法开放书源 + 自定义 OPDS 1.2/2.0**，支持自动过期临时缓存（7天 TTL / 300 MB LRU / 仅内存阅读）、应用内全文阅读、本地导入、摘录笔记与沉浸式排版。当前界面为**方案 3 ·「宋刻新印 Song Edition」**：宣纸底色、朱砂印章、乌丝栏界行，离线内置 Cormorant Garamond 与 Source Serif 4 字体。
 
 A free, copyright-compliant desktop book reader aggregating five legal open sources, with in-app full-text reading, local import, annotations and an immersive reader. The current UI is **Scheme 3 · "Song Edition"**: xuan-paper tones, vermilion seals and wusilan rules, with offline-bundled Cormorant Garamond & Source Serif 4 fonts.
 
@@ -9,7 +9,7 @@ A free, copyright-compliant desktop book reader aggregating five legal open sour
 - **宋刻新印视觉**：宣纸 × 朱砂印章美学，乌丝栏界行；Cormorant Garamond 与 Source Serif 4 字体离线内置，无网络亦可排版。
 - **书脊墙（Book-Spine Wall）**：东方经典以布面书脊陈列，悬停/聚焦切换函套书志，点击书脊开卷阅读。
 - **竖排古籍（Vertical-RTL）**：中文典籍自右向左竖排阅读，滚动 / 分页 / 竖排三种排版一键切换。
-- **全量开放书源 + 自定义 OPDS**：内置 17 个开放书源（分「经典公版」「中文古籍」「开放教材与学术」三类）并支持添加/测试自定义 OPDS 1.2 / 2.0 书源，3.5 秒单源超时并行流式返回。
+- **开放书源 + 自定义 OPDS**：内置 15 个合法开放书源（分「经典公版」「中文古籍」「开放教材与学术」三类）并支持添加/测试自定义 OPDS 1.2 / 2.0 书源，按快/慢源分档超时并行流式返回。
 - **自动过期临时缓存**：在线书籍默认 7 天 TTL + 300 MB LRU 自动清理，永不误删本地导入原件；可选「仅内存阅读（不落盘）」与一键清空临时缓存。
 - **章节智能切分**：支持多文件 Gutenberg EPUB 拼接与散文标题/纯罗马数字/剧本幕场切分，自动定位 Chapter I / 第一回 / ACT I 正文起读点。
 - **应用内阅读**：EPUB / HTML / TXT / Markdown 章节化渲染，PDF 画布阅读；正文经 XSS 消毒。
@@ -22,9 +22,9 @@ A free, copyright-compliant desktop book reader aggregating five legal open sour
 
 | 分类 Category | 书源 Source | 说明 Content |
 | --- | --- | --- |
-| 经典公版小说 | Project Gutenberg、Internet Archive、Open Library、Standard Ebooks、ManyBooks、Feedbooks、Library of Congress | 公版全文直读或官方书目入口 |
-| 中文古籍与典籍 | 维基文库 Wikisource、书格 Shuge、中国哲学书电子化计划 CText | 中文古籍竖排直读与高清善本影像 |
-| 开放教材与学术 | arXiv、OpenStax、Open Textbook Library、DOAB、OAPEN、Pressbooks、Google Books (free-ebooks) | 开放获取论文与 CC 许可大学教材 |
+| 经典公版小说 | Project Gutenberg、Internet Archive、Open Library、Standard Ebooks、Library of Congress | 公版全文直读或官方书目入口 |
+| 中文古籍与典籍 | 维基文库 Wikisource、书格 Shuge (`/portfolio`)、中国哲学书电子化计划 CText（简繁检索） | 中文古籍竖排直读、高清善本与官网入口 |
+| 开放教材与学术 | arXiv、OpenStax、Open Textbook Library (`?q=`)、Pressbooks Directory (OPDS 2.0)、DOAB、OAPEN、Google Books (free-ebooks) | 开放获取论文与 CC 许可大学教材（受限源默认关闭） |
 | 自定义书源 | OPDS 1.2 (Atom/XML) & OPDS 2.0 (JSON) | 设置内一键测速、添加与启停 |
 
 受版权保护且未确认公开授权的书籍**不会**提供全文，仅展示正版书目与合法外部入口。
@@ -74,9 +74,27 @@ node tests/electron-smoke.mjs   # 真实 Electron 冒烟测试 + CDP 截图 live
 ## 一键启动 / One-click Launch
 
 ```powershell
-npm.cmd start              # 构建并启动 build + launch
+npm.cmd start              # 构建并启动桌面端 build + launch desktop
 .\scripts\launch.ps1       # 缺失产物时自动构建，然后启动 auto-build if needed, then launch
 ```
+
+## 安卓端构建 / Android (Capacitor)
+
+项目已通过 Capacitor 封装为完整可同步的 Android 工程（`android/`），通过 `PlatformAdapter` 自动切换 Electron IPC 与 Capacitor 原生能力（`CapacitorHttp` 免 CORS 直连全部 17 个书源与 OPDS、`Filesystem` 7 天 TTL / 300 MB LRU 临时缓存、`Preferences` 持久化、`Browser` 官方外链，以及竖屏单手底栏与触摸翻页交互）。
+
+```powershell
+npm.cmd run cap:sync       # 构建前端并同步到 android/
+```
+
+**生成 APK 所需环境（本地机器需安装）**：
+1. 安装 **JDK 17+**（如 Eclipse Temurin 17）并配置 `JAVA_HOME`。
+2. 安装 **Android Studio**（含 Android SDK Platform 35 与 Build-Tools），配置 `ANDROID_HOME`（默认 `%LOCALAPPDATA%\Android\Sdk`）。
+3. 在项目目录执行：
+   ```powershell
+   cd android
+   .\gradlew.bat assembleDebug
+   ```
+   生成的安装包位于 `android\app\build\outputs\apk\debug\app-debug.apk`（亦可直接用 Android Studio 打开 `android/` 目录一键真机运行或打包 Release APK）。
 
 ---
 

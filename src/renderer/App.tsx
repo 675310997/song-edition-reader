@@ -4,7 +4,7 @@ import { t } from '../shared/i18n';
 import { api } from './lib/api';
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { TitleBar } from './components/TitleBar';
-import { Sidebar } from './components/Sidebar';
+import { MobileBottomNav, Sidebar } from './components/Sidebar';
 import { DiscoverView } from './components/DiscoverView';
 import { SearchView } from './components/SearchView';
 import { BookshelfView } from './components/BookshelfView';
@@ -146,6 +146,7 @@ const AppShell: React.FC = () => {
           {view === 'reader' && <ReaderView />}
         </main>
       </div>
+      {!inReader && <MobileBottomNav />}
 
       {/* Book Detail Dossier Modal */}
       <BookDetailModal />
@@ -190,7 +191,7 @@ const AppShell: React.FC = () => {
       {/* Toast Notifications */}
       {toasts.length > 0 && (
         <div
-          className="fixed bottom-5 right-5 z-[80] flex flex-col gap-2 max-w-sm pointer-events-none"
+          className="fixed bottom-16 md:bottom-5 right-3 md:right-5 left-3 md:left-auto z-[80] flex flex-col gap-2 md:max-w-sm pointer-events-none"
           aria-live="polite"
         >
           {toasts.map((toast) => (

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#F3EEE3</color>
+    <color name="colorPrimaryDark">#F3EEE3</color>
+    <color name="colorAccent">#B5322A</color>
+    <color name="folioPaper">#F3EEE3</color>
+    <color name="folioNavBar">#FAF7F0</color>
+    <color name="folioInk">#2B2823</color>
+</resources>

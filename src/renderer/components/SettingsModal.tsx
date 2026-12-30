@@ -1,15 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Activity, X } from 'lucide-react';
 import {
   DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, ONLINE_SEARCH_SOURCES, SOURCE_CATEGORIES, SOURCE_META,
 } from '../../shared/constants';
+import type { SourceHealthResult } from '../../shared/types';
 import { t } from '../../shared/i18n';
 import { useAppStore } from '../store/useAppStore';
 
 const rule = 'border-[var(--folio-border)]';
 const quiet = 'text-[12px] leading-relaxed text-[var(--folio-muted)]';
-const field = 'w-full min-w-0 py-2 border-b border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] placeholder:text-[var(--folio-muted)]';
-const action = 'shrink-0 py-2 px-4 border border-[var(--folio-border-strong)] hover:enabled:border-current hover:enabled:text-[var(--folio-accent)]';
+const field = 'w-full min-w-0 py-2 max-md:py-2.5 max-md:text-[16px] border-b border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] placeholder:text-[var(--folio-muted)]';
+const action = 'shrink-0 py-2 px-4 max-md:min-h-[44px] max-md:px-3 border border-[var(--folio-border-strong)] hover:enabled:border-current hover:enabled:text-[var(--folio-accent)]';
 
 function Switch({ label, testId, checked, onChange }: {
   label: string;
@@ -19,7 +20,8 @@ function Switch({ label, testId, checked, onChange }: {
 }) {
   return (
     <button type="button" role="switch" aria-label={label} data-testid={testId} aria-checked={checked}
-      onClick={() => onChange(!checked)} className="group shrink-0 py-2">
+      onClick={() => onChange(!checked)}
+      className="group shrink-0 py-2 max-md:min-w-[44px] max-md:min-h-[44px] max-md:inline-flex max-md:items-center max-md:justify-center">
       <span className="block w-8 h-4 rounded-full p-0.5 bg-[var(--folio-faint)] group-aria-checked:bg-[var(--folio-accent)]">
         <span className="block size-3 bg-[var(--folio-surface)] rounded-full transition-transform group-aria-checked:translate-x-4" />
       </span>
@@ -27,7 +29,48 @@ function Switch({ label, testId, checked, onChange }: {
   );
 }
 
-function OpdsFeeds() {
+function formatLatency(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.max(1, Math.round(ms))}ms`;
+}
+
+function HealthBadge({ result, zh }: { result?: SourceHealthResult; zh: boolean }) {
+  if (!result) return null;
+  const styles: Record<SourceHealthResult['state'], { dot: string; text: string; label: string }> = {
+    ok: {
+      dot: 'bg-[var(--folio-success)]',
+      text: 'text-[var(--folio-success)]',
+      label: zh ? `正常 ${formatLatency(result.latencyMs)}` : `OK ${formatLatency(result.latencyMs)}`,
+    },
+    slow: {
+      dot: 'bg-[var(--folio-warn)]',
+      text: 'text-[var(--folio-warn)]',
+      label: zh ? `较慢 ${formatLatency(result.latencyMs)}` : `Slow ${formatLatency(result.latencyMs)}`,
+    },
+    limited: {
+      dot: 'bg-[var(--folio-warn)]',
+      text: 'text-[var(--folio-warn)]',
+      label: zh ? '受限' : 'Limited',
+    },
+    error: {
+      dot: 'bg-[var(--folio-accent)]',
+      text: 'text-[var(--folio-accent)]',
+      label: zh ? '异常' : 'Error',
+    },
+  };
+  const s = styles[result.state];
+  return (
+    <span
+      title={result.message}
+      className={`inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap text-[11px] tabular-nums ${s.text}`}
+    >
+      <span className={`size-1.5 rounded-full ${s.dot}`} aria-hidden="true" />
+      <span>{s.label}</span>
+    </span>
+  );
+}
+
+function OpdsFeeds({ healthMap }: { healthMap: Record<string, SourceHealthResult> }) {
   const { settings: { locale, customOpdsFeeds: feeds = [] }, updateSettings, opdsTestFeed } = useAppStore();
   const zh = locale === 'zh';
   const [name, setName] = useState('');
@@ -78,11 +121,19 @@ function OpdsFeeds() {
 
   return (
     <>
-      {feeds.map(feed => (
-        <div key={feed.id} className={`flex items-center gap-5 border-b py-3 ${rule}`}>
+      {feeds.map(feed => {
+        const health = healthMap[`opds:${feed.name || '自定义 OPDS'}`];
+        return (
+        <div key={feed.id} className={`flex items-center gap-3 md:gap-5 border-b py-3 ${rule}`}>
           <div className="flex-1 min-w-0">
-            <p className="font-folio-serif text-[15px] break-words">{feed.name}</p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="font-folio-serif text-[15px] break-words">{feed.name}</p>
+              <HealthBadge result={health} zh={zh} />
+            </div>
             <p className={`${quiet} truncate`} title={feed.url}>{feed.url}</p>
+            {health && (health.state === 'limited' || health.state === 'error') && (
+              <p className="text-[11px] mt-0.5 text-[var(--folio-accent)] break-words">{health.message}</p>
+            )}
           </div>
           <button className="folio-link" aria-label={`${t(locale, 'delete')} ${feed.name}`}
             onClick={() => void updateSettings({ customOpdsFeeds: feeds.filter(item => item.id !== feed.id) })}>
@@ -93,7 +144,8 @@ function OpdsFeeds() {
               customOpdsFeeds: feeds.map(item => item.id === feed.id ? { ...item, enabled } : item),
             })} />
         </div>
-      ))}
+        );
+      })}
       <form className="mt-3" noValidate onSubmit={e => {
         e.preventDefault();
         if (!testing && name.trim() && address) addFeed();
@@ -117,27 +169,90 @@ function OpdsFeeds() {
 }
 
 function SourceList() {
-  const { settings, updateSettings } = useAppStore();
+  const { settings, updateSettings, checkSourceHealth } = useAppStore();
   const zh = settings.locale === 'zh';
   const enabled = settings.enabledSources ?? DEFAULT_ENABLED_SOURCES;
+  const [checking, setChecking] = useState(false);
+  const [healthMap, setHealthMap] = useState<Record<string, SourceHealthResult>>({});
+  const [healthSummary, setHealthSummary] = useState('');
+
+  async function runHealthCheck() {
+    if (checking) return;
+    setChecking(true);
+    setHealthSummary(zh ? '正在并发探测各书源连通与响应耗时…' : 'Probing book source latency and availability…');
+    try {
+      const results = await checkSourceHealth([...ONLINE_SEARCH_SOURCES]);
+      const next: Record<string, SourceHealthResult> = {};
+      let ok = 0; let slow = 0; let limited = 0; let err = 0;
+      for (const item of results) {
+        const key = item.source === 'opds' ? `opds:${item.label}` : item.source;
+        next[key] = item;
+        if (item.state === 'ok') ok += 1;
+        else if (item.state === 'slow') slow += 1;
+        else if (item.state === 'limited') limited += 1;
+        else err += 1;
+      }
+      setHealthMap(next);
+      setHealthSummary(zh
+        ? `测速完成：正常 ${ok} · 较慢 ${slow} · 受限 ${limited} · 异常 ${err}`
+        : `Checked: ${ok} OK · ${slow} slow · ${limited} limited · ${err} error`);
+    } catch (e) {
+      setHealthSummary(e instanceof Error ? e.message : (zh ? '测速失败，请检查网络连接' : 'Health check failed'));
+    } finally {
+      setChecking(false);
+    }
+  }
+
   return (
     <div className="pb-6">
+      <div className={`flex flex-wrap items-center justify-between gap-3 pt-4 pb-3 border-b ${rule}`}>
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-folio-serif text-[var(--folio-ink)]">
+            {zh ? `书源连通与测速（共 ${ONLINE_SEARCH_SOURCES.length} 个内置书源）` : `Source Latency & Health (${ONLINE_SEARCH_SOURCES.length} built-in)`}
+          </p>
+          <p role="status" className={`${quiet} mt-0.5 break-words`}>
+            {healthSummary || (zh ? '默认开启快速主力源；可一键检测各源连通状态与响应耗时。' : 'Fast core sources enabled by default. Probe latency & availability anytime.')}
+          </p>
+        </div>
+        <button
+          type="button"
+          data-testid="sources-health-check-btn"
+          disabled={checking}
+          onClick={() => void runHealthCheck()}
+          className={`${action} inline-flex items-center gap-1.5 text-[12px]`}
+        >
+          <Activity size={13} className={checking ? 'animate-pulse text-[var(--folio-accent)]' : ''} />
+          <span>{checking ? (zh ? '测速中…' : 'Probing…') : (Object.keys(healthMap).length ? (zh ? '重新测速' : 'Re-check') : (zh ? '书源测速' : 'Check Health'))}</span>
+        </button>
+      </div>
       {SOURCE_CATEGORIES.map((category, index) => (
         <section key={category.id} className="pt-6">
           <h2 className={`font-folio-serif text-[17px] font-semibold pb-2 border-b text-[var(--folio-secondary)] ${rule}`}>
             <span className="text-[var(--folio-accent)]">{zh ? category.numeral : index + 1}</span>
             {' · '}{zh ? category.labelZh : category.labelEn}
           </h2>
-          {category.id === 'custom_opds' ? <OpdsFeeds /> : ONLINE_SEARCH_SOURCES
+          {category.id === 'custom_opds' ? <OpdsFeeds healthMap={healthMap} /> : ONLINE_SEARCH_SOURCES
             .filter(id => SOURCE_META[id].category === category.id)
             .map(id => {
               const meta = SOURCE_META[id];
               const name = zh ? meta.nameZh : meta.nameEn;
+              const health = healthMap[id];
               return (
-                <div key={id} className={`flex items-center justify-between gap-6 py-3 border-b last:border-0 ${rule}`}>
+                <div key={id} className={`flex items-center justify-between gap-3 md:gap-6 py-3 border-b last:border-0 ${rule}`}>
                   <div className="flex-1 min-w-0">
-                    <h3 className="font-folio-serif text-[15px] font-medium">{name}</h3>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-folio-serif text-[15px] font-medium">{name}</h3>
+                      {(zh ? meta.badgeZh : meta.badgeEn) && (
+                        <span className="shrink-0 whitespace-nowrap text-[11px] px-1.5 py-0.5 border border-[var(--folio-border-strong)] text-[var(--folio-muted)] rounded-[2px]">
+                          {zh ? meta.badgeZh : meta.badgeEn}
+                        </span>
+                      )}
+                      <HealthBadge result={health} zh={zh} />
+                    </div>
                     <p className={`${quiet} mt-0.5`}>{zh ? meta.descriptionZh : meta.descriptionEn}</p>
+                    {health && (health.state === 'limited' || health.state === 'error') && (
+                      <p className="text-[11px] mt-0.5 text-[var(--folio-accent)] break-words">{health.message}</p>
+                    )}
                     {id === 'google_books' && (
                       <input type="password" autoComplete="off" aria-label="Google Books API Key"
                         className={`${field} max-w-sm mt-1`} placeholder={zh ? '可选：填写个人 Google Books API Key' : 'Optional Google Books API Key'}
@@ -172,9 +287,9 @@ function Segments({ label, options, value, format, onChange }: {
   return (
     <div className={`flex flex-wrap items-center justify-between gap-3 py-5 border-b ${rule}`}>
       <h3 className="font-folio-serif text-[16px]">{label}</h3>
-      <div role="group" aria-label={label} className={`inline-flex flex-wrap border ${rule}`}>
+      <div role="group" aria-label={label} className={`inline-flex flex-wrap max-w-full border ${rule}`}>
         {options.map(option => (
-          <button key={option} className={`px-3 py-1.5 border-r last:border-0 ${rule} hover:text-[var(--folio-accent)] aria-pressed:bg-[var(--folio-accent-soft)] aria-pressed:text-[var(--folio-accent)]`}
+          <button key={option} className={`min-h-[40px] md:min-h-0 px-3 py-1.5 border-r last:border-0 ${rule} hover:text-[var(--folio-accent)] aria-pressed:bg-[var(--folio-accent-soft)] aria-pressed:text-[var(--folio-accent)]`}
             aria-pressed={option === value} onClick={() => onChange(option)}>
             {format(option)}
           </button>
@@ -206,8 +321,8 @@ function CachePanel() {
   }
 
   return (
-    <section className="py-7">
-      <h2 className="font-folio-serif text-[19px] tabular-nums" aria-live="polite">
+    <section className="py-6 md:py-7">
+      <h2 className="font-folio-serif text-[17px] md:text-[19px] tabular-nums" aria-live="polite">
         {zh ? `已用 ${size} MB / 上限 ${cache.maxSizeMb} MB · ${count} 册`
           : `${size} MB used / ${cache.maxSizeMb} MB limit · ${count} books`}
       </h2>
@@ -230,7 +345,7 @@ function CachePanel() {
         <Switch label={memoryLabel} testId="cache-memory-only-toggle" checked={cache.memoryOnly}
           onChange={memoryOnly => void updateSettings({ cache: { memoryOnly } })} />
       </div>
-      <div className="flex justify-end items-center gap-3 mt-6" aria-busy={busy}>
+      <div className="flex flex-wrap justify-end items-center gap-2 md:gap-3 mt-6" aria-busy={busy}>
         <button className={action} disabled={busy} onClick={() => void clean(runCacheCleanup)}>
           {zh ? '立即清理过期' : 'Remove expired books'}
         </button>
@@ -267,23 +382,23 @@ export function SettingsModal() {
         closeSettings();
       }}
       onClick={e => { if (e.target === e.currentTarget) closeSettings(); }}
-      className={`app-no-drag m-auto w-[min(720px,94vw)] max-h-[90vh] overflow-hidden border ${rule} text-[var(--folio-ink)] bg-[var(--folio-surface)] backdrop:bg-[var(--folio-backdrop)] shadow-[var(--folio-shadow-lg)]`}>
-      <div className="flex flex-col h-[min(680px,89vh)] text-[13px]">
-        <header className={`flex items-center gap-7 mx-8 pt-4 border-b ${rule}`}>
+      className={`settings-modal app-no-drag m-auto w-[min(720px,96vw)] max-h-[90vh] overflow-hidden border ${rule} text-[var(--folio-ink)] bg-[var(--folio-surface)] backdrop:bg-[var(--folio-backdrop)] shadow-[var(--folio-shadow-lg)]`}>
+      <div className="settings-modal-inner flex flex-col h-[min(680px,89vh)] text-[13px]">
+        <header className={`shrink-0 flex items-center gap-4 md:gap-7 mx-4 md:mx-8 pt-2 md:pt-4 border-b ${rule}`}>
           {(['sources', 'cache'] as const).map(id => (
             <button key={id} data-testid={`settings-tab-${id}`} aria-pressed={tab === id}
-              className="font-folio-serif tracking-wide font-semibold text-[18px] py-3 border-b-2 border-transparent text-[var(--folio-muted)] hover:text-[var(--folio-ink)] aria-pressed:border-[var(--folio-accent)] aria-pressed:text-[var(--folio-ink)]"
+              className="font-folio-serif tracking-wide font-semibold text-[18px] py-3 border-b-2 border-transparent text-[var(--folio-muted)] hover:text-[var(--folio-ink)] aria-pressed:border-[var(--folio-accent)] aria-pressed:text-[var(--folio-ink)] focus:outline-none focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--folio-accent)] focus-visible:outline-offset-2"
               onClick={() => openSettings(id)}>{t(locale, id === 'sources' ? 'sourcesTab' : 'cacheTab')}</button>
           ))}
-          <button className="folio-tool ml-auto" aria-label={t(locale, 'close')} onClick={closeSettings}><X size={17} /></button>
+          <button type="button" className="folio-tool folio-tool-lg ml-auto shrink-0" aria-label={t(locale, 'close')} onClick={closeSettings}><X size={17} /></button>
         </header>
-        <div key={tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-8">
+        <div key={tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 md:px-8">
           {tab === 'sources' ? <SourceList /> : <CachePanel />}
         </div>
-        <footer className={`mx-8 pb-4 ${quiet}`}>
+        <footer className={`shrink-0 mx-4 md:mx-8 pb-4 max-md:pb-[calc(12px+env(safe-area-inset-bottom))] ${quiet}`}>
           {error && <p role="alert" className="py-2 text-[var(--folio-danger)]">{error.message}</p>}
           <div className="folio-wusilan" />
-          <dl className="flex flex-wrap justify-between gap-2 my-3">
+          <dl className="grid grid-cols-2 md:flex md:flex-wrap justify-between gap-x-3 gap-y-1.5 md:gap-2 my-2.5 md:my-3">
             {statsList.map(([key, value]) => (
               <div key={key} className="flex items-baseline gap-2">
                 <dt>{t(locale, key)}</dt>
@@ -291,7 +406,7 @@ export function SettingsModal() {
               </div>
             ))}
           </dl>
-          <p>{zh ? '仅聚合公版典籍、开放获取文献与正版书目链接。版权及授权信息见各书详情。'
+          <p className="max-md:hidden">{zh ? '仅聚合公版典籍、开放获取文献与正版书目链接。版权及授权信息见各书详情。'
             : 'Public domain, open access and authorized listings only. See each book for its license.'}</p>
         </footer>
       </div>

@@ -1,14 +1,25 @@
-import { setDefaultResultOrder } from 'node:dns';
-
-try { setDefaultResultOrder('ipv4first'); } catch { /* 旧版运行环境使用系统默认顺序 */ }
-
-interface Options {
+export interface HttpRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   headers?: Record<string, string>;
   cache?: boolean;
 }
+
+export interface HttpTransport {
+  fetchText(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number): Promise<string>;
+  fetchBytes(url: string, opts: HttpRequestOptions, defaultTimeoutMs: number, maxBytes: number): Promise<Uint8Array>;
+}
+
+const USER_AGENT = 'LuminaFolio/1.0 (Global Free Legal Book Reader)';
+const MAX_BUFFER_BYTES = 60 * 1024 * 1024;
 const cache = new Map<string, { text: string; expires: number }>();
+
+let customTransport: HttpTransport | null = null;
+
+export function setHttpTransport(transport: HttpTransport | null): void {
+  customTransport = transport;
+}
+
 export function isAllowedExternalUrl(raw: string): boolean {
   try {
     return typeof raw === 'string' && /^https?:\/\//i.test(raw) &&
@@ -16,12 +27,22 @@ export function isAllowedExternalUrl(raw: string): boolean {
   } catch { return false; }
 }
 
-// Node 的 fetch 默认复用连接，超时信号也覆盖响应体读取。
-async function request(url: string, options: Options, timeout: number) {
+function concatUint8Arrays(chunks: Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+// 默认基于标准 fetch（兼容 Node 22 与浏览器/Capacitor WebView），超时信号覆盖响应体读取。
+async function request(url: string, options: HttpRequestOptions, timeout: number) {
   if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
   const timer = AbortSignal.timeout(options.timeoutMs ?? timeout);
   const response = await fetch(url, {
-    headers: { ...options.headers, 'User-Agent': 'LuminaFolio/1.0 (Global Free Legal Book Reader)' },
+    headers: { ...options.headers, 'User-Agent': USER_AGENT },
     redirect: 'follow',
     signal: options.signal ? AbortSignal.any([options.signal, timer]) : timer,
   });
@@ -31,8 +52,43 @@ async function request(url: string, options: Options, timeout: number) {
   }
   return response;
 }
-export async function fetchText(url: string, opts: Options = {}) {
+
+const defaultTransport: HttpTransport = {
+  async fetchText(url, opts, defaultTimeoutMs) {
+    return (await request(url, opts, defaultTimeoutMs)).text();
+  },
+  async fetchBytes(url, opts, defaultTimeoutMs, maxBytes) {
+    const response = await request(url, opts, defaultTimeoutMs);
+    const contentLength = Number(response.headers.get('content-length') ?? '0');
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel();
+      throw new Error('文件超出 60 MB 下载上限');
+    }
+    if (!response.body) {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > maxBytes) throw new Error('文件超出 60 MB 下载上限');
+      return bytes;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error('文件超出 60 MB 下载上限');
+      }
+      chunks.push(value);
+    }
+    return concatUint8Arrays(chunks, total);
+  },
+};
+
+export async function fetchText(url: string, opts: HttpRequestOptions = {}) {
   opts.signal?.throwIfAborted();
+  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
   const key = JSON.stringify([url, opts.headers]);
   const useCache = opts.cache !== false;
   const hit = useCache && cache.get(key);
@@ -43,45 +99,26 @@ export async function fetchText(url: string, opts: Options = {}) {
       return hit.text;
     }
   }
-  const text = await (await request(url, opts, 12000)).text();
+  const transport = customTransport ?? defaultTransport;
+  const text = await transport.fetchText(url, opts, 12000);
   if (useCache && text.length <= 512000) {
     cache.set(key, { text, expires: Date.now() + 900000 });
     if (cache.size > 64) cache.delete(cache.keys().next().value!);
   }
   return text;
 }
-export async function fetchJson<T>(url: string, opts: Options = {}): Promise<T> {
+
+export async function fetchJson<T>(url: string, opts: HttpRequestOptions = {}): Promise<T> {
   return JSON.parse(await fetchText(url, opts));
 }
-const MAX_BUFFER_BYTES = 60 * 1024 * 1024;
 
-export async function fetchBuffer(url: string, opts: Options = {}) {
-  const response = await request(url, opts, 35000);
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-  if (Number.isFinite(contentLength) && contentLength > MAX_BUFFER_BYTES) {
-    await response.body?.cancel();
-    throw new Error('文件超出 60 MB 下载上限');
-  }
-  if (!response.body) {
-    const buf = Buffer.from(await response.arrayBuffer());
-    if (buf.byteLength > MAX_BUFFER_BYTES) throw new Error('文件超出 60 MB 下载上限');
-    return buf;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BUFFER_BYTES) {
-      await reader.cancel();
-      throw new Error('文件超出 60 MB 下载上限');
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks, total);
+export async function fetchBuffer(url: string, opts: HttpRequestOptions = {}): Promise<Uint8Array> {
+  opts.signal?.throwIfAborted();
+  if (!isAllowedExternalUrl(url)) throw new Error('无效网址');
+  const transport = customTransport ?? defaultTransport;
+  return transport.fetchBytes(url, opts, 35000, MAX_BUFFER_BYTES);
 }
+
 export function prewarmConnections() {
   for (const url of [
     'https://www.gutenberg.org/ebooks/search.opds/?query=a',

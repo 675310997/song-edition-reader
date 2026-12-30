@@ -21,24 +21,26 @@ export function BookshelfView() {
   return (
     <div className="folio-page">
       <div className="max-w-6xl mx-auto">
-        <header className="flex items-center justify-between">
+        <header className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="font-display text-[40px] font-semibold">{zh ? '书阁' : 'Library'}</h1>
-            <p className="text-[13px] text-[var(--folio-muted)]">{zh ? '拖入本地书籍即可导入' : 'Drop files to import'} · EPUB / PDF / TXT / MD</p>
+            <h1 className="font-display text-[30px] md:text-[40px] font-semibold">{zh ? '书阁' : 'Library'}</h1>
+            <p className="text-[12px] md:text-[13px] text-[var(--folio-muted)]">{zh ? '拖入或选取本地书籍导入' : 'Drop or pick local files'} · EPUB / PDF / TXT / MD</p>
           </div>
           <button className="folio-primary" onClick={() => void importLocalBooks()}><Plus size={16} />{t(locale, 'importLocal')}</button>
         </header>
-        <div className="flex justify-between items-center my-5">
-          <div className="flex items-center gap-4">
+        <div className="flex flex-wrap justify-between items-center gap-x-2 gap-y-2 md:gap-3 my-4 md:my-5">
+          <div className="folio-hscroll flex items-center gap-2 md:gap-4 min-w-0 max-w-full overflow-x-auto py-0.5">
             {(Object.keys(tabs) as (keyof typeof tabs)[]).map(id => (
               <button key={id} className="folio-tab" aria-pressed={id === filter} onClick={() => setFilter(id)}>
                 {tabs[id][0]} <span className="text-[12px] tabular-nums">{tabs[id][1].length}</span>
               </button>
             ))}
           </div>
-          <WallToggle spines={spines} onChange={setSpines} />
+          <div className="ml-auto shrink-0">
+            <WallToggle spines={spines} onChange={setSpines} />
+          </div>
         </div>
-        <div className="folio-wusilan mb-7" />
+        <div className="folio-wusilan mb-5 md:mb-7" />
         {!library.length ? (
           <div className="text-center py-24">
             <h2 className="font-folio-kai text-[24px] mb-5">{t(locale, 'noBooksTitle')}</h2>

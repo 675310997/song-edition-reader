@@ -18,21 +18,24 @@ export function SearchView() {
   return (
     <div className="folio-page">
       <div className="max-w-6xl mx-auto">
-        <h1 className="font-display text-[40px] font-semibold mb-5">{zh ? '寻书' : 'Search'}</h1>
+        <h1 className="font-display text-[30px] md:text-[40px] font-semibold mb-4 md:mb-5">{zh ? '寻书' : 'Search'}</h1>
         <form role="search" onSubmit={e => { e.preventDefault(); void startSearch(searchQuery); }}
-          className="flex gap-3">
-          <div className="flex flex-1 items-center gap-3 px-4 h-11 bg-[var(--folio-surface)] border border-[var(--folio-border-strong)] focus-within:border-b-[var(--folio-accent)]">
-            <Search size={17} className="text-[var(--folio-muted)]" />
-            <input autoFocus data-testid="search-view-input" id="folio-search" className="flex-1 outline-none text-[15px]"
+          className="flex gap-2 md:gap-3">
+          <div className="flex flex-1 min-w-0 items-center gap-2.5 md:gap-3 px-3 md:px-4 h-11 bg-[var(--folio-surface)] border border-[var(--folio-border-strong)] focus-within:border-b-[var(--folio-accent)]">
+            <Search size={17} className="text-[var(--folio-muted)] shrink-0" />
+            <input autoFocus data-testid="search-view-input" id="folio-search" className="min-w-0 flex-1 outline-none text-[16px] md:text-[15px] bg-transparent"
               aria-label={t(locale, 'navSearch')} placeholder={zh ? '书名、作者或关键词' : 'Title, author or keyword'}
               value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
-            {searchQuery && <button type="button" aria-label={zh ? '清空搜索' : 'Clear'} onClick={clearSearch}><X size={16} /></button>}
+            {searchQuery && (
+              <button type="button" aria-label={zh ? '清空搜索' : 'Clear'} onClick={clearSearch}
+                className="shrink-0 max-md:w-9 max-md:h-9 max-md:-mr-2 max-md:inline-flex max-md:items-center max-md:justify-center"><X size={16} /></button>
+            )}
           </div>
-          <button data-testid="search-submit-btn" className="folio-primary min-w-24" type="submit"
+          <button data-testid="search-submit-btn" className="folio-primary min-w-20 md:min-w-24 shrink-0" type="submit"
             disabled={!searchQuery.trim() || !sources.length}>{zh ? '搜索' : 'Search'}</button>
         </form>
-        <div className="flex gap-4 items-center justify-between text-[13px] my-5 whitespace-nowrap">
-          <div className="flex gap-1 lg:gap-2 min-w-0 overflow-x-auto">
+        <div className="flex flex-col md:flex-row gap-2.5 md:gap-4 md:items-center justify-between text-[13px] my-3.5 md:my-5 whitespace-nowrap">
+          <div className="folio-hscroll flex gap-2 md:gap-1 lg:gap-2 min-w-0 items-center overflow-x-auto py-1">
             <button className="folio-tab" aria-pressed={all} onClick={() => setSearchFilters({ source: 'all' })}>
               {t(locale, 'filterAll')}
               {all && hasSearched && (isSearching ? <Loader2 className="animate-spin" size={12} /> : ` (${searchResults.length})`)}
@@ -53,32 +56,33 @@ export function SearchView() {
               );
             })}
           </div>
-          <div className="flex gap-4 items-center shrink-0">
-            <button role="switch" aria-checked={searchFilters.freeFullTextOnly} className="flex items-center gap-2 group"
+          <div className="flex flex-wrap md:flex-nowrap gap-x-3 gap-y-2 md:gap-4 items-center shrink-0">
+            <button type="button" role="switch" aria-checked={searchFilters.freeFullTextOnly} className="shrink-0 flex items-center gap-2 group min-h-[40px] md:min-h-0"
               onClick={() => setSearchFilters({ freeFullTextOnly: !searchFilters.freeFullTextOnly })}>
-              <span className="w-7 h-4 p-0.5 bg-[var(--folio-border-strong)] group-aria-checked:bg-[var(--folio-secondary)] rounded-full">
+              <span className="w-7 h-4 p-0.5 bg-[var(--folio-border-strong)] group-aria-checked:bg-[var(--folio-secondary)] rounded-full shrink-0">
                 <span className="block size-3 rounded-full bg-[var(--folio-surface)] transition-transform group-aria-checked:translate-x-3" />
               </span>
               {zh ? '仅免费全文' : 'Free full text'}
             </button>
-            <select className="py-1" value={searchFilters.language} aria-label={zh ? '筛选语种' : 'Language'}
+            <select className="py-1 shrink-0 max-md:min-h-[40px] max-md:px-2 max-md:max-w-[42vw] max-md:rounded-[2px] max-md:border max-md:border-[var(--folio-border-strong)] max-md:bg-[var(--folio-surface)]"
+              value={searchFilters.language} aria-label={zh ? '筛选语种' : 'Language'}
               onChange={e => setSearchFilters({ language: e.target.value as SearchLanguageFilter })}>
               {LANGUAGE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{zh ? opt.labelZh : opt.labelEn}</option>)}
             </select>
-            <button className="folio-link" data-testid="search-manage-sources" aria-haspopup="dialog"
+            <button type="button" className="folio-link shrink-0" data-testid="search-manage-sources" aria-haspopup="dialog"
               onClick={() => openSettings('sources')}>{t(locale, 'manageSources')}</button>
           </div>
         </div>
-        <div className="folio-wusilan mb-7" />
+        <div className="folio-wusilan mb-5 md:mb-7" />
         {!sources.length ? (
           <p className="text-center py-20 font-folio-serif text-[var(--folio-secondary)]">
             {zh ? '请先在「管理书源」中开启一个书源。' : 'Enable a source in Manage Sources to start searching.'}
           </p>
         ) : !hasSearched ? (
-          <section className="mt-[14vh] text-center">
-            <h2 className="font-folio-kai text-[24px] text-[var(--folio-secondary)]">{zh ? '不妨从这里读起' : 'Where to begin'}</h2>
-            <div className="flex justify-center gap-3 max-w-xl mx-auto flex-wrap mt-6">
-              {suggestions.map(q => <button key={q} className="font-folio-serif text-[15px] px-4 py-2 border border-[var(--folio-border-strong)] hover:text-[var(--folio-accent)] hover:border-current"
+          <section className="mt-10 md:mt-[14vh] text-center">
+            <h2 className="font-folio-kai text-[22px] md:text-[24px] text-[var(--folio-secondary)]">{zh ? '不妨从这里读起' : 'Where to begin'}</h2>
+            <div className="flex justify-center gap-2.5 md:gap-3 max-w-xl mx-auto flex-wrap mt-5 md:mt-6">
+              {suggestions.map(q => <button key={q} className="font-folio-serif text-[14px] md:text-[15px] min-h-[40px] md:min-h-0 px-3.5 md:px-4 py-2 border border-[var(--folio-border-strong)] hover:text-[var(--folio-accent)] hover:border-current"
                 onClick={() => void startSearch(q)}>{q}</button>)}
             </div>
           </section>

@@ -284,12 +284,23 @@
 .folio-page {
   height: 100%;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 28px clamp(28px, 4vw, 64px) 56px;
 }
 .folio-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
   gap: 36px 30px;
+}
+@media (max-width: 767px) {
+  .folio-page {
+    padding: 18px 16px calc(44px + env(safe-area-inset-bottom));
+    overflow-x: hidden;
+  }
+  .folio-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 22px 14px;
+  }
 }
 .folio-seal {
   display: inline-flex;
@@ -469,11 +480,14 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
   gap: clamp(5px, 1.3vw, 22px);
   padding: 30px 12px 0;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
   scrollbar-width: thin;
 }
 .folio-spine {
   display: flex;
   flex-shrink: 0;
+  scroll-snap-align: center;
   justify-content: center;
   padding-top: 29px;
   border-radius: 4px 4px 2px 2px;
@@ -708,12 +722,22 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
   writing-mode: vertical-rl;
   text-orientation: mixed;
   width: 100%;
-  height: calc(100vh - 148px);
+  height: calc(100dvh - 148px);
   overflow-x: auto;
   overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
   overscroll-behavior: contain;
   font-size: var(--reader-font-size);
   line-break: strict;
+}
+@media (max-width: 767px) {
+  .folio-vertical-rtl {
+    height: calc(100dvh - 118px);
+  }
+  .folio-chapter h1 {
+    font-size: 28px;
+  }
 }
 .folio-vertical-rtl .folio-chapter {
   color: var(--folio-accent);
@@ -840,6 +864,133 @@ progress::-webkit-progress-value { background: var(--folio-accent); }
 .hl-border-rose { border-left-color: var(--folio-hl-rose-border); }
 .hl-border-sky { border-left-color: var(--folio-hl-sky-border); }
 
+
+/* 移动端竖屏（<768px）触控与版式打磨；>=768px 桌面布局与视觉保持不变 */
+@media (max-width: 767px) {
+  .folio-hscroll {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .folio-hscroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .folio-tool {
+    min-width: 38px;
+    height: 38px;
+  }
+  .folio-tool.folio-tool-lg {
+    min-width: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .folio-tab {
+    min-height: 38px;
+    padding: 6px 9px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .folio-primary {
+    min-height: 44px;
+    padding: 0 18px;
+    font-size: 14px;
+  }
+  .folio-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+  }
+  .folio-swatch {
+    min-height: 42px;
+  }
+
+  /* 卷首特选：竖排题名与题识限高在移动栏内，避免长名越界压住下方引文 */
+  .spotlight-vertical-title {
+    font-size: min(38px, max(18px, calc(150px / var(--spot-title-len, 4)))) !important;
+    max-height: 11rem;
+    overflow: hidden;
+  }
+  .spotlight-cjk-meta {
+    max-height: 11rem;
+    overflow: hidden;
+  }
+
+  /* 书脊墙：触屏无悬停，去掉粘滞 hover 位移，选中书脊上浮并描边提示预览态 */
+  .folio-shelf {
+    padding: 18px 4px 0;
+    gap: 8px;
+    scroll-padding-inline: 4px;
+  }
+  .folio-spine {
+    touch-action: manipulation;
+  }
+  .folio-spine:hover {
+    transform: none;
+  }
+  .folio-spine:active {
+    transform: translateY(-5px);
+  }
+  .folio-spine.is-previewed,
+  .folio-spine.is-previewed:hover {
+    transform: translateY(-8px);
+    box-shadow: inset 3px 0 4px #fff2, inset -4px 0 5px #0003, 0 0 0 2px var(--folio-accent), 3px 10px 14px #24170338;
+  }
+  .folio-archive {
+    padding: 16px 16px 12px;
+  }
+  .folio-archive h3 {
+    font-size: 20px;
+  }
+  .folio-archive blockquote {
+    font-size: 15px;
+    margin-top: 10px;
+  }
+  .folio-archive > div:last-child {
+    margin-top: 12px;
+    column-gap: 20px;
+  }
+  .folio-archive button {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* 阅读器竖排：高度跟随 flex 容器（自动扣除顶栏、底栏与安全区），padding 防顶底裁字 */
+  .folio-vertical-rtl {
+    height: 100%;
+    max-height: 100%;
+    align-self: stretch;
+    padding: 4px 6px;
+    scrollbar-width: thin;
+  }
+  .folio-vertical-rtl::-webkit-scrollbar {
+    height: 3px;
+    width: 0;
+  }
+  .folio-vertical-rtl .folio-chapter {
+    margin-left: 0.85em;
+    padding-left: 0.85em;
+  }
+
+  /* 设置弹层：<768px 底部全宽面板，适配安全区并保留桌面原样 */
+  dialog.settings-modal {
+    position: fixed;
+    inset: auto 0 0 0;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    height: min(820px, 90dvh);
+    max-height: 92dvh;
+    padding: 0;
+    border-width: 1px 0 0;
+    border-radius: 12px 12px 0 0;
+    overflow: hidden;
+    animation: folio-fade-up 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  dialog.settings-modal > .settings-modal-inner {
+    height: 100%;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }

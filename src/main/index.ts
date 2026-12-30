@@ -1,7 +1,10 @@
+import { setDefaultResultOrder } from 'node:dns';
 import { app, BrowserWindow, shell } from 'electron';
 import path from 'node:path';
 import { registerIpcHandlers } from './ipcHandlers';
 import { isAllowedExternalUrl, prewarmConnections } from './net/httpClient';
+
+try { setDefaultResultOrder('ipv4first'); } catch { /* 旧版运行环境使用系统默认顺序 */ }
 
 function openLink(url: string) {
   if (isAllowedExternalUrl(url)) void shell.openExternal(url).catch(console.error);

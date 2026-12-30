@@ -305,7 +305,167 @@ async function stepSettings() {
   );
   await sleep(600);
   await screenshot('song-cache.png');
+  // Close settings modal cleanly before mobile viewport verification.
+  await evaluate(`(() => {
+    const dlg = document.querySelector('[data-testid="settings-modal"]');
+    const btn = dlg?.querySelector('header button:last-of-type');
+    if (btn) btn.click();
+    return true;
+  })()`);
+  await sleep(250);
   return `${sourceCount} built-in source toggles + Temp Cache panel verified`;
+}
+
+// Helper expression: measures document horizontal overflow and lists offending elements if any.
+const mobileOverflowExpr = `(() => {
+  const innerWidth = window.innerWidth;
+  const scrollWidth = document.documentElement.scrollWidth;
+  const overflow = scrollWidth - innerWidth;
+  const offenders = [];
+  if (overflow > 1) {
+    for (const el of document.querySelectorAll('body *')) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.right > innerWidth + 1) {
+        offenders.push({ tag: el.tagName, testid: el.getAttribute('data-testid'), cls: String(el.className || '').slice(0, 48), right: Math.round(r.right) });
+        if (offenders.length >= 6) break;
+      }
+    }
+  }
+  return { innerWidth, scrollWidth, overflow, offenders };
+})()`;
+
+// Step 7: Mobile portrait (390x844) Discover, Settings sheet, and cached Reader — zero horizontal overflow.
+async function stepMobilePortrait() {
+  await evaluate(`(() => {
+    const dlg = document.querySelector('[data-testid="settings-modal"]');
+    if (dlg) {
+      const btn = dlg.querySelector('header button[aria-label]') || dlg.querySelector('header button:last-of-type');
+      if (btn) btn.click();
+    }
+    document.querySelector('[data-testid="nav-discover"]').click();
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector('[data-testid="discover-spotlight-read"]')`, 10_000, 'discover view');
+  await send('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  try {
+    await sleep(600);
+    await waitFor(`(() => {
+      const nav = document.querySelector('[data-testid="mobile-bottom-nav"]');
+      return nav && getComputedStyle(nav).display !== 'none';
+    })()`, 10_000, 'mobile bottom tab bar visible');
+
+    // 7a. Mobile Discover — 0px horizontal overflow + bottom nav touch targets >= 52px.
+    const discoverNavOk = await evaluate(`(() => {
+      const nav = document.querySelector('[data-testid="mobile-bottom-nav"]');
+      const btns = Array.from(nav.querySelectorAll('button'));
+      return btns.length === 5 && btns.every(b => b.getBoundingClientRect().height >= 52);
+    })()`);
+    if (!discoverNavOk) throw new Error('Mobile bottom nav must expose 5 tabs with >=52px height');
+    const discoverBox = await evaluate(mobileOverflowExpr);
+    await screenshot('song-mobile-portrait.png');
+    if (discoverBox.overflow > 1) {
+      throw new Error(`Mobile Discover overflowed horizontally by ${discoverBox.overflow}px: ${JSON.stringify(discoverBox.offenders)}`);
+    }
+
+    // 7b. Mobile Bottom Nav 设置 -> mobile Settings sheet (no horizontal overflow inside sheet either).
+    await evaluate(`document.querySelector('[data-testid="mobile-nav-settings"]').click(); true`);
+    await waitFor(`(() => {
+      const dlg = document.querySelector('[data-testid="settings-modal"]');
+      return !!dlg && dlg.open && !!document.querySelector('[data-testid="source-toggle-gutenberg"]');
+    })()`, 10_000, 'mobile settings sheet open');
+    await sleep(350);
+    const settingsBox = await evaluate(`(() => {
+      const dlg = document.querySelector('[data-testid="settings-modal"]');
+      const body = dlg.querySelector('.overflow-y-auto');
+      const rect = dlg.getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        dialogLeft: Math.round(rect.left),
+        dialogRight: Math.round(rect.right),
+        bodyOverflow: body ? body.scrollWidth - body.clientWidth : 0,
+        sourceCount: document.querySelectorAll('[data-testid^="source-toggle-"]').length,
+      };
+    })()`);
+    await screenshot('song-mobile-settings.png');
+    if (settingsBox.scrollWidth > settingsBox.innerWidth + 1 || settingsBox.dialogRight > settingsBox.innerWidth + 1 || settingsBox.dialogLeft < -1 || settingsBox.bodyOverflow > 1) {
+      throw new Error(`Mobile Settings sheet overflowed horizontally: ${JSON.stringify(settingsBox)}`);
+    }
+
+    // Close Settings via its header close button, then return to Discover bottom nav.
+    await evaluate(`(() => {
+      const dlg = document.querySelector('[data-testid="settings-modal"]');
+      const btn = dlg?.querySelector('header button[aria-label]') || dlg?.querySelector('header button:last-of-type');
+      if (btn) btn.click();
+      return true;
+    })()`);
+    await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, 5_000, 'mobile settings closed');
+    await sleep(200);
+
+    // 7c. Open cached Pride and Prejudice (Continue Reading card preferred, spotlight CTA fallback).
+    await evaluate(`(() => {
+      const titleSpan = Array.from(document.querySelectorAll('span.line-clamp-2'))
+        .find(s => s.textContent.trim() === 'Pride and Prejudice');
+      const btn = titleSpan?.closest('button') || document.querySelector('[data-testid="discover-spotlight-read"]');
+      if (btn) btn.click();
+      return !!btn;
+    })()`);
+    await waitFor(`(() => {
+      const reader = document.querySelector('[data-testid="reader-view"]');
+      const prose = document.querySelector('.folio-prose');
+      if (!reader || !prose) return false;
+      const text = prose.textContent.trim();
+      return /truth universally acknowledged/i.test(text) && !/^list of illustrations/i.test(text);
+    })()`, 20_000, 'mobile reader Chapter 1 prose');
+
+    // Step 4 left global layout in vertical mode; switch to horizontal 滚动 via the mobile Aa bottom sheet
+    // so the portrait reader screenshot shows natural horizontal Chapter I prose (also exercises sheet open/backdrop close).
+    const needsHorizontal = await evaluate(`!!document.querySelector('.folio-vertical-rtl, .folio-paginated')`);
+    if (needsHorizontal) {
+      await evaluate(`document.querySelector('[data-testid="reader-settings-btn"]').click(); true`);
+      await waitFor(`!!document.querySelector('[data-testid="reader-typography-sheet"]')`, 5_000, 'mobile typography bottom sheet open');
+      await evaluate(`(() => {
+        const btns = Array.from(document.querySelectorAll('[data-testid="reader-typography-sheet"] .grid-cols-3 button'));
+        const target = btns.find(b => /滚动|Scroll/.test(b.textContent || '')) || btns[0];
+        if (target) target.click();
+        return true;
+      })()`);
+      await waitFor(`!document.querySelector('.folio-vertical-rtl, .folio-paginated')`, 5_000, 'horizontal scroll layout active');
+      await evaluate(`document.querySelector('[data-testid="reader-typography-backdrop"]').click(); true`);
+      await waitFor(`!document.querySelector('[data-testid="reader-typography-sheet"]')`, 5_000, 'mobile typography sheet closed via backdrop');
+    }
+
+    await sleep(500);
+    const readerBox = await evaluate(`(() => {
+      const reader = document.querySelector('[data-testid="reader-view"]');
+      const header = reader?.querySelector('header');
+      const settingsBtn = document.querySelector('[data-testid="reader-settings-btn"]');
+      const hr = header ? header.getBoundingClientRect() : null;
+      const sr = settingsBtn ? settingsBtn.getBoundingClientRect() : null;
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        headerHeight: hr ? Math.round(hr.height) : 0,
+        settingsBtnRight: sr ? Math.round(sr.right) : 0,
+      };
+    })()`);
+    await screenshot('song-mobile-reader.png');
+    if (readerBox.scrollWidth > readerBox.innerWidth + 1) {
+      throw new Error(`Mobile Reader overflowed horizontally by ${readerBox.scrollWidth - readerBox.innerWidth}px`);
+    }
+    if (readerBox.headerHeight < 40 || readerBox.headerHeight > 64 || readerBox.settingsBtnRight > readerBox.innerWidth + 1) {
+      throw new Error(`Mobile Reader header wrapped or clipped controls: ${JSON.stringify(readerBox)}`);
+    }
+
+    return `390x844 portrait clean (discover overflow=${discoverBox.overflow}px, ${settingsBox.sourceCount} sources in mobile settings sheet, mobile Chapter I reader overflow=${readerBox.scrollWidth - readerBox.innerWidth}px)`;
+  } finally {
+    await send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+  }
 }
 
 async function main() {
@@ -372,6 +532,7 @@ async function main() {
   await runStep('4 song-reader-zh-vertical', stepReaderZhVertical);
   await runStep('5 song-bookshelf', stepBookshelf);
   await runStep('6 song-settings', stepSettings);
+  await runStep('7 song-mobile-portrait', stepMobilePortrait);
   summary.totalDurationMs = Date.now() - started;
 }
 
@@ -417,9 +578,12 @@ const requiredShots = [
   'song-bookshelf.png',
   'song-settings.png',
   'song-cache.png',
+  'song-mobile-portrait.png',
+  'song-mobile-settings.png',
+  'song-mobile-reader.png',
 ];
 const allShots = requiredShots.every((n) => (summary.screenshots[n]?.bytes ?? 0) > 0);
-const allSteps = summary.steps.length === 6 && summary.steps.every((s) => s.ok);
+const allSteps = summary.steps.length === 7 && summary.steps.every((s) => s.ok);
 summary.exitCode = allShots && allSteps && summary.errors.length === 0 ? 0 : 1;
 console.log(JSON.stringify(summary, null, 2));
 process.exit(summary.exitCode);

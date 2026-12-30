@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Copy, Minus, Palette, Search, Square, X } from 'lucide-react';
 import { t } from '../../shared/i18n';
-import { api } from '../lib/api';
+import { api, isNativeMobileRuntime } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 
 const themes = [
@@ -29,14 +29,17 @@ export function WindowControls() {
   const { settings } = useAppStore();
   const zh = settings.locale === 'zh';
   const [maximized, setMaximized] = useState(false);
+  const nativeMobile = isNativeMobileRuntime();
   useEffect(() => {
+    if (nativeMobile) return;
     const sync = () => void api.windowControl('isMaximized').then(setMaximized).catch(() => {});
     sync();
     window.addEventListener('resize', sync);
     return () => window.removeEventListener('resize', sync);
-  }, []);
+  }, [nativeMobile]);
+  if (nativeMobile) return null;
   return (
-    <div className="app-no-drag flex h-full shrink-0 ml-3 folio-window">
+    <div className="app-no-drag hidden md:flex h-full shrink-0 ml-3 folio-window">
       <button aria-label={zh ? '最小化' : 'Minimize'} onClick={() => void api.windowControl('minimize')}><Minus size={15} /></button>
       <button aria-label={maximized ? (zh ? '还原窗口' : 'Restore') : (zh ? '最大化' : 'Maximize')}
         onClick={() => void api.windowControl('maximize').then(setMaximized)}>
@@ -75,15 +78,15 @@ export function TitleBar({ searchInputRef }: { searchInputRef: React.RefObject<H
   const { ref, open, setOpen } = usePopover();
   const zh = settings.locale === 'zh';
   return (
-    <header className="app-drag h-9 flex shrink-0 items-center justify-between relative z-40 border-b border-[var(--folio-border)]">
-      <button className="app-no-drag flex items-center gap-3 ml-5 font-folio-serif text-[15px] font-semibold"
+    <header className="app-drag min-h-11 md:min-h-0 md:h-9 pt-[env(safe-area-inset-top)] flex shrink-0 items-center justify-between relative z-40 border-b border-[var(--folio-border)] px-3 md:px-0">
+      <button className="app-no-drag flex items-center gap-2.5 md:gap-3 md:ml-5 font-folio-serif text-[15px] font-semibold"
         onClick={() => setView('discover')}>
         <span aria-hidden className="folio-seal size-6"><span className="scale-x-75">寰宇</span></span>
         {t(settings.locale, 'appName')}
       </button>
       {view !== 'search' && (
         <form role="search" onSubmit={e => { e.preventDefault(); void startSearch(searchQuery); }}
-          className="app-no-drag absolute left-1/2 -translate-x-1/2 w-[36%] max-w-96 flex items-center gap-2 text-[12px] h-6 px-2 bg-[var(--folio-elevated)] text-[var(--folio-muted)] rounded-xs focus-within:shadow-[inset_0_-1px_var(--folio-accent)]">
+          className="app-no-drag hidden md:flex absolute left-1/2 -translate-x-1/2 w-[36%] max-w-96 items-center gap-2 text-[12px] h-6 px-2 bg-[var(--folio-elevated)] text-[var(--folio-muted)] rounded-xs focus-within:shadow-[inset_0_-1px_var(--folio-accent)]">
           <Search size={13} />
           <input ref={searchInputRef} data-testid="titlebar-search-input" value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)} aria-label={t(settings.locale, 'navSearch')}

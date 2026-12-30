@@ -9,11 +9,16 @@
     "build:main": "esbuild src/main/index.ts --bundle --platform=node --format=cjs --outfile=dist-electron/main.cjs --external:electron && esbuild src/main/preload.ts --bundle --platform=node --format=cjs --outfile=dist-electron/preload.cjs --external:electron",
     "build:renderer": "vite build",
     "build": "npm.cmd run build:main && npm.cmd run build:renderer",
+    "cap:sync": "npm.cmd run build:renderer && npx.cmd cap sync android",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "start": "npm.cmd run build && electron ."
   },
   "dependencies": {
+    "@capacitor/browser": "^9.0.3",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/preferences": "^9.0.3",
     "@fontsource/cormorant-garamond": "^6.0.1",
     "@fontsource/source-serif-4": "^6.0.2",
     "fast-xml-parser": "^5.0.0",
@@ -24,6 +29,8 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",

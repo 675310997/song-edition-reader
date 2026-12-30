@@ -57,7 +57,7 @@ export const BookDetailModal: React.FC = () => {
   return (
     <div
       data-testid="book-detail-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center p-6"
+      className="fixed inset-0 z-50 flex items-end md:items-center justify-center p-0 md:p-6"
       style={{
         backgroundColor: 'var(--folio-backdrop)',
         backdropFilter: 'blur(4px)',
@@ -68,7 +68,7 @@ export const BookDetailModal: React.FC = () => {
       aria-label={selectedBook.title}
     >
       <div
-        className="relative w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-sm animate-folio-modal-in"
+        className="relative w-full max-w-3xl max-h-[92dvh] md:max-h-[88vh] overflow-y-auto overscroll-contain rounded-t-xl md:rounded-sm animate-folio-modal-in pb-[env(safe-area-inset-bottom)] md:pb-0"
         style={{
           backgroundColor: 'var(--folio-surface)',
           border: '1px solid var(--folio-border)',
@@ -76,12 +76,13 @@ export const BookDetailModal: React.FC = () => {
         }}
         onClick={(e) => e.stopPropagation()}
       >
+        <div aria-hidden className="md:hidden mx-auto mt-2.5 h-1 w-9 rounded-full bg-[var(--folio-border-strong)]" />
         {/* Close button */}
         <button
           type="button"
           onClick={closeBookDetail}
           aria-label={t(settings.locale, 'close')}
-          className="absolute top-4 right-4 z-10 w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--folio-hover)]"
+          className="sticky md:absolute top-3 md:top-4 right-3 md:right-4 z-10 ml-auto mr-3 md:ml-0 md:mr-0 -mb-11 md:mb-0 w-11 h-11 md:w-8 md:h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--folio-hover)] shrink-0"
           style={{
             backgroundColor: 'var(--folio-elevated)',
             color: 'var(--folio-muted)',
@@ -92,28 +93,28 @@ export const BookDetailModal: React.FC = () => {
 
         {/* Header dossier */}
         <div
-          className="p-7 pb-6 flex flex-col sm:flex-row gap-7 bg-[var(--folio-bg)]"
+          className="p-4 pb-5 pt-5 md:p-7 md:pb-6 flex flex-row items-start gap-4 md:gap-7 bg-[var(--folio-bg)]"
           style={{ borderBottom: '1px solid var(--folio-border)' }}
         >
-          <div className="shrink-0 flex justify-center sm:justify-start">
-            <BookCover book={selectedBook} size="lg" />
+          <div className="shrink-0 flex justify-center md:justify-start">
+            <BookCover book={selectedBook} size="lg" className="max-md:!w-[92px]" />
           </div>
 
           <div className="flex-1 min-w-0 flex flex-col">
-            <p className="mb-3 pr-10 text-[13px] text-[var(--folio-secondary)]">
+            <p className="mb-1.5 md:mb-3 pr-14 md:pr-10 text-[12px] md:text-[13px] text-[var(--folio-secondary)] break-words">
               {licenseLabel} · {settings.locale === 'zh' ? sourceMeta.nameZh : sourceMeta.nameEn}
             </p>
-            <h2 className="font-display font-semibold text-[40px] break-words leading-[1.28] text-[var(--folio-ink)] pr-8">
+            <h2 className="font-display font-semibold text-[22px] md:text-[40px] break-words leading-[1.26] md:leading-[1.28] text-[var(--folio-ink)] pr-1 md:pr-8 line-clamp-3 md:line-clamp-none">
               {selectedBook.title}
             </h2>
 
             {selectedBook.subtitle && (
-              <p className="font-folio-serif text-[15px] text-[var(--folio-muted)] mt-1">
+              <p className="font-folio-serif text-[13px] md:text-[15px] text-[var(--folio-muted)] mt-1 break-words">
                 {selectedBook.subtitle}
               </p>
             )}
 
-            <p className="text-[13px] text-[var(--folio-ink-soft)] mt-2.5 font-medium">
+            <p className="text-[12px] md:text-[13px] text-[var(--folio-ink-soft)] mt-2 md:mt-2.5 font-medium break-words">
               {selectedBook.authors.length > 0
                 ? selectedBook.authors.join(' · ')
                 : settings.locale === 'zh'
@@ -121,8 +122,8 @@ export const BookDetailModal: React.FC = () => {
                   : 'Unknown Author'}
             </p>
 
-            {selectedBook.openingQuote && <blockquote className="font-folio-kai text-[18px] text-[var(--folio-secondary)] mt-4">{selectedBook.openingQuote}</blockquote>}
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 mt-4 text-[12px] text-[var(--folio-muted)]">
+            {selectedBook.openingQuote && <blockquote className="font-folio-kai text-[15px] md:text-[18px] text-[var(--folio-secondary)] mt-3 md:mt-4 line-clamp-3 md:line-clamp-none break-words">{selectedBook.openingQuote}</blockquote>}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 md:gap-x-4 md:gap-y-1.5 mt-3 md:mt-4 text-[12px] text-[var(--folio-muted)]">
               <span className="inline-flex items-center gap-1">
                 <Globe size={13} />
                 {langLabel}
@@ -153,12 +154,12 @@ export const BookDetailModal: React.FC = () => {
             </div>
 
             {/* Action buttons */}
-            <div className="flex flex-wrap items-center gap-2.5 mt-6 pt-1">
+            <div className="flex flex-wrap items-center gap-2 md:gap-2.5 mt-4 md:mt-6 pt-1">
               {selectedBook.copyright.readableInApp ? (
                 <button
                   type="button"
                   onClick={() => void openBook(selectedBook)}
-                  className="h-10 px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
+                  className="h-11 md:h-10 px-4 md:px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
                   style={{
                     backgroundColor: 'var(--folio-accent)',
                     color: 'var(--folio-accent-ink)',
@@ -172,7 +173,7 @@ export const BookDetailModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void openExternal(selectedBook.copyright.attributionUrl)}
-                  className="h-10 px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
+                  className="h-11 md:h-10 px-4 md:px-5 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer"
                   style={{
                     backgroundColor: 'var(--folio-accent)',
                     color: 'var(--folio-accent-ink)',
@@ -187,7 +188,7 @@ export const BookDetailModal: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void toggleShelf(selectedBook)}
-                className="h-10 px-4 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--folio-hover)]"
+                className="h-11 md:h-10 px-3.5 md:px-4 rounded-sm text-[13px] font-medium flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--folio-hover)]"
                 style={{
                   backgroundColor: isSaved ? 'var(--folio-accent-soft)' : 'var(--folio-elevated)',
                   color: isSaved ? 'var(--folio-accent)' : 'var(--folio-ink)',
@@ -204,14 +205,14 @@ export const BookDetailModal: React.FC = () => {
         </div>
 
         {/* Body */}
-        <div className="p-7 pt-5 flex flex-col gap-5">
+        <div className="p-4 pt-5 md:p-7 md:pt-5 flex flex-col gap-4 md:gap-5">
           {/* Synopsis */}
           {selectedBook.description && (
             <section>
               <h3 className="text-[12px] font-semibold text-[var(--folio-muted)] mb-2">
                 {settings.locale === 'zh' ? '内容提要' : 'Synopsis'}
               </h3>
-              <p className="font-folio-serif text-[15px] leading-[1.8] text-[var(--folio-ink-soft)] whitespace-pre-line">
+              <p className="font-folio-serif text-[14px] md:text-[15px] leading-[1.8] text-[var(--folio-ink-soft)] whitespace-pre-line break-words">
                 {selectedBook.description}
               </p>
             </section>
@@ -227,7 +228,7 @@ export const BookDetailModal: React.FC = () => {
                 {selectedBook.subjects.slice(0, 10).map((subject) => (
                   <span
                     key={subject}
-                    className="px-2.5 py-1 rounded-full text-[12px]"
+                    className="max-w-full break-words px-2.5 py-1 rounded-full text-[12px]"
                     style={{
                       backgroundColor: 'var(--folio-elevated)',
                       color: 'var(--folio-ink-soft)',
@@ -274,13 +275,13 @@ export const BookDetailModal: React.FC = () => {
 
             {selectedBook.copyright.attributionUrl && (
               <div className="mt-3 pt-3 flex items-center justify-between gap-2" style={{ borderTop: '1px solid var(--folio-border)' }}>
-                <span className="text-[12px] text-[var(--folio-faint)] truncate">
+                <span className="text-[12px] text-[var(--folio-faint)] truncate min-w-0">
                   {selectedBook.copyright.attributionUrl}
                 </span>
                 <button
                   type="button"
                   onClick={() => void openExternal(selectedBook.copyright.attributionUrl)}
-                  className="inline-flex items-center gap-1 text-[12px] font-medium shrink-0 cursor-pointer hover:underline"
+                  className="inline-flex items-center gap-1 text-[12px] font-medium shrink-0 cursor-pointer hover:underline max-md:py-2"
                   style={{ color: 'var(--folio-accent)' }}
                 >
                   {settings.locale === 'zh' ? '查看原始出处' : 'View Source'}
