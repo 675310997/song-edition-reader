@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_CACHE_SETTINGS, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES } from '../../shared/constants';
+import {
+  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, isLegacyDefaultSources,
+  ONLINE_SEARCH_SOURCES, SOURCES_PRESET_VERSION, VALID_PAGE_ANIMATIONS, VALID_READER_THEMES,
+} from '../../shared/constants';
 import type { BookAnnotation, BookRecord, CacheSettings, LibraryEntry, ReaderSettings, ReadingProgress, ReadingStats } from '../../shared/types';
 import { isAllowedExternalUrl } from '../net/httpClient';
 import type { SaveAnnotationInput } from '../../shared/ipc';
@@ -11,6 +14,8 @@ export function hashBookId(bookId: string) {
 }
 type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
 const nonempty = (v: unknown) => typeof v === 'string' && !!v.trim() && !v.includes('\0');
+const inRange = (v: unknown, min: number, max: number) =>
+  typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 export function validSetting(key: string, value: unknown): boolean {
   switch (key) {
     case 'enabledSources':
@@ -27,7 +32,14 @@ export function validSetting(key: string, value: unknown): boolean {
         if (k === 'ttlDays') return v >= 1 && v <= 365;
         return k === 'maxSizeMb' && v >= 20 && v <= 5120;
       });
-    case 'theme': return typeof value === 'string' && ['paper', 'sepia', 'sage', 'midnight'].includes(value);
+    case 'theme': return typeof value === 'string' && (VALID_READER_THEMES as readonly string[]).includes(value);
+    case 'sourcesPresetVersion': return Number.isInteger(value) && inRange(value, 0, 100);
+    case 'firstLineIndent': return typeof value === 'boolean';
+    case 'pageMargin': return inRange(value, 8, 64);
+    case 'brightness': return inRange(value, 30, 100);
+    case 'warmth': return inRange(value, 0, 60);
+    case 'pageAnimation': return typeof value === 'string' && (VALID_PAGE_ANIMATIONS as readonly string[]).includes(value);
+    case 'autoReadSpeed': return inRange(value, 10, 200);
     case 'font': return typeof value === 'string' && ['serif', 'sans', 'kai', 'mono'].includes(value);
     case 'locale': return value === 'zh' || value === 'en';
     case 'layout': return value === 'scroll' || value === 'paginated' || value === 'vertical';
@@ -68,6 +80,13 @@ export function createLibraryStore(userDataDir: string) {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
       const rawSettings = { ...(parsed.settings ?? {}) };
       if (Array.isArray(rawSettings.enabledSources)) {
+        // 先识别旧预设，避免合并默认值时掩盖缺失的版本号。
+        rawSettings.sourcesPresetVersion ??= 0;
+        if (validSetting('sourcesPresetVersion', rawSettings.sourcesPresetVersion) &&
+            rawSettings.sourcesPresetVersion < SOURCES_PRESET_VERSION && isLegacyDefaultSources(rawSettings.enabledSources)) {
+          rawSettings.enabledSources = [...DEFAULT_ENABLED_SOURCES];
+          rawSettings.sourcesPresetVersion = SOURCES_PRESET_VERSION;
+        }
         // 自动过滤已下线的旧版书源标识，保证旧配置文件平滑升级。
         rawSettings.enabledSources = rawSettings.enabledSources.filter(
           (s): s is (typeof ONLINE_SEARCH_SOURCES)[number] | 'opds' => s === 'opds' || ONLINE_SEARCH_SOURCES.includes(s),

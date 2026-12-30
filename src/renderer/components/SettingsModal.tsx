@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, X } from 'lucide-react';
 import {
-  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, ONLINE_SEARCH_SOURCES, SOURCE_CATEGORIES, SOURCE_META,
+  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, getSourcesForCategory, ONLINE_SEARCH_SOURCES,
+  SOURCE_CATEGORIES, SOURCE_META, SOURCES_PRESET_VERSION,
 } from '../../shared/constants';
-import type { SourceHealthResult } from '../../shared/types';
+import type { BookSource, SourceHealthResult } from '../../shared/types';
 import { t } from '../../shared/i18n';
 import { useAppStore } from '../store/useAppStore';
 
@@ -127,7 +128,7 @@ function OpdsFeeds({ healthMap }: { healthMap: Record<string, SourceHealthResult
         <div key={feed.id} className={`flex items-center gap-3 md:gap-5 border-b py-3 ${rule}`}>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <p className="font-folio-serif text-[15px] break-words">{feed.name}</p>
+              <p className="min-w-0 font-folio-serif text-[15px] [overflow-wrap:anywhere]">{feed.name}</p>
               <HealthBadge result={health} zh={zh} />
             </div>
             <p className={`${quiet} truncate`} title={feed.url}>{feed.url}</p>
@@ -150,11 +151,11 @@ function OpdsFeeds({ healthMap }: { healthMap: Record<string, SourceHealthResult
         e.preventDefault();
         if (!testing && name.trim() && address) addFeed();
       }}>
-        <div className="flex items-end gap-3 flex-wrap">
-          <input data-testid="opds-name-input" className={`${field} flex-[1_1_90px]`}
+        <div className="grid grid-cols-2 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto_auto] items-end gap-3">
+          <input data-testid="opds-name-input" className={`${field} max-md:col-span-2`}
             aria-label={zh ? '名称' : 'Name'} placeholder={zh ? '名称' : 'Name'}
             value={name} onChange={e => setName(e.target.value)} />
-          <input type="url" data-testid="opds-url-input" className={`${field} flex-[3_1_210px]`}
+          <input type="url" data-testid="opds-url-input" className={`${field} max-md:col-span-2`}
             aria-label={zh ? 'OPDS 1.2 / 2.0 地址' : 'OPDS 1.2 / 2.0 URL'} placeholder={zh ? 'OPDS 1.2 / 2.0 地址' : 'OPDS 1.2 / 2.0 URL'}
             value={url} readOnly={testing} onChange={e => { setUrl(e.target.value); setFeedback(''); }} />
           <button type="button" className={action} data-testid="opds-test-btn" disabled={!address || testing}
@@ -172,6 +173,10 @@ function SourceList() {
   const { settings, updateSettings, checkSourceHealth } = useAppStore();
   const zh = settings.locale === 'zh';
   const enabled = settings.enabledSources ?? DEFAULT_ENABLED_SOURCES;
+  const feeds = settings.customOpdsFeeds ?? [];
+  const hasOlderPreset = (settings.sourcesPresetVersion ?? 0) < SOURCES_PRESET_VERSION;
+  const countLabel = (count: number, total: number) => zh ? `已启用 ${count} / 共 ${total}` : `${count} / ${total} enabled`;
+  const sourceCounts = (ids: BookSource[]) => countLabel(ids.filter(id => enabled.includes(id)).length, ids.length);
   const [checking, setChecking] = useState(false);
   const [healthMap, setHealthMap] = useState<Record<string, SourceHealthResult>>({});
   const [healthSummary, setHealthSummary] = useState('');
@@ -203,15 +208,64 @@ function SourceList() {
     }
   }
 
+  function renderSource(id: BookSource) {
+    const meta = SOURCE_META[id];
+    const name = zh ? meta.nameZh : meta.nameEn;
+    const health = healthMap[id];
+    return (
+      <div key={id} className={`flex items-center justify-between gap-3 md:gap-6 py-3 border-b last:border-0 ${rule}`}>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="font-folio-serif text-[15px] font-medium">{name}</h3>
+            {(zh ? meta.badgeZh : meta.badgeEn) && (
+              <span className="shrink-0 whitespace-nowrap text-[11px] px-1.5 py-0.5 border border-[var(--folio-border-strong)] text-[var(--folio-muted)] rounded-[2px]">
+                {zh ? meta.badgeZh : meta.badgeEn}
+              </span>
+            )}
+            <HealthBadge result={health} zh={zh} />
+          </div>
+          <p className={`${quiet} mt-0.5`}>{zh ? meta.descriptionZh : meta.descriptionEn}</p>
+          {health && (health.state === 'limited' || health.state === 'error') && (
+            <p className="text-[11px] mt-0.5 text-[var(--folio-accent)] break-words">{health.message}</p>
+          )}
+          {id === 'google_books' && (
+            <input type="password" autoComplete="off" aria-label="Google Books API Key"
+              className={`${field} max-w-sm mt-1`} placeholder={zh ? '可选：填写个人 Google Books API Key' : 'Optional Google Books API Key'}
+              defaultValue={settings.googleBooksApiKey ?? ''}
+              onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+              onBlur={e => {
+                const value = e.target.value.trim();
+                if (value !== settings.googleBooksApiKey) void updateSettings({ googleBooksApiKey: value });
+              }} />
+          )}
+        </div>
+        <Switch label={name} testId={`source-toggle-${id}`} checked={enabled.includes(id)}
+          onChange={checked => void updateSettings({
+            enabledSources: checked ? [...enabled, id] : enabled.filter(source => source !== id),
+          })} />
+      </div>
+    );
+  }
+
   return (
-    <div className="pb-6">
+    <div className="min-w-0 pb-6">
+      <div className={`flex items-center flex-wrap justify-between gap-x-3 gap-y-1 mt-3 ${hasOlderPreset ? 'bg-[var(--folio-elevated)] px-3' : ''}`}>
+        <span className={quiet}>
+          {hasOlderPreset ? (zh ? '推荐书源已更新，已保留你的选择。' : 'New recommendations available. Your selection is unchanged.')
+            : (zh ? `推荐开启 ${DEFAULT_ENABLED_SOURCES.length} 个书源` : `${DEFAULT_ENABLED_SOURCES.length} recommended sources`)}
+        </span>
+        <button type="button" className="folio-link min-h-10" data-testid="restore-recommended-sources-btn"
+          onClick={() => void updateSettings({
+            enabledSources: [...DEFAULT_ENABLED_SOURCES], sourcesPresetVersion: SOURCES_PRESET_VERSION,
+          })}>{zh ? '恢复推荐书源' : 'Restore recommended sources'}</button>
+      </div>
       <div className={`flex flex-wrap items-center justify-between gap-3 pt-4 pb-3 border-b ${rule}`}>
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-folio-serif text-[var(--folio-ink)]">
             {zh ? `书源连通与测速（共 ${ONLINE_SEARCH_SOURCES.length} 个内置书源）` : `Source Latency & Health (${ONLINE_SEARCH_SOURCES.length} built-in)`}
           </p>
           <p role="status" className={`${quiet} mt-0.5 break-words`}>
-            {healthSummary || (zh ? '默认开启快速主力源；可一键检测各源连通状态与响应耗时。' : 'Fast core sources enabled by default. Probe latency & availability anytime.')}
+            {healthSummary || (zh ? '检测各书源能否连接和响应耗时。' : 'Check availability and response times.')}
           </p>
         </div>
         <button
@@ -225,54 +279,32 @@ function SourceList() {
           <span>{checking ? (zh ? '测速中…' : 'Probing…') : (Object.keys(healthMap).length ? (zh ? '重新测速' : 'Re-check') : (zh ? '书源测速' : 'Check Health'))}</span>
         </button>
       </div>
-      {SOURCE_CATEGORIES.map((category, index) => (
-        <section key={category.id} className="pt-6">
-          <h2 className={`font-folio-serif text-[17px] font-semibold pb-2 border-b text-[var(--folio-secondary)] ${rule}`}>
-            <span className="text-[var(--folio-accent)]">{zh ? category.numeral : index + 1}</span>
-            {' · '}{zh ? category.labelZh : category.labelEn}
-          </h2>
-          {category.id === 'custom_opds' ? <OpdsFeeds healthMap={healthMap} /> : ONLINE_SEARCH_SOURCES
-            .filter(id => SOURCE_META[id].category === category.id)
-            .map(id => {
-              const meta = SOURCE_META[id];
-              const name = zh ? meta.nameZh : meta.nameEn;
-              const health = healthMap[id];
-              return (
-                <div key={id} className={`flex items-center justify-between gap-3 md:gap-6 py-3 border-b last:border-0 ${rule}`}>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-folio-serif text-[15px] font-medium">{name}</h3>
-                      {(zh ? meta.badgeZh : meta.badgeEn) && (
-                        <span className="shrink-0 whitespace-nowrap text-[11px] px-1.5 py-0.5 border border-[var(--folio-border-strong)] text-[var(--folio-muted)] rounded-[2px]">
-                          {zh ? meta.badgeZh : meta.badgeEn}
-                        </span>
-                      )}
-                      <HealthBadge result={health} zh={zh} />
-                    </div>
-                    <p className={`${quiet} mt-0.5`}>{zh ? meta.descriptionZh : meta.descriptionEn}</p>
-                    {health && (health.state === 'limited' || health.state === 'error') && (
-                      <p className="text-[11px] mt-0.5 text-[var(--folio-accent)] break-words">{health.message}</p>
-                    )}
-                    {id === 'google_books' && (
-                      <input type="password" autoComplete="off" aria-label="Google Books API Key"
-                        className={`${field} max-w-sm mt-1`} placeholder={zh ? '可选：填写个人 Google Books API Key' : 'Optional Google Books API Key'}
-                        defaultValue={settings.googleBooksApiKey ?? ''}
-                        onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                        onBlur={e => {
-                          const value = e.target.value.trim();
-                          if (value !== settings.googleBooksApiKey) void updateSettings({ googleBooksApiKey: value });
-                        }} />
-                    )}
-                  </div>
-                  <Switch label={name} testId={`source-toggle-${id}`} checked={enabled.includes(id)}
-                    onChange={checked => void updateSettings({
-                      enabledSources: checked ? [...enabled, id] : enabled.filter(source => source !== id),
-                    })} />
-                </div>
-              );
-            })}
-        </section>
-      ))}
+      {SOURCE_CATEGORIES.map((category, index) => {
+        const custom = category.id === 'custom_opds';
+        const primary = getSourcesForCategory(category.id, 'primary');
+        const more = getSourcesForCategory(category.id, 'more');
+        const counts = custom ? countLabel(feeds.filter(feed => feed.enabled).length, feeds.length)
+          : sourceCounts([...primary, ...more]);
+        return (
+          <details key={category.id} open className={`min-w-0 border-b ${rule}`}>
+            <summary className="cursor-pointer py-4 font-folio-serif text-[16px] font-semibold text-[var(--folio-secondary)]">
+              <span className="text-[var(--folio-accent)]">{zh ? category.numeral : index + 1}</span>
+              {' · '}{zh ? category.labelZh : category.labelEn}
+              <span className={`${quiet} inline-block ml-3 font-normal tabular-nums`}>{counts}</span>
+            </summary>
+            {custom ? <OpdsFeeds healthMap={healthMap} /> : primary.map(renderSource)}
+            {more.length > 0 && (
+              <details className="mb-2">
+                <summary className="cursor-pointer py-3 text-[13px] text-[var(--folio-muted)] hover:text-[var(--folio-accent)]">
+                  {zh ? '更多 / 需自配源' : 'More / setup required'}
+                  <span className="inline-block tabular-nums">（{sourceCounts(more)}）</span>
+                </summary>
+                {more.map(renderSource)}
+              </details>
+            )}
+          </details>
+        );
+      })}
     </div>
   );
 }

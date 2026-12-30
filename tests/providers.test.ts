@@ -22,7 +22,7 @@ import {
   clearOpenStaxCache,
   clearPressbooksCache,
 } from '../src/main/providers/academicProviders';
-import { dedupeAndRankBooks, SOURCE_TIMEOUT_MS } from '../src/main/providers/registry';
+import { dedupeAndRankBooks, SOURCE_TIMEOUT_MS, toSourceAlternative } from '../src/main/providers/registry';
 import {
   buildDaizhigeCatalog,
   filterDaizhigeCatalog,
@@ -47,7 +47,7 @@ import {
 import { checkSourceHealth } from '../src/main/providers/healthCheck';
 import { loadBookContent } from '../src/main/content/bookLoader';
 import { parseHtmlToChapters, parseStandardEbooksSinglePage, parseMarkdownToChapters, detectStartChapterIndex } from '../src/main/content/htmlTextParser';
-import { SOURCE_META, ONLINE_SEARCH_SOURCES } from '../src/shared/constants';
+import { DEFAULT_ENABLED_SOURCES, getSourcesForCategory, SOURCE_CATEGORIES, SOURCE_META, ONLINE_SEARCH_SOURCES } from '../src/shared/constants';
 import { IPC_CHANNELS } from '../src/shared/ipc';
 import type { BookRecord } from '../src/shared/types';
 
@@ -477,6 +477,28 @@ describe('parseArxivAtomXml', () => {
   });
 });
 
+it('四类书源按主力和更多分组，推荐列表只启用八个内置源', () => {
+  const sources = SOURCE_CATEGORIES.flatMap(({ id }) => {
+    const primary = getSourcesForCategory(id, 'primary');
+    const more = getSourcesForCategory(id, 'more');
+    expect(getSourcesForCategory(id)).toEqual([...primary, ...more]);
+    for (const source of [...primary, ...more]) {
+      expect(SOURCE_META[source].category).toBe(id);
+      expect(SOURCE_META[source].groupTier).toBe(primary.includes(source) ? 'primary' : 'more');
+    }
+    return [...primary, ...more];
+  });
+  expect(sources.sort()).toEqual([...ONLINE_SEARCH_SOURCES, 'opds'].sort());
+  expect(getSourcesForCategory('custom_opds')).toEqual(['opds']);
+  expect(getSourcesForCategory('academic', 'more')).toEqual(['doab', 'oapen', 'google_books']);
+  expect(DEFAULT_ENABLED_SOURCES).toEqual([
+    'wikisource', 'daizhige', 'chinese_poetry', 'gutenberg', 'standard_ebooks',
+    'open_textbook_library', 'openstax', 'pressbooks',
+  ]);
+  expect(ONLINE_SEARCH_SOURCES.filter(id => SOURCE_META[id].defaultEnabled)).toEqual(DEFAULT_ENABLED_SOURCES);
+  for (const id of ['doab', 'oapen', 'loc', 'google_books']) expect(DEFAULT_ENABLED_SOURCES).not.toContain(id);
+});
+
 describe('dedupeAndRankBooks', () => {
   const catalogCopyright = {
     tier: 'catalog_external' as const,
@@ -509,6 +531,69 @@ describe('dedupeAndRankBooks', () => {
     expect(record.description).toBe('A much longer description about Elizabeth and Darcy.');
     expect(record.subjects).toEqual(expect.arrayContaining(['Fiction', 'Classic']));
     expect(record.downloads).toBe(10);
+  });
+
+  it('简繁同书只显示一张卡片，逐次合并仍保留独立的原书记录', () => {
+    const base = { title: '紅樓夢', authors: ['曹雪芹'], language: 'zh' };
+    const web = book({ ...base, id: 'ctext:1', source: 'ctext', copyright: catalogCopyright, downloads: 500 });
+    const scan = book({ ...base, id: 'shuge:1', source: 'shuge', formats: { pdf: 'scan.pdf' }, downloads: 200 });
+    const text = book({ ...base, id: 'wikisource:1', source: 'wikisource', title: '红楼梦',
+      formats: { wikisource: 'wiki' }, wikisourceTitle: '紅樓夢', downloads: 5 });
+    const other = book({ ...text, id: 'wikisource:2', sourceId: '2', downloads: 8 });
+    const first = dedupeAndRankBooks([web, scan, text], '红楼梦');
+    expect(first).toHaveLength(1);
+    expect(first[0].id).toBe(text.id);
+    const [merged] = dedupeAndRankBooks([...first, other, text], '紅樓夢');
+    expect(merged.id).toBe(other.id);
+    expect(merged.alternatives?.map(a => a.book)).toEqual([other, text, scan, web]);
+    expect(merged.alternatives?.map(a => a.readableInApp)).toEqual([true, true, true, false]);
+    expect(toSourceAlternative(merged).book).not.toHaveProperty('alternatives');
+    expect(dedupeAndRankBooks([merged], { query: '红楼梦', freeFullTextOnly: true })[0]
+      .alternatives?.map(a => a.id)).toEqual([other.id, text.id, scan.id]);
+  });
+
+  it('首位作者也做简繁匹配，同名但作者不同的书仍分开', () => {
+    const records = [
+      book({ title: '诗集', authors: ['苏轼'] }),
+      book({ title: '詩集', authors: ['蘇轼', '編者'], id: 'wikisource:1', source: 'wikisource' }),
+      book({ title: '诗集', authors: ['李白'], id: 'gutenberg:2', sourceId: '2' }),
+    ];
+    const merged = dedupeAndRankBooks(records, '詩集');
+    expect(merged).toHaveLength(2);
+    expect(merged.find(b => b.authors[0] === '苏轼')?.alternatives).toHaveLength(2);
+  });
+
+  it('优先直读，其次按书名相关性和下载量排序', () => {
+    const records = [
+      book({ title: 'Dune', authors: ['A'], copyright: catalogCopyright, downloads: 999 }),
+      book({ title: 'A guide', description: 'Dune', downloads: 500 }),
+      book({ title: 'In Dune', downloads: 20 }), book({ title: 'Dune II', downloads: 2 }),
+      book({ title: 'Dune III', downloads: 4 }), book({ title: 'Dune', authors: ['B'] }),
+    ];
+    expect(dedupeAndRankBooks(records, 'Dune').map(b => b.title))
+      .toEqual(['Dune', 'Dune III', 'Dune II', 'In Dune', 'A guide', 'Dune']);
+  });
+
+  it('过滤空标题、乱码和无关项，允许作者、简介、主题与任一有效查询词匹配', () => {
+    const records = [
+      book({ title: '  ' }), book({ title: '紅樓夢\uFFFD\uFFFD\uFFFD' }), book({ title: 'A novel' }),
+      book({ title: '甲', authors: ['曹雪芹'] }), book({ title: '乙', description: '紅樓夢' }),
+      book({ title: '丙', subjects: ['古詩'] }), book({ title: 'Dreams' }),
+    ];
+    expect(dedupeAndRankBooks(records, 'a 曹雪芹 红楼梦 诗 dream').map(b => b.title))
+      .toEqual(['甲', '乙', '丙', 'Dreams']);
+    expect(dedupeAndRankBooks(records, '   ')).toHaveLength(5);
+    expect(dedupeAndRankBooks([records[2]], 'dream')).toHaveLength(1);
+  });
+
+  it('保留诗句 openingQuote 与反向书名包含的合法古籍/诗词结果', () => {
+    const poem = book({ source: 'chinese_poetry', sourceId: 'lb', title: '静夜思', openingQuote: '床前明月光，疑是地上霜。' });
+    const hlm = book({ source: 'daizhige', sourceId: 'hlm', title: '红楼梦', authors: ['曹雪芹'] });
+    const filler1 = book({ source: 'gutenberg', sourceId: '1', title: 'Unrelated Alpha' });
+    const filler2 = book({ source: 'gutenberg', sourceId: '2', title: 'Unrelated Beta' });
+    const filler3 = book({ source: 'gutenberg', sourceId: '3', title: 'Unrelated Gamma' });
+    expect(dedupeAndRankBooks([poem, filler1, filler2, filler3], '床前明月光').map(b => b.title)).toEqual(['静夜思']);
+    expect(dedupeAndRankBooks([hlm, filler1, filler2, filler3], '红楼梦脂评').map(b => b.title)).toEqual(['红楼梦']);
   });
 
   it('ranks exact title matches first, then prefix, then substring', () => {
@@ -749,7 +834,8 @@ describe('Classic, Chinese & Academic open source parsers', () => {
     expect(gbooks[0].id).toBe('google_books:pd1');
     expect(gbooks[0].copyright.tier).toBe('public_domain');
 
-    expect(SOURCE_TIMEOUT_MS.gutenberg).toBeLessThanOrEqual(4000);
+    expect(SOURCE_TIMEOUT_MS.gutenberg).toBeLessThanOrEqual(9000);
+    expect(SOURCE_TIMEOUT_MS.gutenberg).toBeLessThan(SOURCE_TIMEOUT_MS.loc);
     expect(SOURCE_TIMEOUT_MS.shuge).toBeGreaterThanOrEqual(9000);
     expect(SOURCE_TIMEOUT_MS.loc).toBeGreaterThanOrEqual(10000);
     expect(SOURCE_TIMEOUT_MS.open_textbook_library).toBeGreaterThanOrEqual(9000);
@@ -1364,7 +1450,7 @@ describe('Source health check engine', () => {
     expect(SOURCE_META.free_programming_books.category).toBe('academic');
     expect(SOURCE_META.standard_ebooks).toBeTruthy();
     expect(SOURCE_META.pressbooks).toBeTruthy();
-    expect(SOURCE_TIMEOUT_MS.loc).toBe(11000);
+    expect(SOURCE_TIMEOUT_MS.loc).toBeGreaterThanOrEqual(11000);
   });
 
   it('marks a 2xx probe taking >4500ms as slow with exact latencyMs', async () => {

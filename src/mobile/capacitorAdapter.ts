@@ -5,8 +5,12 @@ import {
   DEFAULT_CACHE_SETTINGS,
   DEFAULT_ENABLED_SOURCES,
   DEFAULT_READER_SETTINGS,
+  isLegacyDefaultSources,
   ONLINE_SEARCH_SOURCES,
   pickCoverAccent,
+  SOURCES_PRESET_VERSION,
+  VALID_PAGE_ANIMATIONS,
+  VALID_READER_THEMES,
 } from '../shared/constants';
 import type {
   AppMeta,
@@ -114,6 +118,7 @@ function isAllowedSource(value: unknown): value is BookSource {
 
 function sanitizeEnabledSources(value: unknown): BookSource[] {
   if (!Array.isArray(value)) return [...DEFAULT_ENABLED_SOURCES];
+  if (!value.length) return [];
   // Strip legacy retired source IDs (feedbooks, manybooks, ...) and duplicates.
   const valid = Array.from(new Set(value.filter(isAllowedSource)));
   return valid.length > 0 ? valid : [...DEFAULT_ENABLED_SOURCES];
@@ -155,11 +160,19 @@ function sanitizeReaderSettings(raw: unknown, base: ReaderSettings): ReaderSetti
   const src = isPlainObject(raw) ? raw : {};
   const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
     typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
-  const validNum = (v: unknown, fallback: number): number =>
-    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 5000 ? v : fallback;
+  const validNum = <T extends number | undefined>(v: unknown, fallback: T, min = 0, max = 5000): number | T =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : fallback;
 
   return {
-    theme: oneOf(src.theme, ['paper', 'sepia', 'sage', 'midnight'] as const, base.theme),
+    theme: oneOf(src.theme, VALID_READER_THEMES, base.theme),
+    sourcesPresetVersion: Number.isInteger(src.sourcesPresetVersion)
+      ? validNum(src.sourcesPresetVersion, base.sourcesPresetVersion, 0, 100) : base.sourcesPresetVersion,
+    firstLineIndent: typeof src.firstLineIndent === 'boolean' ? src.firstLineIndent : base.firstLineIndent,
+    pageMargin: validNum(src.pageMargin, base.pageMargin, 8, 64),
+    brightness: validNum(src.brightness, base.brightness, 30, 100),
+    warmth: validNum(src.warmth, base.warmth, 0, 60),
+    pageAnimation: oneOf(src.pageAnimation, VALID_PAGE_ANIMATIONS, base.pageAnimation ?? 'slide'),
+    autoReadSpeed: validNum(src.autoReadSpeed, base.autoReadSpeed, 10, 200),
     font: oneOf(src.font, ['serif', 'sans', 'kai', 'mono'] as const, base.font),
     fontSize: validNum(src.fontSize, base.fontSize),
     lineHeight: validNum(src.lineHeight, base.lineHeight),
@@ -352,7 +365,15 @@ export function createCapacitorAdapter(): PlatformAdapter {
 
   async function loadSettings(): Promise<ReaderSettings> {
     const stored = await readPref<unknown>(PREF_KEYS.SETTINGS, {});
-    return sanitizeReaderSettings(stored, defaultReaderSettings());
+    const loaded = sanitizeReaderSettings(stored, defaultReaderSettings());
+    if (isPlainObject(stored) && Array.isArray(stored.enabledSources)) {
+      if (stored.sourcesPresetVersion == null) loaded.sourcesPresetVersion = 0;
+      if ((loaded.sourcesPresetVersion ?? 0) < SOURCES_PRESET_VERSION && isLegacyDefaultSources(stored.enabledSources)) {
+        loaded.enabledSources = [...DEFAULT_ENABLED_SOURCES];
+        loaded.sourcesPresetVersion = SOURCES_PRESET_VERSION;
+      }
+    }
+    return loaded;
   }
 
   // Silent TTL/LRU disk cleanup on startup; cache.cleanup also sweeps legacy disk entries when memoryOnly is true.
@@ -407,9 +428,9 @@ export function createCapacitorAdapter(): PlatformAdapter {
       const settings = await loadSettings();
       const enriched: SearchQuery = {
         ...query,
-        customOpdsFeeds: query.customOpdsFeeds !== undefined
-          ? sanitizeCustomOpdsFeeds(query.customOpdsFeeds)
-          : (settings.customOpdsFeeds ?? []),
+        customOpdsFeeds: query.sources && !query.sources.includes('opds') ? []
+          : query.customOpdsFeeds !== undefined ? sanitizeCustomOpdsFeeds(query.customOpdsFeeds)
+            : (settings.customOpdsFeeds ?? []),
         googleBooksApiKey: query.googleBooksApiKey ?? settings.googleBooksApiKey,
       };
       void runFederatedSearch(searchId, enriched, (event) => {

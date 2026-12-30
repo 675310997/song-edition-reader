@@ -1,4 +1,4 @@
-import type { BookRecord, BookSource, SearchQuery, SearchStreamEvent } from '../../shared/types';
+import type { BookRecord, BookSource, BookSourceAlternative, SearchQuery, SearchStreamEvent } from '../../shared/types';
 import { ONLINE_SEARCH_SOURCES } from '../../shared/constants';
 import { searchGutenberg } from './gutenberg';
 import { searchOpenLibrary } from './openLibrary';
@@ -6,7 +6,7 @@ import { searchInternetArchive } from './internetArchive';
 import { searchArxiv } from './arxiv';
 import { searchWikisource } from './wikisource';
 import { searchLibraryOfCongress, searchStandardEbooks } from './classicProviders';
-import { searchCtext, searchShuge } from './chineseProviders';
+import { normalizeChineseQuery, searchCtext, searchShuge } from './chineseProviders';
 import { searchDoab, searchGoogleBooks, searchOapen, searchOpenStax, searchOpenTextbookLibrary, searchPressbooks } from './academicProviders';
 import { searchOpdsFeed } from './opdsProvider';
 import { searchDaizhige } from './daizhigeProvider';
@@ -35,31 +35,30 @@ const providers: Record<BuiltIn, (query: SearchQuery, signal: AbortSignal) => Pr
   free_programming_books: searchFreeProgrammingBooks,
 };
 
-// 快源保持 3.5-4 秒严格截断，慢源（LOC / 书格 / OTL / Pressbooks / CText / 自定义 OPDS）单独放宽超时。
+// 结合海外 HTTPS 往返实测（~6s）为各源设置独立超时；快源仍严格低于慢源，且流式返回不拖慢整体首屏。
 export const SOURCE_TIMEOUT_MS: Record<Exclude<BookSource, 'local'>, number> = {
-  gutenberg: 4000,
-  open_library: 4000,
-  internet_archive: 4000,
-  wikisource: 4000,
-  arxiv: 4000,
-  openstax: 4000,
-  standard_ebooks: 8000,
-  google_books: 4500,
-  doab: 4500,
-  oapen: 4500,
-  shuge: 9000,
-  ctext: 10000,
-  open_textbook_library: 10000,
-  pressbooks: 10000,
-  loc: 11000,
-  daizhige: 12000,
-  chinese_poetry: 10000,
-  free_programming_books: 10000,
-  opds: 10000,
+  gutenberg: 9000,
+  open_library: 8500,
+  internet_archive: 8500,
+  wikisource: 8500,
+  arxiv: 8500,
+  openstax: 8500,
+  standard_ebooks: 11000,
+  google_books: 8000,
+  doab: 8000,
+  oapen: 8000,
+  shuge: 11000,
+  ctext: 11000,
+  open_textbook_library: 12000,
+  pressbooks: 12000,
+  loc: 14000,
+  daizhige: 15000,
+  chinese_poetry: 12000,
+  free_programming_books: 12000,
+  opds: 12000,
 };
 
 const active = new Map<string, AbortController>();
-const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const readable = (b: BookRecord) => b.copyright.readableInApp && ['public_domain', 'open_access'].includes(b.copyright.tier);
 const codes: Record<string, string> = {
   eng: 'en', english: 'en', chi: 'zh', zho: 'zh', chinese: 'zh', jpn: 'ja', japanese: 'ja',
@@ -74,29 +73,80 @@ function matches(book: BookRecord, query: SearchQuery) {
     return (codes[key] ?? key) === query.language;
   });
 }
+export function toSourceAlternative(record: BookRecord): BookSourceAlternative {
+  // 只保存单个版本的快照，避免再次聚合时递归嵌套。
+  const { alternatives: _, ...book } = record;
+  const { id, source, sourceId, title, formats, copyright, iaIdentifier, wikisourceLang,
+    wikisourceTitle, ctextUrn, opdsFeedId, downloads, coverUrl } = book;
+  return { id, source, sourceId, title, formats, copyright, iaIdentifier, wikisourceLang,
+    wikisourceTitle, ctextUrn, opdsFeedId, downloads, coverUrl, readableInApp: readable(book), book };
+}
+
+function formatRank({ source, formats }: BookRecord) {
+  if (source === 'standard_ebooks' || formats.epub || formats.html || formats.md || formats.wikisource) return 2;
+  return formats.pdf && !formats.txt ? 0 : 1;
+}
+
+function compareVersions(a: BookRecord, b: BookRecord) {
+  return Number(readable(b)) - Number(readable(a)) || formatRank(b) - formatRank(a) ||
+    (b.downloads ?? 0) - (a.downloads ?? 0);
+}
+
+function mergeVersions(versions: BookRecord[]): BookRecord {
+  const [first] = versions.sort(compareVersions);
+  if (versions.length === 1) return first;
+  return {
+    ...first,
+    coverUrl: versions.find(b => b.coverUrl)?.coverUrl,
+    publishYear: versions.find(b => b.publishYear != null)?.publishYear,
+    description: versions.reduce((best, b) =>
+      (b.description?.length ?? 0) > (best?.length ?? 0) ? b.description : best, first.description),
+    subjects: [...new Set(versions.flatMap(b => b.subjects ?? []))],
+    downloads: Math.max(...versions.map(b => b.downloads ?? 0)),
+    alternatives: versions.map(toSourceAlternative),
+  };
+}
+
 export function dedupeAndRankBooks(books: BookRecord[], input: SearchQuery | string = '') {
   const query = typeof input === 'string' ? { query: input } : input;
-  const unique = new Map<string, BookRecord>();
-  for (const book of books) {
-    if (!matches(book, query)) continue;
-    const key = normalize(book.title) + '|' + normalize(book.authors[0] ?? '');
-    const old = unique.get(key);
-    if (!old) { unique.set(key, book); continue; }
-    const [first, second] = readable(book) && !readable(old) ? [book, old] : [old, book];
-    unique.set(key, {
-      ...first, coverUrl: first.coverUrl || second.coverUrl, publishYear: first.publishYear ?? second.publishYear,
-      description: (first.description?.length ?? 0) >= (second.description?.length ?? 0) ? first.description : second.description,
-      subjects: [...new Set([...first.subjects ?? [], ...second.subjects ?? []])],
-      downloads: Math.max(first.downloads ?? 0, second.downloads ?? 0),
-    });
+  const q = normalizeChineseQuery(query.query);
+  const tokens = query.query.split(/[^\p{L}\p{N}]+/u).map(normalizeChineseQuery)
+    .filter(word => word.length >= 2 || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(word));
+  const groups = new Map<string, Map<string, BookRecord>>();
+  for (const entry of books) {
+    // 已合并的卡片可能带有其他版本的下载量，重新排序须用原始数据。
+    const variants = entry.alternatives?.map(a => a.book) ?? [];
+    if (!variants.some(b => b.source === entry.source && b.sourceId === entry.sourceId)) variants.push(entry);
+    for (const book of variants) {
+      const title = book.title?.trim();
+      if (!title || title === '\uFFFD' || /\uFFFD.*\uFFFD/s.test(title) || !matches(book, query)) continue;
+      const key = normalizeChineseQuery(title) + '|' + normalizeChineseQuery(book.authors[0] ?? '');
+      const group = groups.get(key) ?? new Map<string, BookRecord>();
+      const sourceKey = book.source + ':' + book.sourceId;
+      const old = group.get(sourceKey);
+      if (!old || compareVersions(book, old) < 0) group.set(sourceKey, book);
+      groups.set(key, group);
+    }
   }
-  const q = normalize(query.query);
-  function score(book: BookRecord) {
-    const t = normalize(book.title);
-    return t === q ? 3 : t.startsWith(q) ? 2 : t.includes(q) ? 1 : 0;
+
+  const ranked: Array<{ book: BookRecord; score: number }> = [];
+  for (const group of groups.values()) {
+    const versions = [...group.values()];
+    const title = normalizeChineseQuery(versions[0].title);
+    const score = !q ? 0 : title === q ? 3 : title.startsWith(q) ? 2 : title.includes(q) ? 1 : 0;
+    // 少量结果可能来自正文检索。其余按整组匹配（含诗句摘录 openingQuote 与反向书名包含），避免误删合法古籍/诗词结果。
+    if (books.length > 2 && tokens.length && !score &&
+      !(title.length >= 2 && q.length >= 2 && q.includes(title)) &&
+      !versions.some(b =>
+        [b.title, ...b.authors, b.openingQuote, b.description, ...b.subjects ?? []].some(field => {
+          if (!field) return false;
+          const text = normalizeChineseQuery(field);
+          return tokens.some(token => text.includes(token));
+        }))) continue;
+    ranked.push({ book: mergeVersions(versions), score });
   }
-  return [...unique.values()].sort((a, b) => score(b) - score(a) || Number(readable(b)) - Number(readable(a)) ||
-    (b.downloads ?? 0) - (a.downloads ?? 0));
+  return ranked.sort((a, b) => Number(readable(b.book)) - Number(readable(a.book)) ||
+    b.score - a.score || (b.book.downloads ?? 0) - (a.book.downloads ?? 0)).map(item => item.book);
 }
 export function cancelSearch(searchId: string) {
   active.get(searchId)?.abort();

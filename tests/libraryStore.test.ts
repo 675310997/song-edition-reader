@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createLibraryStore, hashBookId, formatAnnotationsMarkdown } from '../src/main/store/libraryStore';
-import { DEFAULT_READER_SETTINGS } from '../src/shared/constants';
+import { DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, LEGACY_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
 import type { BookAnnotation, BookRecord } from '../src/shared/types';
 
 const makeBook = (id: string, title = 'Test Book'): BookRecord => ({
@@ -177,6 +177,47 @@ describe('createLibraryStore', () => {
     expect(standalone).toContain('## ' + note.bookTitle + ' · ' + note.bookAuthor);
     expect(standalone).toContain('> It is a truth universally acknowledged');
     expect(standalone.endsWith('\n')).toBe(true);
+  });
+
+  it('无版本旧六源按集合升级，下一次保存时写入八源及版本', () => {
+    const file = path.join(tempDir, 'folio-state.json');
+    writeFileSync(file, JSON.stringify({ settings: { enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() } }));
+    const store = createLibraryStore(tempDir);
+    const expected = { enabledSources: DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION };
+    expect(store.getSettings()).toMatchObject(expected);
+    store.updateSettings({ fontSize: 22 });
+    expect(JSON.parse(readFileSync(file, 'utf8')).settings).toMatchObject(expected);
+    expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ ...expected, fontSize: 22 });
+  });
+
+  it('保留用户自选、主动关闭全部及已升级后重新选择的旧六源', () => {
+    for (const settings of [
+      { enabledSources: ['loc', 'arxiv'], sourcesPresetVersion: 1 },
+      { enabledSources: [] },
+      { enabledSources: LEGACY_DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION },
+    ]) {
+      writeFileSync(path.join(tempDir, 'folio-state.json'), JSON.stringify({ settings }));
+      expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ sourcesPresetVersion: 0, ...settings });
+    }
+  });
+
+  it('保存并校验阅读主题、排版、翻页、亮度和自动阅读设置', () => {
+    const store = createLibraryStore(tempDir);
+    for (const theme of ['purewhite', 'bean', 'mistblue', 'warm', 'oled', 'charcoal', 'softink'] as const) {
+      expect(store.updateSettings({ theme }).theme).toBe(theme);
+    }
+    expect(store.updateSettings({ pageAnimation: 'curl' }).pageAnimation).toBe('curl');
+    const patch = { firstLineIndent: false, pageMargin: 8, brightness: 30, warmth: 60,
+      pageAnimation: 'cover' as const, autoReadSpeed: 200, sourcesPresetVersion: 100 };
+    store.updateSettings(patch);
+    expect(createLibraryStore(tempDir).getSettings()).toMatchObject({ ...patch, theme: 'softink' });
+    for (const [key, values] of Object.entries({
+      theme: ['blue'], firstLineIndent: [1], pageMargin: [7, 65, NaN], brightness: [29, 101],
+      warmth: [-1, 61], pageAnimation: ['fade'], autoReadSpeed: [9, 201, Infinity],
+      sourcesPresetVersion: [-1, 1.5, 101],
+    })) {
+      for (const value of values) expect(() => store.updateSettings({ [key]: value })).toThrow('无效的设置');
+    }
   });
 
   it('settingsGet/settingsUpdate merge patches and persist across reload', () => {

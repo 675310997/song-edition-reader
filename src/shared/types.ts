@@ -48,6 +48,24 @@ export interface BookFormats {
   md?: string;
 }
 
+export interface BookSourceAlternative {
+  id: string;
+  source: BookSource;
+  sourceId: string;
+  title: string;
+  readableInApp: boolean;
+  formats: BookFormats;
+  copyright: CopyrightInfo;
+  iaIdentifier?: string;
+  wikisourceLang?: string;
+  wikisourceTitle?: string;
+  ctextUrn?: string;
+  opdsFeedId?: string;
+  downloads?: number;
+  coverUrl?: string;
+  book: BookRecord;
+}
+
 export interface BookRecord {
   id: string;
   source: BookSource;
@@ -74,6 +92,7 @@ export interface BookRecord {
   localPath?: string;
   ctextUrn?: string;
   opdsFeedId?: string;
+  alternatives?: BookSourceAlternative[];
 }
 
 export interface CustomOpdsFeed {
@@ -195,6 +214,7 @@ export interface BookAnnotation {
   quote: string;
   note?: string;
   color: HighlightColor;
+  kind?: 'highlight' | 'note' | 'bookmark';
   createdAt: string;
   updatedAt: string;
 }
@@ -219,9 +239,21 @@ export interface LibraryEntry {
   finished: boolean;
 }
 
-export type ReaderTheme = 'paper' | 'sepia' | 'sage' | 'midnight';
+export type ReaderTheme =
+  | 'purewhite'
+  | 'paper'
+  | 'bean'
+  | 'mistblue'
+  | 'warm'
+  | 'oled'
+  | 'charcoal'
+  | 'softink'
+  | 'midnight'
+  | 'sepia'
+  | 'sage';
 export type ReaderFont = 'serif' | 'sans' | 'kai' | 'mono';
 export type ReaderLayout = 'scroll' | 'paginated' | 'vertical';
+export type PageTurnAnimation = 'curl' | 'cover' | 'slide' | 'none';
 export type AppLocale = 'zh' | 'en';
 
 export interface ReaderSettings {
@@ -234,6 +266,13 @@ export interface ReaderSettings {
   layout: ReaderLayout;
   locale: AppLocale;
   ttsRate: number;
+  sourcesPresetVersion?: number;
+  firstLineIndent?: boolean;
+  pageMargin?: number;
+  brightness?: number;
+  warmth?: number;
+  pageAnimation?: PageTurnAnimation;
+  autoReadSpeed?: number;
   enabledSources?: BookSource[];
   customOpdsFeeds?: CustomOpdsFeed[];
   googleBooksApiKey?: string;

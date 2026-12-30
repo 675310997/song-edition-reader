@@ -1,4 +1,5 @@
 import { Bookmark, BookmarkCheck, HardDriveDownload } from 'lucide-react';
+import { SOURCE_META } from '../../shared/constants';
 import { t } from '../../shared/i18n';
 import type { BookRecord, LibraryEntry } from '../../shared/types';
 import { useAppStore } from '../store/useAppStore';
@@ -9,6 +10,11 @@ export function BookCard({ book, libraryEntry, compact = false }: {
 }) {
   const { settings: { locale }, libraryMap, openBookDetail, openBook, toggleShelf, openExternal } = useAppStore();
   const saved = libraryMap.has(book.id);
+  const meta = SOURCE_META[book.source];
+  const name = locale === 'zh' ? meta.nameZh : meta.nameEn;
+  const shortName = book.source === 'gutenberg' ? (locale === 'zh' ? '古腾堡' : 'Gutenberg')
+    : name.length > 10 ? meta.shortCode : name;
+  const extra = (book.alternatives?.length ?? 1) - 1;
   const label = t(locale, saved ? 'removeFromShelf' : 'saveToShelf');
   const tag = book.copyright.tier === 'catalog_external' ? (locale === 'zh' ? '外链' : 'Catalog')
     : book.source === 'arxiv' ? 'PDF' : null;
@@ -35,6 +41,10 @@ export function BookCard({ book, libraryEntry, compact = false }: {
       <p className="mt-1 flex gap-2 items-center text-[13px] text-[var(--folio-muted)]">
         <span className="truncate">{book.authors.join(', ') || (locale === 'zh' ? '佚名' : 'Anonymous')}</span>
         {tag && <span className="text-[12px] shrink-0">{tag}</span>}
+      </p>
+      <p data-testid="book-card-sources" title={name} className="mt-1 flex items-center gap-1 text-[12px] text-[var(--folio-muted)]">
+        <span className="truncate">{shortName}</span>
+        {extra > 0 && <span className="shrink-0">· +{extra} {locale === 'zh' ? '来源' : extra === 1 ? 'source' : 'sources'}</span>}
       </p>
       {libraryEntry && (
         <div className="mt-2 flex items-center gap-2 text-[12px] text-[var(--folio-muted)]">

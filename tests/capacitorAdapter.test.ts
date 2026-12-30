@@ -205,7 +205,7 @@ import { Preferences } from '@capacitor/preferences';
 import { FilePicker } from '@capawesome/capacitor-file-picker';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { setHttpTransport } from '../src/main/net/httpClient';
-import { DEFAULT_ENABLED_SOURCES } from '../src/shared/constants';
+import { DEFAULT_ENABLED_SOURCES, LEGACY_DEFAULT_ENABLED_SOURCES, SOURCES_PRESET_VERSION } from '../src/shared/constants';
 import { createCapacitorAdapter } from '../src/mobile/capacitorAdapter';
 import { createCapacitorCache, mobileBookKey } from '../src/mobile/capacitorCache';
 import { createCapacitorHttpTransport } from '../src/mobile/capacitorHttp';
@@ -556,6 +556,58 @@ describe('createCapacitorAdapter', () => {
     setHttpTransport(null);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('限定搜索范围时不访问范围外的自定义 OPDS', async () => {
+    prefStore.set(SETTINGS_KEY, JSON.stringify({
+      customOpdsFeeds: [{ id: 'library', name: '书库', url: 'https://example.org/feed', enabled: true }],
+    }));
+    const fetchFeed = vi.fn().mockRejectedValue(new Error('不应请求此书源'));
+    vi.stubGlobal('fetch', fetchFeed);
+    const adapter = createCapacitorAdapter();
+    const done = new Promise<void>(resolve => adapter.onSearchChunk(event => { if (event.done) resolve(); }));
+    await adapter.searchStart({ query: 'test', sources: [] });
+    await done;
+    expect(fetchFeed).not.toHaveBeenCalled();
+  });
+
+  it('升级旧六源，保存其他设置时一并写入新版推荐书源', async () => {
+    prefStore.set(SETTINGS_KEY, JSON.stringify({ enabledSources: [...LEGACY_DEFAULT_ENABLED_SOURCES].reverse() }));
+    const adapter = createCapacitorAdapter();
+    const expected = { enabledSources: DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION };
+    expect(await adapter.settingsGet()).toMatchObject(expected);
+    await adapter.settingsUpdate({ fontSize: 20 });
+    expect(JSON.parse(prefStore.get(SETTINGS_KEY)!)).toMatchObject({ ...expected, fontSize: 20 });
+  });
+
+  it('保留自选书源及旧版本，允许关闭全部，已升级的旧六源保持不变', async () => {
+    const adapter = createCapacitorAdapter();
+    for (const settings of [
+      { enabledSources: ['open_library', 'loc'], sourcesPresetVersion: 1 },
+      { enabledSources: [] },
+      { enabledSources: LEGACY_DEFAULT_ENABLED_SOURCES, sourcesPresetVersion: SOURCES_PRESET_VERSION },
+    ]) {
+      prefStore.set(SETTINGS_KEY, JSON.stringify(settings));
+      expect(await adapter.settingsUpdate({ fontSize: 20 })).toMatchObject({ sourcesPresetVersion: 0, ...settings });
+    }
+  });
+
+  it('新阅读设置持久化，越界、非整数版本和非法选项保留原值', async () => {
+    const adapter = createCapacitorAdapter();
+    for (const theme of ['bean', 'warm', 'oled'] as const) {
+      expect((await adapter.settingsUpdate({ theme })).theme).toBe(theme);
+    }
+    const patch = { firstLineIndent: false, pageMargin: 64, brightness: 30, warmth: 60,
+      pageAnimation: 'none' as const, autoReadSpeed: 10, sourcesPresetVersion: 100 };
+    await adapter.settingsUpdate(patch);
+    expect(await createCapacitorAdapter().settingsGet()).toMatchObject({ ...patch, theme: 'oled' });
+    for (const invalid of [
+      { firstLineIndent: 1, pageMargin: 7, brightness: 29, warmth: -1, pageAnimation: 'fade', autoReadSpeed: 9, sourcesPresetVersion: -1 },
+      { theme: 'blue', pageMargin: 65, brightness: 101, warmth: 61, autoReadSpeed: 201, sourcesPresetVersion: 101 },
+      { pageMargin: NaN, brightness: Infinity, autoReadSpeed: NaN, sourcesPresetVersion: 1.5 },
+    ]) {
+      expect(await adapter.settingsUpdate(invalid as Partial<ReaderSettings>)).toMatchObject({ ...patch, theme: 'oled' });
+    }
   });
 
   it('strips legacy feedbooks/manybooks sources in settingsGet and settingsUpdate with DEFAULT_ENABLED_SOURCES fallback', async () => {

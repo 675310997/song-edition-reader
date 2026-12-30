@@ -3,7 +3,9 @@ import type {
   BookSourceCategory,
   CacheSettings,
   LicenseTier,
+  PageTurnAnimation,
   ReaderSettings,
+  ReaderTheme,
   SearchLanguageFilter,
 } from './types';
 
@@ -13,7 +15,9 @@ export const DEFAULT_CACHE_SETTINGS: CacheSettings = {
   memoryOnly: false,
 };
 
-export const DEFAULT_ENABLED_SOURCES: BookSource[] = [
+export const SOURCES_PRESET_VERSION = 2;
+
+export const LEGACY_DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'gutenberg',
   'wikisource',
   'openstax',
@@ -22,16 +26,72 @@ export const DEFAULT_ENABLED_SOURCES: BookSource[] = [
   'arxiv',
 ];
 
+export const DEFAULT_ENABLED_SOURCES: BookSource[] = [
+  'wikisource',
+  'daizhige',
+  'chinese_poetry',
+  'gutenberg',
+  'standard_ebooks',
+  'open_textbook_library',
+  'openstax',
+  'pressbooks',
+];
+
+export const VALID_READER_THEMES: readonly ReaderTheme[] = [
+  'purewhite',
+  'paper',
+  'bean',
+  'mistblue',
+  'warm',
+  'oled',
+  'charcoal',
+  'softink',
+  'midnight',
+  'sepia',
+  'sage',
+];
+
+export const VALID_PAGE_ANIMATIONS: readonly PageTurnAnimation[] = [
+  'curl',
+  'cover',
+  'slide',
+  'none',
+];
+
+export const READER_THEMES: ReadonlyArray<{
+  id: ReaderTheme;
+  labelZh: string;
+  labelEn: string;
+  bg: string;
+  ink: string;
+}> = [
+  { id: 'purewhite', labelZh: '纯白', labelEn: 'White', bg: '#FFFFFF', ink: '#1E1E1E' },
+  { id: 'paper', labelZh: '宣纸', labelEn: 'Paper', bg: '#F3EEE3', ink: '#1B1A17' },
+  { id: 'bean', labelZh: '豆沙绿', labelEn: 'Bean', bg: '#DCECD8', ink: '#1C2B1E' },
+  { id: 'mistblue', labelZh: '浅雾蓝', labelEn: 'Mist', bg: '#DCE6F2', ink: '#1D2939' },
+  { id: 'warm', labelZh: '暖黄', labelEn: 'Warm', bg: '#F4E8CE', ink: '#2B2118' },
+  { id: 'oled', labelZh: '纯黑', labelEn: 'OLED', bg: '#000000', ink: '#CFCBC4' },
+  { id: 'charcoal', labelZh: '深炭灰', labelEn: 'Charcoal', bg: '#1A1C20', ink: '#DDDBD5' },
+  { id: 'softink', labelZh: '柔墨灰', labelEn: 'Soft Ink', bg: '#26282C', ink: '#DFDDD7' },
+];
+
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   theme: 'paper',
   font: 'serif',
   fontSize: 18,
-  lineHeight: 1.85,
+  lineHeight: 1.8,
   maxWidth: 740,
-  paragraphSpacing: 16,
+  paragraphSpacing: 10,
   layout: 'scroll',
   locale: 'zh',
   ttsRate: 1.0,
+  sourcesPresetVersion: SOURCES_PRESET_VERSION,
+  firstLineIndent: true,
+  pageMargin: 24,
+  brightness: 100,
+  warmth: 0,
+  pageAnimation: 'slide',
+  autoReadSpeed: 40,
   enabledSources: [...DEFAULT_ENABLED_SOURCES],
   customOpdsFeeds: [],
   googleBooksApiKey: '',
@@ -41,6 +101,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
 export interface SourceMeta {
   id: BookSource;
   category: BookSourceCategory;
+  groupTier: 'primary' | 'more';
   defaultEnabled: boolean;
   nameZh: string;
   nameEn: string;
@@ -59,16 +120,17 @@ export const SOURCE_CATEGORIES: Array<{
   labelZh: string;
   labelEn: string;
 }> = [
-  { id: 'classics', numeral: '壹', labelZh: '经典公版小说', labelEn: 'Classic Fiction' },
-  { id: 'chinese', numeral: '贰', labelZh: '中文古籍与典籍', labelEn: 'Chinese Classics' },
-  { id: 'academic', numeral: '叁', labelZh: '大学开放教材与学术', labelEn: 'Open Textbooks & Academic' },
-  { id: 'custom_opds', numeral: '肆', labelZh: '自定义 OPDS 书源', labelEn: 'Custom OPDS Feeds' },
+  { id: 'chinese', numeral: '壹', labelZh: '中文古籍诗词', labelEn: 'Chinese Classics & Poetry' },
+  { id: 'classics', numeral: '贰', labelZh: '英文公版名著', labelEn: 'Classic Literature' },
+  { id: 'academic', numeral: '叁', labelZh: '开源教材与技术', labelEn: 'Open Textbooks & Tech' },
+  { id: 'custom_opds', numeral: '肆', labelZh: '自定义 OPDS', labelEn: 'Custom OPDS' },
 ];
 
 export const SOURCE_META: Record<BookSource, SourceMeta> = {
   gutenberg: {
     id: 'gutenberg',
     category: 'classics',
+    groupTier: 'primary',
     defaultEnabled: true,
     nameZh: '古腾堡计划',
     nameEn: 'Project Gutenberg',
@@ -81,7 +143,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   standard_ebooks: {
     id: 'standard_ebooks',
     category: 'classics',
-    defaultEnabled: false,
+    groupTier: 'primary',
+    defaultEnabled: true,
     nameZh: 'Standard Ebooks',
     nameEn: 'Standard Ebooks',
     shortCode: 'SE',
@@ -95,6 +158,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   loc: {
     id: 'loc',
     category: 'classics',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: '美国国会图书馆',
     nameEn: 'Library of Congress',
@@ -109,7 +173,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   internet_archive: {
     id: 'internet_archive',
     category: 'classics',
-    defaultEnabled: true,
+    groupTier: 'more',
+    defaultEnabled: false,
     nameZh: '互联网档案馆',
     nameEn: 'Internet Archive',
     shortCode: 'IA',
@@ -121,7 +186,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   open_library: {
     id: 'open_library',
     category: 'classics',
-    defaultEnabled: true,
+    groupTier: 'primary',
+    defaultEnabled: false,
     nameZh: '开放图书馆',
     nameEn: 'Open Library',
     shortCode: 'OL',
@@ -133,18 +199,20 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   wikisource: {
     id: 'wikisource',
     category: 'chinese',
+    groupTier: 'primary',
     defaultEnabled: true,
     nameZh: '维基文库',
     nameEn: 'Wikisource',
     shortCode: 'WS',
     accent: '#2E4A3E',
     homepageUrl: 'https://zh.wikisource.org',
-    descriptionZh: '多语种自由公版文献库，收录《论语》《红楼梦》《道德经》等丰富典籍。',
+    descriptionZh: '多语种自由公版文献库（简体转换），收录《论语》《红楼梦》《道德经》等典籍。',
     descriptionEn: 'Multilingual public-domain source library with rich Chinese and world texts.',
   },
   ctext: {
     id: 'ctext',
     category: 'chinese',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: '中国哲学书电子化计划',
     nameEn: 'Chinese Text Project',
@@ -159,6 +227,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   shuge: {
     id: 'shuge',
     category: 'chinese',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: '书格',
     nameEn: 'Shuge',
@@ -173,7 +242,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   arxiv: {
     id: 'arxiv',
     category: 'academic',
-    defaultEnabled: true,
+    groupTier: 'primary',
+    defaultEnabled: false,
     nameZh: 'arXiv 开放学术',
     nameEn: 'arXiv Open Access',
     shortCode: 'AX',
@@ -185,6 +255,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   openstax: {
     id: 'openstax',
     category: 'academic',
+    groupTier: 'primary',
     defaultEnabled: true,
     nameZh: 'OpenStax',
     nameEn: 'OpenStax',
@@ -197,7 +268,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   open_textbook_library: {
     id: 'open_textbook_library',
     category: 'academic',
-    defaultEnabled: false,
+    groupTier: 'primary',
+    defaultEnabled: true,
     nameZh: 'Open Textbook Library',
     nameEn: 'Open Textbook Library',
     shortCode: 'OTL',
@@ -209,6 +281,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   doab: {
     id: 'doab',
     category: 'academic',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: 'DOAB',
     nameEn: 'DOAB',
@@ -223,6 +296,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   oapen: {
     id: 'oapen',
     category: 'academic',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: 'OAPEN Library',
     nameEn: 'OAPEN Library',
@@ -237,7 +311,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   pressbooks: {
     id: 'pressbooks',
     category: 'academic',
-    defaultEnabled: false,
+    groupTier: 'primary',
+    defaultEnabled: true,
     nameZh: 'Pressbooks Directory',
     nameEn: 'Pressbooks Directory',
     shortCode: 'PB',
@@ -249,7 +324,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   daizhige: {
     id: 'daizhige',
     category: 'chinese',
-    defaultEnabled: false,
+    groupTier: 'primary',
+    defaultEnabled: true,
     nameZh: '殆知阁古籍',
     nameEn: 'Daizhige Classics',
     shortCode: 'DZ',
@@ -263,7 +339,8 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   chinese_poetry: {
     id: 'chinese_poetry',
     category: 'chinese',
-    defaultEnabled: false,
+    groupTier: 'primary',
+    defaultEnabled: true,
     nameZh: '中华诗词大典',
     nameEn: 'Chinese Poetry',
     shortCode: 'CP',
@@ -277,6 +354,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   free_programming_books: {
     id: 'free_programming_books',
     category: 'academic',
+    groupTier: 'primary',
     defaultEnabled: false,
     nameZh: '免费编程书',
     nameEn: 'Free Programming Books',
@@ -291,6 +369,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   google_books: {
     id: 'google_books',
     category: 'academic',
+    groupTier: 'more',
     defaultEnabled: false,
     nameZh: 'Google Books 免费视图',
     nameEn: 'Google Books Free',
@@ -305,6 +384,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   opds: {
     id: 'opds',
     category: 'custom_opds',
+    groupTier: 'primary',
     defaultEnabled: true,
     nameZh: '自定义 OPDS',
     nameEn: 'Custom OPDS',
@@ -317,6 +397,7 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
   local: {
     id: 'local',
     category: 'classics',
+    groupTier: 'more',
     defaultEnabled: true,
     nameZh: '本地书库',
     nameEn: 'Local Import',
@@ -329,25 +410,43 @@ export const SOURCE_META: Record<BookSource, SourceMeta> = {
 };
 
 export const ONLINE_SEARCH_SOURCES: BookSource[] = [
-  'gutenberg',
-  'standard_ebooks',
-  'loc',
-  'internet_archive',
-  'open_library',
   'wikisource',
-  'shuge',
-  'ctext',
   'daizhige',
   'chinese_poetry',
-  'openstax',
+  'ctext',
+  'shuge',
+  'gutenberg',
+  'standard_ebooks',
+  'open_library',
+  'internet_archive',
+  'loc',
   'open_textbook_library',
-  'arxiv',
+  'openstax',
   'pressbooks',
   'free_programming_books',
+  'arxiv',
   'doab',
   'oapen',
   'google_books',
 ];
+
+export function getSourcesForCategory(
+  category: BookSourceCategory,
+  tier?: 'primary' | 'more',
+): BookSource[] {
+  if (category === 'custom_opds') return tier === 'more' ? [] : ['opds'];
+  return ONLINE_SEARCH_SOURCES.filter((id) => {
+    const meta = SOURCE_META[id];
+    return meta.category === category && (!tier || meta.groupTier === tier);
+  });
+}
+
+export function isLegacyDefaultSources(sources: readonly BookSource[] | undefined): boolean {
+  if (!sources || sources.length !== LEGACY_DEFAULT_ENABLED_SOURCES.length) return false;
+  const legacy = new Set(LEGACY_DEFAULT_ENABLED_SOURCES);
+  const current = new Set(sources);
+  return current.size === legacy.size && [...current].every((id) => legacy.has(id));
+}
 
 export const LICENSE_META: Record<
   LicenseTier,

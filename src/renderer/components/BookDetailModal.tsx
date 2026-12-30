@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Bookmark,
@@ -23,7 +23,7 @@ import { BookCover } from './BookCover';
 
 export const BookDetailModal: React.FC = () => {
   const {
-    selectedBook,
+    selectedBook: result,
     closeBookDetail,
     settings,
     libraryMap,
@@ -32,8 +32,11 @@ export const BookDetailModal: React.FC = () => {
     openExternal,
   } = useAppStore();
 
+  const [variantId, setVariantId] = useState<string | null>(null);
+  useEffect(() => { setVariantId(null); }, [result?.id]);
+
   useEffect(() => {
-    if (!selectedBook) return;
+    if (!result) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closeBookDetail();
@@ -41,10 +44,14 @@ export const BookDetailModal: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedBook, closeBookDetail]);
+  }, [result, closeBookDetail]);
 
-  if (!selectedBook) return null;
+  if (!result) return null;
 
+  const zh = settings.locale === 'zh';
+  const alternatives = result.alternatives ?? [];
+  const variant = alternatives.find(item => item.id === variantId);
+  const selectedBook = variant ? { ...variant.book, alternatives } : result;
   const isSaved = libraryMap.has(selectedBook.id);
   const sourceMeta = SOURCE_META[selectedBook.source];
   const licenseLabel = getLicenseLabel(selectedBook.copyright.tier, settings.locale);
@@ -90,6 +97,35 @@ export const BookDetailModal: React.FC = () => {
         >
           <X size={16} />
         </button>
+
+        {alternatives.length > 1 && (
+          <section data-testid="detail-source-switcher" aria-label={zh ? '切换书源' : 'Choose edition'}
+            className="px-4 py-4 md:px-7 md:py-5 border-b border-[var(--folio-border)]">
+            <h3 className="pr-12 mb-3 font-folio-serif text-[15px] text-[var(--folio-secondary)]">
+              {zh ? '切换书源' : 'Choose edition'} · {alternatives.length}
+            </h3>
+            <div className="grid gap-2 sm:grid-cols-2 max-h-[28dvh] overflow-y-auto overscroll-contain">
+              {alternatives.map(item => {
+                const meta = SOURCE_META[item.source];
+                const formats = Object.keys(item.formats).filter(key => item.formats[key as keyof typeof item.formats]);
+                const feed = item.opdsFeedId && settings.customOpdsFeeds?.find(f => f.id === item.opdsFeedId);
+                const mode = !item.readableInApp ? (zh ? '官网阅览' : 'Official site')
+                  : item.source === 'standard_ebooks' ? (zh ? '应用内精排' : 'Typeset in app')
+                    : (zh ? '应用内直读' : 'Read in app');
+                return (
+                  <button type="button" key={item.id} aria-pressed={item.id === selectedBook.id}
+                    onClick={() => setVariantId(item.id)}
+                    className="min-w-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border border-[var(--folio-border)] px-3 py-2 text-left hover:bg-[var(--folio-hover)] aria-pressed:border-[var(--folio-accent)] aria-pressed:bg-[var(--folio-accent-soft)]">
+                    <span className="truncate font-folio-serif text-[14px]">{feed ? feed.name : zh ? meta.nameZh : meta.nameEn}</span>
+                    <span className="text-[12px] text-[var(--folio-muted)]">
+                      {mode}{formats.length > 0 && ' · ' + formats.join(' / ').toUpperCase()}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Header dossier */}
         <div

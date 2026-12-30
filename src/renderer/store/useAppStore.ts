@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import {
-  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES,
+  DEFAULT_CACHE_SETTINGS, DEFAULT_ENABLED_SOURCES, DEFAULT_READER_SETTINGS, ONLINE_SEARCH_SOURCES, SOURCE_META,
 } from '../../shared/constants';
 import { t } from '../../shared/i18n';
 import type { SaveAnnotationInput } from '../../shared/ipc';
@@ -17,6 +17,7 @@ import type {
   BookLoadStage,
   BookRecord,
   BookSource,
+  BookSourceCategory,
   CacheSettings,
   CacheStats,
   CuratedCatalogResponse,
@@ -33,15 +34,15 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 
-export type AppView = 'discover' | 'search' | 'bookshelf' | 'notes' | 'reader';
+export type AppView = 'discover' | 'browse' | 'search' | 'bookshelf' | 'notes' | 'reader';
 type SettingsTab = 'sources' | 'cache';
 type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
 
-export function enabledSearchSources(settings: ReaderSettings): BookSource[] {
+export function enabledSearchSources(settings: ReaderSettings, category: SearchFilters['category'] = 'all'): BookSource[] {
   const enabled = settings.enabledSources ?? DEFAULT_ENABLED_SOURCES;
   const sources = ONLINE_SEARCH_SOURCES.filter(source => enabled.includes(source));
   if (settings.customOpdsFeeds?.some(feed => feed.enabled)) sources.push('opds');
-  return sources;
+  return category === 'all' ? sources : sources.filter(source => SOURCE_META[source].category === category);
 }
 
 const stageLabels: Record<BookLoadStage, [string, string]> = {
@@ -54,8 +55,14 @@ const stageLabels: Record<BookLoadStage, [string, string]> = {
 
 export interface SearchFilters {
   freeFullTextOnly: boolean;
+  category: BookSourceCategory | 'all';
   source: BookSource | 'all';
   language: SearchLanguageFilter;
+}
+
+function mergeSearchFilters(current: SearchFilters, patch: Partial<SearchFilters>): SearchFilters {
+  const changed = patch.category !== undefined && patch.category !== current.category;
+  return { ...current, ...patch, source: patch.source ?? (changed ? 'all' : current.source) };
 }
 
 export type ToastTone = 'info' | 'success' | 'error';
@@ -126,7 +133,8 @@ export interface AppContextValue {
 }
 
 const DEFAULT_FILTERS: SearchFilters = {
-  freeFullTextOnly: false,
+  freeFullTextOnly: true,
+  category: 'all',
   source: 'all',
   language: 'all',
 };
@@ -291,18 +299,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }), []);
 
-  // Progressive search stream subscription with stale searchId guard and pre-ack buffering
-  useEffect(() => {
-    const applyChunk = (event: SearchStreamEvent) => {
-      setSearchStatuses((prev) => ({
-        ...prev,
-        [event.source]: event.status,
-      }));
-      setSearchResults(event.merged);
-      if (event.done) {
-        setIsSearching(false);
+  const applySearchChunk = useCallback((event: SearchStreamEvent) => {
+    setSearchStatuses(prev => {
+      const { source, status } = event;
+      // 多个 OPDS 地址共用一个筛选项，后到的失败不能覆盖已成功的结果。
+      if (source === 'opds' && prev.opds.state === 'done') {
+        if (status.state === 'error') return prev;
+        return { ...prev, opds: { ...status, count: prev.opds.count + status.count } };
       }
-    };
+      return { ...prev, [source]: status };
+    });
+    setSearchResults(event.merged);
+    if (event.done) setIsSearching(false);
+  }, []);
+
+  // 搜索编号返回前先暂存结果，之后只接收当前搜索的结果。
+  useEffect(() => {
     const unsubscribe = api.onSearchChunk((event: SearchStreamEvent) => {
       if (startingSearchRef.current) {
         bufferedChunksRef.current.push(event);
@@ -311,12 +323,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!activeSearchIdRef.current || event.searchId !== activeSearchIdRef.current) {
         return;
       }
-      applyChunk(event);
+      applySearchChunk(event);
     });
     return () => {
       unsubscribe();
     };
-  }, []);
+  }, [applySearchChunk]);
 
   const setView = useCallback(
     (next: AppView) => {
@@ -349,7 +361,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (overrideQuery?: string, overrideFilters?: Partial<SearchFilters>) => {
       const nextQuery = (overrideQuery !== undefined ? overrideQuery : searchQueryRef.current).trim();
       const nextFilters: SearchFilters = overrideFilters
-        ? { ...searchFiltersRef.current, ...overrideFilters }
+        ? mergeSearchFilters(searchFiltersRef.current, overrideFilters)
         : searchFiltersRef.current;
 
       if (overrideQuery !== undefined) {
@@ -370,7 +382,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const seq = searchSeq.current;
       setView('search');
       const current = settingsRef.current;
-      const sources = enabledSearchSources(current)
+      const sources = enabledSearchSources(current, nextFilters.category)
         .filter(source => nextFilters.source === 'all' || source === nextFilters.source);
       if (!sources.length) return;
       setHasSearched(true);
@@ -387,7 +399,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await api.searchStart({
           query: nextQuery,
           sources,
-          customOpdsFeeds: current.customOpdsFeeds ?? [],
+          customOpdsFeeds: sources.includes('opds') ? current.customOpdsFeeds ?? [] : [],
           googleBooksApiKey: current.googleBooksApiKey,
           language: nextFilters.language,
           freeFullTextOnly: nextFilters.freeFullTextOnly,
@@ -401,16 +413,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const queued = bufferedChunksRef.current.filter((evt) => evt.searchId === res.searchId);
         bufferedChunksRef.current = [];
         startingSearchRef.current = false;
-        for (const evt of queued) {
-          setSearchStatuses((prev) => ({
-            ...prev,
-            [evt.source]: evt.status,
-          }));
-          setSearchResults(evt.merged);
-          if (evt.done) {
-            setIsSearching(false);
-          }
-        }
+        queued.forEach(applySearchChunk);
       } catch (err) {
         if (seq !== searchSeq.current) return;
         bufferedChunksRef.current = [];
@@ -419,19 +422,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addToast(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [addToast, resetSearchResults, setView],
+    [addToast, applySearchChunk, resetSearchResults, setView],
   );
 
   const setSearchFilters = useCallback(
     (patch: Partial<SearchFilters>, autoRun = true) => {
-      const merged = { ...searchFiltersRef.current, ...patch };
+      const merged = mergeSearchFilters(searchFiltersRef.current, patch);
       setSearchFiltersState(merged);
       searchFiltersRef.current = merged;
       if (autoRun && searchQueryRef.current.trim()) {
         void startSearch(searchQueryRef.current, merged);
+      } else if (autoRun) {
+        resetSearchResults();
       }
     },
-    [startSearch],
+    [resetSearchResults, startSearch],
   );
 
   const clearSearch = useCallback(() => {
