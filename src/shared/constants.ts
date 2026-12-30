@@ -85,6 +85,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   maxWidth: 740,
   paragraphSpacing: 10,
   layout: 'scroll',
+  layoutUserSelected: false,
   locale: 'zh',
   ttsRate: 1.0,
   sourcesPresetVersion: SOURCES_PRESET_VERSION,

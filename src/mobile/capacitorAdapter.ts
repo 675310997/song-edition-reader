@@ -192,6 +192,7 @@ function sanitizeReaderSettings(raw: unknown, base: ReaderSettings): ReaderSetti
     maxWidth: validNum(src.maxWidth, base.maxWidth),
     paragraphSpacing: validNum(src.paragraphSpacing, base.paragraphSpacing),
     layout: oneOf(src.layout, ['scroll', 'paginated', 'vertical'] as const, base.layout),
+    layoutUserSelected: typeof src.layoutUserSelected === 'boolean' ? src.layoutUserSelected : base.layoutUserSelected,
     locale: oneOf(src.locale, ['zh', 'en'] as const, base.locale),
     ttsRate: validNum(src.ttsRate, base.ttsRate),
     enabledSources: src.enabledSources === undefined

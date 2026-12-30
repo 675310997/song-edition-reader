@@ -362,6 +362,7 @@ export interface ReaderSettings {
   maxWidth: number;
   paragraphSpacing: number;
   layout: ReaderLayout;
+  layoutUserSelected?: boolean;
   locale: AppLocale;
   ttsRate: number;
   sourcesPresetVersion?: number;

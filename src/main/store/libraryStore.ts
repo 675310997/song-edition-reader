@@ -39,6 +39,7 @@ export function validSetting(key: string, value: unknown): boolean {
       });
     case 'theme': return typeof value === 'string' && (VALID_READER_THEMES as readonly string[]).includes(value);
     case 'sourcesPresetVersion': return Number.isInteger(value) && inRange(value, 0, 100);
+    case 'layoutUserSelected':
     case 'firstLineIndent': return typeof value === 'boolean';
     case 'pageMargin': return inRange(value, 8, 64);
     case 'brightness': return inRange(value, 30, 100);

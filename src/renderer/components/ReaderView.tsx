@@ -35,6 +35,21 @@ import type {
 } from '../../shared/types';
 import { copyTextToClipboard, formatHighlightLabel } from '../lib/api';
 import { allowScreenSleep, keepScreenAwake } from '../lib/nativeLifecycle';
+import {
+  EDGE_PREFETCH_SCREENS,
+  MAX_AFTER_ACTIVE,
+  MAX_BEFORE_ACTIVE,
+  appendNextChapter,
+  compensateScrollTop,
+  computeActiveChapterAndProgress,
+  computeTargetScrollTopForChapter,
+  createInitialWindow,
+  prependPrevChapter,
+  shouldAppendNext,
+  shouldPrependPrev,
+  trimWindowAroundActive,
+  type ChapterWindow,
+} from '../lib/continuousScroll';
 import { useAppStore } from '../store/useAppStore';
 import { BookCover } from './BookCover';
 
@@ -54,6 +69,8 @@ interface SelectionToolbarState {
   showNoteInput: boolean;
   noteDraft: string;
   selectedColor: HighlightColor;
+  chapterIndex?: number;
+  chapterTitle?: string;
 }
 
 interface FullSearchHit {
@@ -298,10 +315,15 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   const saved = libraryEntry?.progress;
   const resume = saved && (saved.percent !== 0 || saved.chapterIndex !== 0) && readerTargetChapter === null;
   const totalChapters = loadedContent.chapters.length;
-  const [chapterIndex, setChapterIndex] = useState(() => {
-    const start = readerTargetChapter ?? (resume ? saved.chapterIndex : loadedContent.startChapterIndex ?? 0);
-    return Math.max(0, Math.min(start, Math.max(0, totalChapters - 1)));
-  });
+  const initialChapterIndex = Math.max(0, Math.min(
+    readerTargetChapter ?? (resume ? saved.chapterIndex : loadedContent.startChapterIndex ?? 0),
+    Math.max(0, totalChapters - 1),
+  ));
+  const [chapterIndex, setChapterIndex] = useState(initialChapterIndex);
+  const chapterIndexRef = useRef(chapterIndex);
+  chapterIndexRef.current = chapterIndex;
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
   const activeChapter = loadedContent.chapters[chapterIndex] ?? loadedContent.chapters[0];
   const body = useMemo(() => activeChapter
     ? chapterBody(activeChapter.html, activeChapter.title, activeBook.title) : '', [activeChapter, activeBook.title]);
@@ -388,6 +410,23 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   const paginatedContentRef = useRef<HTMLDivElement>(null);
   const [scrollFraction, setScrollFraction] = useState(resume ? saved.scrollFraction : 0);
   const fractionRef = useRef(scrollFraction);
+
+  // Continuous vertical stream windowing & native-scroll compensation refs.
+  const [streamWindow, setStreamWindow] = useState<ChapterWindow>(() =>
+    createInitialWindow(initialChapterIndex, totalChapters));
+  const streamWindowRef = useRef(streamWindow);
+  streamWindowRef.current = streamWindow;
+  const sectionRefs = useRef<Map<number, HTMLElement>>(new Map());
+  const pendingAnchorRef = useRef<{ chapterIndex: number; beforeTop: number } | null>(null);
+  const programmaticTargetRef = useRef<{ chapterIndex: number; scrollFraction: number } | null>(null);
+  const lockedTargetRef = useRef<{ chapterIndex: number; scrollFraction: number } | null>(null);
+  const lockedScrollTopRef = useRef<number | null>(null);
+  const lastScrollAtRef = useRef(0);
+  const isCompensatingRef = useRef(false);
+  const ignoreScrollUntilRef = useRef(0);
+  const streamRafRef = useRef<number | null>(null);
+  const initialStreamPositionDoneRef = useRef(false);
+  const prevLayoutForStreamRef = useRef<ReaderLayout>(layout);
   const [pageCount, setPageCount] = useState(1);
   const [pageStepPx, setPageStepPx] = useState(0);
   const pageIndex = Math.max(0, Math.min(pageCount - 1, Math.round(scrollFraction * (pageCount - 1))));
@@ -446,7 +485,25 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
 
   const goToChapter = useCallback((idx: number, fraction = 0) => {
     if (idx < 0 || idx >= totalChapters) return;
-    setFraction(fraction);
+    const clampedFraction = Math.max(0, Math.min(1, fraction));
+    if (layoutRef.current === 'scroll') {
+      pendingAnchorRef.current = null;
+      const target = { chapterIndex: idx, scrollFraction: clampedFraction };
+      programmaticTargetRef.current = target;
+      lockedTargetRef.current = target;
+      lockedScrollTopRef.current = null;
+      const w = streamWindowRef.current;
+      if (idx < w.start || idx > w.end) {
+        const nextWin = createInitialWindow(idx, totalChapters);
+        streamWindowRef.current = nextWin;
+        setStreamWindow(nextWin);
+      }
+    } else {
+      lockedTargetRef.current = null;
+      lockedScrollTopRef.current = null;
+    }
+    setFraction(clampedFraction);
+    chapterIndexRef.current = idx;
     setChapterIndex(idx);
     setPositionNonce(n => n + 1);
   }, [totalChapters, setFraction]);
@@ -469,9 +526,27 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
 
   const switchLayout = useCallback((nextLayout: ReaderLayout, anim?: PageTurnAnimation) => {
     if (isPdf) return;
-    void updateSettings(anim ? { layout: nextLayout, pageAnimation: anim } : { layout: nextLayout });
+    void updateSettings(anim
+      ? { layout: nextLayout, pageAnimation: anim, layoutUserSelected: true }
+      : { layout: nextLayout, layoutUserSelected: true });
+    if (nextLayout === 'scroll') {
+      const w = streamWindowRef.current;
+      if (chapterIndexRef.current < w.start || chapterIndexRef.current > w.end) {
+        const nextWin = createInitialWindow(chapterIndexRef.current, totalChapters);
+        streamWindowRef.current = nextWin;
+        setStreamWindow(nextWin);
+      }
+      pendingAnchorRef.current = null;
+      const target = { chapterIndex: chapterIndexRef.current, scrollFraction: fractionRef.current };
+      programmaticTargetRef.current = target;
+      lockedTargetRef.current = target;
+      lockedScrollTopRef.current = null;
+    } else {
+      lockedTargetRef.current = null;
+      lockedScrollTopRef.current = null;
+    }
     setPositionNonce(n => n + 1);
-  }, [isPdf, updateSettings]);
+  }, [isPdf, updateSettings, totalChapters]);
 
   const backToLayoutRef = useRef<'scroll' | 'paginated'>(layout === 'paginated' ? 'paginated' : 'scroll');
   if (layout !== 'vertical') backToLayoutRef.current = layout;
@@ -482,9 +557,10 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   }, [isPdf, layout, switchLayout]);
 
   // Measure columns / restore chapter position fraction whenever layout or typography changes.
+  // Continuous 'scroll' mode has its own layout effect below so passive chapterIndex changes never reset scrollTop.
   useLayoutEffect(() => {
     const viewport = paginatedViewportRef.current ?? scrollContainerRef.current;
-    if (!viewport || isPdf) return;
+    if (!viewport || isPdf || layout === 'scroll') return;
     const vertical = layout === 'vertical';
     const applyPosition = () => {
       const pages = paginatedContentRef.current;
@@ -600,11 +676,12 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
       return;
     }
     if (!latest.hasChapter) return;
+    const liveChapterIndex = chapterIndexRef.current;
     void latest.saveProgress({
       bookId: latest.bookId,
-      chapterIndex: latest.chapterIndex,
+      chapterIndex: liveChapterIndex,
       scrollFraction: fractionRef.current,
-      percent: Math.min(100, (100 * (latest.chapterIndex + fractionRef.current)) / Math.max(1, totalChapters)),
+      percent: Math.min(100, (100 * (liveChapterIndex + fractionRef.current)) / Math.max(1, totalChapters)),
       minutesReadDelta,
       updatedAt,
     });
@@ -647,9 +724,328 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     }
   };
 
+  // --- Continuous multi-chapter vertical stream (layout === 'scroll') ---
+  const releaseStreamTargetLock = useCallback(() => {
+    if (!lockedTargetRef.current) return;
+    lockedTargetRef.current = null;
+    lockedScrollTopRef.current = null;
+    ignoreScrollUntilRef.current = 0;
+  }, []);
+
+  const syncStreamProgressOnly = useCallback(() => {
+    const vp = scrollContainerRef.current;
+    if (!vp || layoutRef.current !== 'scroll') return;
+    const locked = lockedTargetRef.current;
+    if (locked) {
+      // Explicit-jump target lock: never overwrite target chapter/progress with a probe-recomputed neighbor
+      // while auto-expansion appends/prepends or short-chapter probe offsets would drift to a neighbor.
+      if (chapterIndexRef.current !== locked.chapterIndex) {
+        chapterIndexRef.current = locked.chapterIndex;
+        setChapterIndex(locked.chapterIndex);
+      }
+      if (Math.abs(fractionRef.current - locked.scrollFraction) > 0.0005) {
+        setFraction(locked.scrollFraction);
+      }
+      return;
+    }
+    const vpRect = vp.getBoundingClientRect();
+    const w = streamWindowRef.current;
+    const list: Array<{ index: number; top: number; height: number }> = [];
+    for (let i = w.start; i <= w.end; i += 1) {
+      const el = sectionRefs.current.get(i)
+        ?? vp.querySelector<HTMLElement>(`section[data-chapter-index="${i}"]`);
+      if (!el) continue;
+      list.push({
+        index: i,
+        top: el.getBoundingClientRect().top - vpRect.top + vp.scrollTop - vp.clientTop,
+        height: el.offsetHeight,
+      });
+    }
+    if (!list.length || vp.clientHeight <= 0) return;
+    const res = computeActiveChapterAndProgress(list, vp.scrollTop, vp.clientHeight, totalChapters);
+    if (res.chapterIndex !== chapterIndexRef.current) {
+      chapterIndexRef.current = res.chapterIndex;
+      setChapterIndex(res.chapterIndex);
+    }
+    fractionRef.current = res.scrollFraction;
+    setScrollFraction(prev => (Math.abs(prev - res.scrollFraction) > 0.001 ? res.scrollFraction : prev));
+  }, [totalChapters, setFraction]);
+
+  const runStreamMeasure = useCallback(() => {
+    if (layoutRef.current !== 'scroll') return;
+    const viewport = scrollContainerRef.current;
+    if (!viewport || viewport.clientHeight <= 0) return;
+
+    syncStreamProgressOnly();
+
+    const scrollTop = viewport.scrollTop;
+    const clientHeight = viewport.clientHeight;
+    const prefetchPx = Math.max(clientHeight * EDGE_PREFETCH_SCREENS, 900);
+    const vpRect = viewport.getBoundingClientRect();
+    let nextWindow = streamWindowRef.current;
+    const startWindow = nextWindow;
+
+    // 1. Append at bottom — pure append below never shifts visible content.
+    if (shouldAppendNext(nextWindow, totalChapters, scrollTop, viewport.scrollHeight, clientHeight)) {
+      nextWindow = appendNextChapter(nextWindow, totalChapters);
+    }
+
+    // 2. Prepend above — 1 chapter per measure; anchor compensation runs once on the final window below.
+    if (shouldPrependPrev(nextWindow, scrollTop, clientHeight)) {
+      nextWindow = prependPrevChapter(nextWindow);
+    }
+
+    // 3. Trim far chapters around active — allowed in the same window update as append/prepend (never
+    // starved by continuous scrolling), and ONLY trims sections strictly outside BOTH active±MAX bounds
+    // AND the pixel prefetch distance so append/prepend and trim cannot oscillate.
+    const mountedCount = nextWindow.end - nextWindow.start + 1;
+    const activeIdx = chapterIndexRef.current;
+    if (
+      mountedCount > MAX_BEFORE_ACTIVE + MAX_AFTER_ACTIVE + 1
+      && activeIdx >= nextWindow.start && activeIdx <= nextWindow.end
+    ) {
+      const bounds = trimWindowAroundActive(nextWindow, activeIdx, totalChapters).window;
+      const targetStart = Math.min(nextWindow.end, Math.max(nextWindow.start, bounds.start));
+      const targetEnd = Math.max(nextWindow.start, Math.min(nextWindow.end, bounds.end));
+      let trimStart = nextWindow.start;
+      let trimEnd = nextWindow.end;
+
+      while (trimStart < targetStart) {
+        const el = sectionRefs.current.get(trimStart);
+        if (!el || el.getBoundingClientRect().bottom >= vpRect.top - prefetchPx) break;
+        trimStart += 1;
+      }
+      while (trimEnd > targetEnd) {
+        const el = sectionRefs.current.get(trimEnd);
+        if (!el || el.getBoundingClientRect().top <= vpRect.top + clientHeight + prefetchPx) break;
+        trimEnd -= 1;
+      }
+
+      if (trimStart > nextWindow.start || trimEnd < nextWindow.end) {
+        nextWindow = { start: trimStart, end: Math.max(trimStart, trimEnd) };
+      }
+    }
+
+    if (nextWindow.start !== startWindow.start || nextWindow.end !== startWindow.end) {
+      if (nextWindow.start !== startWindow.start) {
+        // Content above changed (prepend and/or top-trim): capture anchor BEFORE React commits so the
+        // layout effect compensates scrollTop synchronously for 0px visual shift.
+        let anchorIdx = activeIdx >= nextWindow.start && activeIdx <= nextWindow.end ? activeIdx : -1;
+        if (anchorIdx < 0 || !sectionRefs.current.has(anchorIdx)) {
+          anchorIdx = -1;
+          for (let i = nextWindow.start; i <= nextWindow.end; i += 1) {
+            const el = sectionRefs.current.get(i);
+            if (el && el.getBoundingClientRect().bottom > vpRect.top + 4) {
+              anchorIdx = i;
+              break;
+            }
+          }
+        }
+        const anchorEl = anchorIdx >= 0 ? sectionRefs.current.get(anchorIdx) : undefined;
+        if (anchorEl) {
+          pendingAnchorRef.current = { chapterIndex: anchorIdx, beforeTop: anchorEl.getBoundingClientRect().top };
+        }
+      }
+      streamWindowRef.current = nextWindow;
+      setStreamWindow(nextWindow);
+    }
+  }, [syncStreamProgressOnly, totalChapters]);
+
+  const handleStreamScroll = useCallback(() => {
+    lastScrollAtRef.current = Date.now();
+    if (layoutRef.current !== 'scroll' || isCompensatingRef.current) return;
+    if (lockedTargetRef.current) {
+      const vp = scrollContainerRef.current;
+      const baseline = lockedScrollTopRef.current;
+      if (vp && baseline !== null && Math.abs(vp.scrollTop - baseline) > 8) {
+        // Genuine user scroll away from the snapped position — release target lock.
+        lockedTargetRef.current = null;
+        lockedScrollTopRef.current = null;
+      } else {
+        // Echo of programmatic snap/compensation — remain pinned to the requested target.
+        return;
+      }
+    }
+    // Never drop genuine user scroll events on a timer window: continuous scrolling must keep
+    // appending, trimming, and updating active chapter every animation frame.
+    if (streamRafRef.current !== null) return;
+    streamRafRef.current = window.requestAnimationFrame(() => {
+      streamRafRef.current = null;
+      runStreamMeasure();
+    });
+  }, [runStreamMeasure]);
+
+  useEffect(() => () => {
+    if (streamRafRef.current !== null) {
+      window.cancelAnimationFrame(streamRafRef.current);
+      streamRafRef.current = null;
+    }
+  }, []);
+
+  // Continuous positioning: programmatic jumps / layout entry / initial restore, plus anchor compensation
+  // and explicit-jump target lock alignment while auto-expansion grows maxScrollTop.
+  // Passive chapterIndex updates from scrolling intentionally never trigger scrollTop writes.
+  useLayoutEffect(() => {
+    if (layout !== 'scroll' || isPdf) {
+      prevLayoutForStreamRef.current = layout;
+      lockedTargetRef.current = null;
+      lockedScrollTopRef.current = null;
+      return;
+    }
+    const viewport = scrollContainerRef.current;
+    if (!viewport) return;
+
+    const enteredScroll = prevLayoutForStreamRef.current !== 'scroll';
+    prevLayoutForStreamRef.current = 'scroll';
+
+    // A. Synchronous scrollTop compensation on window start changes (prepend & top-trim) before paint.
+    const pendingAnchor = pendingAnchorRef.current;
+    if (pendingAnchor) {
+      pendingAnchorRef.current = null;
+      const anchorEl = sectionRefs.current.get(pendingAnchor.chapterIndex)
+        ?? viewport.querySelector<HTMLElement>(`[data-chapter-index="${pendingAnchor.chapterIndex}"]`);
+      if (anchorEl) {
+        const afterTop = anchorEl.getBoundingClientRect().top;
+        isCompensatingRef.current = true;
+        viewport.scrollTop = compensateScrollTop(viewport.scrollTop, pendingAnchor.beforeTop, afterTop);
+        isCompensatingRef.current = false;
+      }
+    }
+
+    // B. Programmatic target jump, layout entry / initial restore, OR active locked target.
+    let target = programmaticTargetRef.current;
+    const isInitialRestore = !initialStreamPositionDoneRef.current;
+    if (!target && (enteredScroll || isInitialRestore)) {
+      target = { chapterIndex: chapterIndexRef.current, scrollFraction: fractionRef.current };
+    }
+    if (!target && lockedTargetRef.current) {
+      // Keep locked target aligned as window expands/contracts: early scrollTop writes can be clamped
+      // by the browser to 0 until enough chapters are mounted below to provide scroll range.
+      target = lockedTargetRef.current;
+    }
+    programmaticTargetRef.current = null;
+    initialStreamPositionDoneRef.current = true;
+
+    if (!target) {
+      if (pendingAnchor) {
+        syncStreamProgressOnly();
+        const raf = requestAnimationFrame(() => runStreamMeasure());
+        return () => cancelAnimationFrame(raf);
+      }
+      return;
+    }
+
+    if (target.chapterIndex < streamWindow.start || target.chapterIndex > streamWindow.end) {
+      pendingAnchorRef.current = null;
+      programmaticTargetRef.current = target;
+      const nextWin = createInitialWindow(target.chapterIndex, totalChapters);
+      streamWindowRef.current = nextWin;
+      setStreamWindow(nextWin);
+      return;
+    }
+
+    const snapToTarget = () => {
+      const vp = scrollContainerRef.current;
+      if (!vp || layoutRef.current !== 'scroll') return;
+      const el = sectionRefs.current.get(target!.chapterIndex)
+        ?? vp.querySelector<HTMLElement>(`section[data-chapter-index="${target!.chapterIndex}"]`);
+      if (!el) return;
+      const vpRect = vp.getBoundingClientRect();
+      const secTop = el.getBoundingClientRect().top - vpRect.top + vp.scrollTop - vp.clientTop;
+      const targetTop = computeTargetScrollTopForChapter(secTop, el.offsetHeight, vp.clientHeight, target!.scrollFraction);
+      isCompensatingRef.current = true;
+      if (Math.abs(vp.scrollTop - targetTop) > 0.5) vp.scrollTop = targetTop;
+      lockedTargetRef.current = {
+        chapterIndex: target!.chapterIndex,
+        scrollFraction: target!.scrollFraction,
+      };
+      lockedScrollTopRef.current = vp.scrollTop;
+      isCompensatingRef.current = false;
+      syncStreamProgressOnly();
+    };
+
+    snapToTarget();
+    if (enteredScroll || isInitialRestore) {
+      const raf = requestAnimationFrame(snapToTarget);
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [
+    layout, isPdf, positionNonce, streamWindow.start, streamWindow.end, totalChapters,
+    settings.font, settings.fontSize, settings.lineHeight, settings.maxWidth,
+    settings.paragraphSpacing, settings.pageMargin, settings.firstLineIndent,
+    runStreamMeasure, syncStreamProgressOnly,
+  ]);
+
+  // Post-layout expansion check: after open/jump, grow the mounted window so the viewport becomes
+  // scrollable and has above/below prefetch buffers even when chapters are shorter than one viewport.
+  useLayoutEffect(() => {
+    if (layout !== 'scroll' || isPdf || totalChapters <= 0) return;
+    if (programmaticTargetRef.current) return; // let snapToTarget position target first
+    const vp = scrollContainerRef.current;
+    if (!vp || vp.clientHeight <= 0) return;
+
+    const clientHeight = vp.clientHeight;
+    const scrollTop = vp.scrollTop;
+    const scrollHeight = vp.scrollHeight;
+    const w = streamWindowRef.current;
+    const activeAnchor = lockedTargetRef.current?.chapterIndex ?? chapterIndexRef.current;
+
+    // 1. If the target chapter is the very first mounted section and an earlier chapter exists, prepend
+    // exactly 1 previous chapter with synchronous anchor compensation (0px visual jump) so the user can
+    // immediately scroll both UP and DOWN. Bounded to 1 because w.start becomes activeAnchor - 1.
+    if (w.start > 0 && w.start >= activeAnchor && shouldPrependPrev(w, scrollTop, clientHeight)) {
+      const anchorEl = sectionRefs.current.get(activeAnchor)
+        ?? vp.querySelector<HTMLElement>(`section[data-chapter-index="${activeAnchor}"]`);
+      if (anchorEl) {
+        pendingAnchorRef.current = {
+          chapterIndex: activeAnchor,
+          beforeTop: anchorEl.getBoundingClientRect().top,
+        };
+        const nextWin = prependPrevChapter(w);
+        if (nextWin.start !== w.start) {
+          streamWindowRef.current = nextWin;
+          setStreamWindow(nextWin);
+          return;
+        }
+      }
+    }
+
+    // 2. Append until bottom prefetch buffer is satisfied OR end reaches min(total-1, activeAnchor+MAX_AFTER_ACTIVE);
+    // while content still fits inside one viewport (not yet scrollable), keep expanding past MAX_AFTER_ACTIVE
+    // up to span < 12 so ultra-short chapters fill the screen and scroll smoothly.
+    if (shouldAppendNext(w, totalChapters, scrollTop, scrollHeight, clientHeight)) {
+      const withinAfterCap = w.end < Math.min(totalChapters - 1, activeAnchor + MAX_AFTER_ACTIVE);
+      const unscrollableExpand = scrollHeight <= clientHeight && w.end - w.start < 12;
+      if (withinAfterCap || unscrollableExpand) {
+        const nextWin = appendNextChapter(w, totalChapters);
+        if (nextWin.end !== w.end) {
+          streamWindowRef.current = nextWin;
+          setStreamWindow(nextWin);
+        }
+      }
+    }
+  }, [
+    layout, isPdf, activeBook.id, positionNonce, streamWindow.start, streamWindow.end, totalChapters,
+    settings.font, settings.fontSize, settings.lineHeight, settings.maxWidth,
+    settings.paragraphSpacing, settings.pageMargin, settings.firstLineIndent,
+  ]);
+
+  const scrollStreamBy = useCallback((deltaPx: number) => {
+    if (autoReadRef.current) setAutoRead(false);
+    releaseStreamTargetLock();
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollBy({ top: deltaPx, behavior: 'smooth' });
+  }, [releaseStreamTargetLock]);
+
   const pauseAutoRead = useCallback(() => {
     if (autoReadRef.current) setAutoRead(false);
   }, []);
+
+  const handleStreamWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    pauseAutoRead();
+    if (!e.ctrlKey && e.deltaY !== 0) releaseStreamTargetLock();
+  }, [pauseAutoRead, releaseStreamTargetLock]);
 
   const scrollStep = useCallback((dir: -1 | 1) => {
     if (autoReadRef.current) setAutoRead(false);
@@ -673,18 +1069,9 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
       el.scrollBy({ left: -dir * el.clientWidth * 0.85 });
       return;
     }
-    const nearTop = el.scrollTop <= 4;
-    const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
-    if (dir < 0 && nearTop && chapterIndex > 0) {
-      goToChapter(chapterIndex - 1, 0.99);
-      return;
-    }
-    if (dir > 0 && nearBottom && chapterIndex < totalChapters - 1) {
-      goToChapter(chapterIndex + 1, 0);
-      return;
-    }
-    el.scrollBy({ top: dir * el.clientHeight * 0.85 });
-  }, [layout, stepPage, chapterIndex, totalChapters, goToChapter]);
+    releaseStreamTargetLock();
+    el.scrollBy({ top: dir * el.clientHeight * 0.85, behavior: 'smooth' });
+  }, [layout, stepPage, chapterIndex, totalChapters, goToChapter, releaseStreamTargetLock]);
 
   const returnToPrevPosition = useCallback(() => {
     if (!prevPosition) return;
@@ -790,6 +1177,27 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
         return;
       }
 
+      if (s.layout === 'scroll' && !s.isPdf) {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        const pageStep = Math.round(el.clientHeight * 0.85);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          scrollStreamBy(72);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          scrollStreamBy(-72);
+        } else if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
+          e.preventDefault();
+          scrollStreamBy(pageStep);
+        } else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
+          e.preventDefault();
+          scrollStreamBy(-pageStep);
+        }
+        // ArrowLeft / ArrowRight intentionally not hijacked in continuous scroll mode.
+        return;
+      }
+
       if (e.key === 'ArrowDown' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
         e.preventDefault();
         scrollStep(1);
@@ -802,17 +1210,11 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
       } else if (s.layout === 'vertical' && e.key === 'ArrowLeft') {
         e.preventDefault();
         scrollStep(1);
-      } else if (s.layout === 'scroll' && e.key === 'ArrowRight') {
-        e.preventDefault();
-        scrollStep(1);
-      } else if (s.layout === 'scroll' && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        scrollStep(-1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [scrollStep, stepPage]);
+  }, [scrollStep, stepPage, scrollStreamBy]);
 
   // Auto-read rAF smooth scroll (scroll/vertical) or timed page turns (paginated).
   useEffect(() => {
@@ -850,12 +1252,12 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
             else setAutoRead(false);
           }
         } else {
+          // Continuous native vertical auto-read: flow across chapter boundaries without chapter replacement.
           const maxTop = el.scrollHeight - el.clientHeight;
           const nextTop = Math.min(maxTop, el.scrollTop + stepPx);
           el.scrollTop = nextTop;
-          if (nextTop >= maxTop - 1 && maxTop > 0) {
-            if (chapterIndex < totalChapters - 1) goToChapter(chapterIndex + 1, 0);
-            else setAutoRead(false);
+          if (nextTop >= maxTop - 1 && maxTop > 0 && streamWindowRef.current.end >= totalChapters - 1) {
+            setAutoRead(false);
           }
         }
       }
@@ -871,11 +1273,36 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     if (!sel || sel.isCollapsed) return;
     const text = sel.toString().trim();
     if (!text || text.length < 2) return;
-    const proseEl = proseRef.current;
-    if (!proseEl) return;
+
     const anchor = sel.anchorNode;
     const focus = sel.focusNode;
-    if ((!anchor || !proseEl.contains(anchor)) && (!focus || !proseEl.contains(focus))) return;
+    let selChapterIndex: number | undefined;
+    let selChapterTitle: string | undefined;
+
+    if (layoutRef.current === 'scroll') {
+      const viewport = scrollContainerRef.current;
+      const streamEl = viewport?.querySelector('[data-testid="reader-continuous-stream"]') ?? null;
+      if (!streamEl) return;
+      if ((!anchor || !streamEl.contains(anchor)) && (!focus || !streamEl.contains(focus))) return;
+
+      const anchorEl = anchor instanceof Element ? anchor : anchor?.parentElement ?? null;
+      const focusEl = focus instanceof Element ? focus : focus?.parentElement ?? null;
+      const secEl = (anchorEl?.closest('[data-chapter-index]') ?? focusEl?.closest('[data-chapter-index]')) as HTMLElement | null;
+      const parsed = secEl ? Number(secEl.getAttribute('data-chapter-index')) : NaN;
+      if (Number.isInteger(parsed) && loadedContent.chapters[parsed]) {
+        selChapterIndex = parsed;
+        selChapterTitle = loadedContent.chapters[parsed].title;
+      } else {
+        selChapterIndex = chapterIndexRef.current;
+        selChapterTitle = activeChapter?.title;
+      }
+    } else {
+      const proseEl = proseRef.current;
+      if (!proseEl) return;
+      if ((!anchor || !proseEl.contains(anchor)) && (!focus || !proseEl.contains(focus))) return;
+      selChapterIndex = chapterIndexRef.current;
+      selChapterTitle = activeChapter?.title;
+    }
 
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
@@ -885,8 +1312,17 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     const y = rect.top - 12;
     setSelectionBar(curr => curr?.showNoteInput
       ? curr
-      : { quote: text.slice(0, 1200), x, y, showNoteInput: false, noteDraft: '', selectedColor: curr?.selectedColor ?? 'amber' });
-  }, []);
+      : {
+          quote: text.slice(0, 1200),
+          x,
+          y,
+          showNoteInput: false,
+          noteDraft: '',
+          selectedColor: curr?.selectedColor ?? 'amber',
+          chapterIndex: selChapterIndex,
+          chapterTitle: selChapterTitle,
+        });
+  }, [activeChapter?.title, loadedContent.chapters]);
 
   useLayoutEffect(() => {
     const el = selectionBarRef.current;
@@ -934,12 +1370,14 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
 
   const handleSaveHighlight = async (color: HighlightColor, note?: string) => {
     if (!selectionBar || !activeBook || !activeChapter) return;
+    const targetChapterIdx = selectionBar.chapterIndex ?? chapterIndex;
+    const targetChapterTitle = selectionBar.chapterTitle ?? activeChapter.title;
     const savedHighlight = await saveAnnotation({
       bookId: activeBook.id,
       bookTitle: activeBook.title,
       bookAuthor: activeBook.authors.join(', '),
-      chapterIndex,
-      chapterTitle: activeChapter.title,
+      chapterIndex: targetChapterIdx,
+      chapterTitle: targetChapterTitle,
       quote: selectionBar.quote,
       note: note?.trim() ? note.trim() : undefined,
       color,
@@ -1146,11 +1584,12 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   };
 
   // 3-zone tap hotspots & swipe.
-  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; time: number; wasScrollingAtStart: boolean } | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number; time: number; wasScrollingAtStart: boolean } | null>(null);
   const lastTouchHandledRef = useRef(0);
 
   const isInteractiveTarget = (target: EventTarget | null) => {
-    return Boolean((target as HTMLElement | null)?.closest?.('a, button, input, textarea, select, label, [role="button"], [data-no-hotspot]'));
+    return Boolean((target as HTMLElement | null)?.closest?.('a, button, input, select, textarea, summary, label, [role="button"], [data-no-hotspot]'));
   };
 
   const hasNonEmptySelection = () => {
@@ -1159,9 +1598,31 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
   };
 
   const handleZoneTap = useCallback((clientX: number, clientY: number, rect: DOMRect) => {
-    pauseAutoRead();
     if (rect.width <= 0) return;
     const ratio = (clientX - rect.left) / rect.width;
+    if (layout === 'scroll') {
+      // Continuous stream: left/right thirds are inert; center third toggles minimalist reading menu.
+      if (ratio >= 1 / 3 && ratio <= 2 / 3) {
+        pauseAutoRead();
+        setMoreMenuOpen(false);
+        setChromeVisible(v => {
+          const next = !v;
+          if (!next) {
+            setZenMode(true);
+            setSettingsDrawerOpen(false);
+            setBookDrawerOpen(false);
+            setSpacingSubPanelOpen(false);
+            setFontSubPanelOpen(false);
+          } else {
+            setSettingsDrawerOpen(false);
+            setBookDrawerOpen(false);
+          }
+          return next;
+        });
+      }
+      return;
+    }
+    pauseAutoRead();
     if (ratio < 1 / 3) {
       if (layout === 'paginated') stepPage(-1);
       else if (layout === 'vertical') scrollStep(1); // vertical-RTL advance leftward
@@ -1189,10 +1650,24 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     }
   }, [layout, stepPage, scrollStep, pauseAutoRead]);
 
+  const onSurfacePointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    pointerStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      time: Date.now(),
+      wasScrollingAtStart: !autoReadRef.current && Date.now() - lastScrollAtRef.current < 160,
+    };
+  }, []);
+
   const onSurfaceTouchStart = useCallback((e: React.TouchEvent<HTMLElement>) => {
     pauseAutoRead();
     if (e.touches.length !== 1) return;
-    touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, time: Date.now() };
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      time: Date.now(),
+      wasScrollingAtStart: !autoReadRef.current && Date.now() - lastScrollAtRef.current < 160,
+    };
   }, [pauseAutoRead]);
 
   const onSurfaceTouchEnd = useCallback((e: React.TouchEvent<HTMLElement>) => {
@@ -1210,9 +1685,14 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
       return;
     }
     if (Math.hypot(dx, dy) < 12 && elapsed < 380) {
-      if (hasNonEmptySelection() || selectionBar) return;
+      if (start.wasScrollingAtStart || hasNonEmptySelection() || selectionBar) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (layout === 'scroll') {
+        const ratio = rect.width > 0 ? (e.changedTouches[0].clientX - rect.left) / rect.width : -1;
+        if (ratio < 1 / 3 || ratio > 2 / 3) return;
+      }
       lastTouchHandledRef.current = Date.now();
-      handleZoneTap(e.changedTouches[0].clientX, e.changedTouches[0].clientY, e.currentTarget.getBoundingClientRect());
+      handleZoneTap(e.changedTouches[0].clientX, e.changedTouches[0].clientY, rect);
     }
   }, [layout, stepPage, selectionBar, handleZoneTap]);
 
@@ -1220,6 +1700,13 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     if (Date.now() - lastTouchHandledRef.current < 550) return;
     if (isInteractiveTarget(e.target)) return;
     if (hasNonEmptySelection() || selectionBar) return;
+    const down = pointerStartRef.current;
+    pointerStartRef.current = null;
+    const wasScrolling = down
+      ? down.wasScrollingAtStart
+      : (!autoReadRef.current && Date.now() - lastScrollAtRef.current < 160);
+    if (wasScrolling) return;
+    if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 12) return;
     handleZoneTap(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
   }, [selectionBar, handleZoneTap]);
 
@@ -1381,6 +1868,28 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     </>
   );
 
+  const streamItems = useMemo(() => {
+    const items: Array<{ index: number; id: string; title: string; html: string }> = [];
+    if (isPdf) return items;
+    for (let idx = streamWindow.start; idx <= streamWindow.end; idx += 1) {
+      const ch = loadedContent.chapters[idx];
+      if (!ch) continue;
+      const cleanHtml = chapterBody(ch.html, ch.title, activeBook.title);
+      const plain = (ch.plainText || '').trim();
+      const fallbackText = cleanHtml.replace(/<[^>]+>/g, '').replace(/\s+/g, '').trim();
+      const hasMedia = /<img\b/i.test(cleanHtml);
+      const isEmpty = !plain && !fallbackText && !hasMedia;
+      const fallbackHtml = `<p class="folio-chapter-empty">${zh ? '（本章暂无正文）' : 'This chapter has no text content.'}</p>`;
+      items.push({
+        index: idx,
+        id: ch.id || `chapter-${idx}`,
+        title: ch.title || `${t(locale, 'chapterProgress')} ${idx + 1}`,
+        html: isEmpty ? fallbackHtml : cleanHtml,
+      });
+    }
+    return items;
+  }, [activeBook.title, isPdf, loadedContent.chapters, locale, streamWindow.end, streamWindow.start, zh]);
+
   // Ordered TOC groups for display.
   const displayTocGroups = useMemo(() => {
     if (!tocReversed) return tocGroups;
@@ -1428,6 +1937,7 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
     >
       {/* Single adaptive top bar: faint "< 当前章节名" (h-9) when collapsed, clean airy toolbar when expanded. */}
       <header
+        data-testid="reader-header"
         className={`app-drag relative z-30 shrink-0 flex flex-nowrap items-center overflow-hidden px-1.5 md:px-3 select-none ${
           showFullToolbar
             ? 'h-12 min-h-12 max-h-12 border-b border-[var(--folio-border)]'
@@ -1596,6 +2106,7 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
             >
               <div
                 ref={paginatedViewportRef}
+                data-testid="reader-viewport"
                 onMouseUp={handleTextSelection}
                 data-anim={pageAnimation}
                 className={`w-full h-full mx-auto folio-paginated-viewport ${isTurning ? 'is-turning' : ''}`}
@@ -1622,6 +2133,7 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
             >
               <article
                 ref={scrollContainerRef}
+                data-testid="reader-viewport"
                 className="folio-vertical-rtl"
                 style={{ maxWidth: settings.maxWidth + 240, height: '100%' }}
                 onScroll={handleScroll}
@@ -1633,17 +2145,61 @@ function OpenVolume({ readerState }: { readerState: Extract<ReaderLoadState, { k
           ) : (
             <div
               ref={scrollContainerRef}
-              onScroll={handleScroll}
+              data-testid="reader-viewport"
+              onScroll={handleStreamScroll}
               onMouseUp={handleTextSelection}
+              onPointerDown={onSurfacePointerDown}
               onTouchStart={onSurfaceTouchStart}
+              onTouchMove={releaseStreamTargetLock}
               onTouchEnd={onSurfaceTouchEnd}
               onClick={onSurfaceClick}
-              onWheel={pauseAutoRead}
-              className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden"
-              style={{ paddingLeft: pageMargin, paddingRight: pageMargin, paddingTop: 22, paddingBottom: 32 }}
+              onWheel={handleStreamWheel}
+              className="folio-continuous-scroll flex-1 min-w-0 max-w-full"
+              style={{ '--reader-page-margin': `${pageMargin}px`, overflowAnchor: 'none' } as React.CSSProperties}
             >
-              <article className="mx-auto w-full min-w-0" style={{ maxWidth: settings.maxWidth }}>
-                {chapter}
+              <article
+                data-testid="reader-continuous-stream"
+                className="folio-continuous-stream mx-auto w-full min-w-0 max-w-full"
+                style={{ maxWidth: settings.maxWidth }}
+              >
+                {streamItems.map(item => (
+                  <section
+                    key={item.id}
+                    ref={el => {
+                      if (el) sectionRefs.current.set(item.index, el);
+                      else sectionRefs.current.delete(item.index);
+                    }}
+                    data-chapter-index={item.index}
+                    className="folio-chapter-section"
+                  >
+                    {item.index > streamWindow.start ? (
+                      <div className="folio-chapter-divider">
+                        <p className="folio-chapter-divider-meta">
+                          {t(locale, 'chapterProgress')} {item.index + 1} / {totalChapters}
+                        </p>
+                        <h2>{item.title}</h2>
+                      </div>
+                    ) : (
+                      <div className="folio-chapter">
+                        <p className="folio-no-indent text-[12px] text-[var(--folio-muted)] tabular-nums">
+                          {t(locale, 'chapterProgress')} {item.index + 1} / {totalChapters}
+                        </p>
+                        {item.title && <h1 className="font-display font-semibold">{item.title}</h1>}
+                      </div>
+                    )}
+                    <div
+                      lang={loadedContent.language || activeBook.language}
+                      className={proseClasses}
+                      style={activeFontChoice.family ? { fontFamily: activeFontChoice.family } : undefined}
+                      dangerouslySetInnerHTML={{ __html: item.html }}
+                    />
+                  </section>
+                ))}
+                {totalChapters > 0 && streamWindow.end === totalChapters - 1 && (
+                  <div className="folio-colophon" data-testid="reader-end-colophon">
+                    {zh ? '· 全书终 ·' : '· The End ·'}
+                  </div>
+                )}
               </article>
             </div>
           )}

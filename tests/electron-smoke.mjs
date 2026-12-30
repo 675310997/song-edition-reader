@@ -6,7 +6,7 @@
  * with an isolated temporary userData directory and runs 6 offline journeys:
  *   1. song-bookshelf-home.png         Home bookshelf (3 bundled books, search, capsules, no online nav)
  *   2. song-categories.png             Pure-local category browser (status / tags / formats with counts)
- *   3. song-reader-immersive.png       红楼梦（节选） immersive default -> song-reader-panel.png (Tomato panel)
+ *   3. song-reader-immersive.png       红楼梦（节选） continuous scroll default -> song-continuous-scroll.png -> song-reader-panel.png
  *   4. song-reader-zh-vertical.png     宋词名篇选 Vertical-RTL + volume TOC -> song-reader-paginated.png
  *   5. song-settings-local.png         Pure-local Settings -> song-cache.png (TTL/LRU preserved)
  *      + song-custom-sources-empty.png / song-custom-sources-imported.png (custom sources 3-way import)
@@ -311,6 +311,115 @@ async function stepReaderImmersiveAndPanel() {
   }
   await sleep(350);
   await screenshot('song-reader-immersive.png');
+
+  // 3b. Continuous multi-chapter native vertical scroll assertions (layout === 'scroll').
+  await waitFor(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    return !!vp && !!vp.querySelector('[data-testid="reader-continuous-stream"]')
+      && !!vp.querySelector('section[data-chapter-index="0"]')
+      && !!vp.querySelector('section[data-chapter-index="1"]');
+  })()`, 10_000, 'continuous scroll stream active with initial window [0, 1]');
+
+  const streamInit = await evaluate(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const cs = getComputedStyle(vp);
+    return {
+      overflowY: cs.overflowY,
+      scrollSnapType: cs.scrollSnapType || cs.getPropertyValue('scroll-snap-type'),
+      hasStream: !!vp.querySelector('[data-testid="reader-continuous-stream"]'),
+      hasCh0: !!vp.querySelector('section[data-chapter-index="0"]'),
+      hasCh1: !!vp.querySelector('section[data-chapter-index="1"]'),
+      ch2PreMountedBeforeScroll: !!vp.querySelector('section[data-chapter-index="2"]'),
+    };
+  })()`);
+  if (
+    streamInit.overflowY !== 'auto' || streamInit.scrollSnapType !== 'none'
+    || !streamInit.hasStream || !streamInit.hasCh0 || !streamInit.hasCh1 || streamInit.ch2PreMountedBeforeScroll
+  ) {
+    throw new Error('Initial continuous scroll stream assertions failed: ' + JSON.stringify(streamInit));
+  }
+
+  // Smooth native scroll past Chapter 1 into Chapter 2 WITHOUT clicking Next Chapter.
+  const ch2Title = await evaluate(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const sec1 = vp.querySelector('section[data-chapter-index="1"]');
+    const target = sec1.querySelector('.folio-chapter-divider h2') || sec1.querySelector('h1, h2');
+    return (target?.textContent || '').trim();
+  })()`);
+  if (!ch2Title) throw new Error('Chapter 2 heading not found in pre-mounted section 1');
+
+  await evaluate(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const sec1 = vp.querySelector('section[data-chapter-index="1"]');
+    const sec1Top = sec1.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop;
+    vp.scrollTo({ top: Math.round(sec1Top + 160), behavior: 'smooth' });
+    return true;
+  })()`);
+  await waitFor(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const headerText = document.querySelector('[data-testid="reader-header"]')?.textContent || '';
+    return headerText.includes(${JSON.stringify(ch2Title)}) && !!vp.querySelector('section[data-chapter-index="2"]');
+  })()`, 12_000, 'header shows Chapter 2 title & Chapter 3 auto-appended on passive scroll');
+
+  // Wait >200ms then tap left 1/3 and right 1/3 -> scrollTop must stay completely unchanged (0px jump).
+  await sleep(320);
+  const inertTapResult = await evaluate(`(async () => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const before = vp.scrollTop;
+    const tapAt = (ratioX) => {
+      const rect = vp.getBoundingClientRect();
+      const x = Math.round(rect.left + rect.width * ratioX);
+      const y = Math.round(rect.top + rect.height * 0.5);
+      const el = document.elementFromPoint(x, y) || vp;
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+    };
+    tapAt(0.15);
+    await new Promise(r => setTimeout(r, 90));
+    const afterLeft = vp.scrollTop;
+    tapAt(0.85);
+    await new Promise(r => setTimeout(r, 90));
+    const afterRight = vp.scrollTop;
+    return {
+      before, afterLeft, afterRight,
+      panelOpenedBySideTap: !!document.querySelector('[data-testid="reader-quick-panel"]'),
+    };
+  })()`);
+  if (inertTapResult.afterLeft !== inertTapResult.before || inertTapResult.afterRight !== inertTapResult.before) {
+    throw new Error('Left/right tap in continuous scroll mode caused scrollTop jump: ' + JSON.stringify(inertTapResult));
+  }
+
+  // Frame a chapter boundary cleanly (previous chapter tail + hairline divider + next chapter h2).
+  await evaluate(`(() => {
+    const vp = document.querySelector('[data-testid="reader-viewport"]');
+    const divider = vp.querySelector('section[data-chapter-index="2"] .folio-chapter-divider')
+      || vp.querySelector('section[data-chapter-index="1"] .folio-chapter-divider');
+    if (divider) {
+      const divTop = divider.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop;
+      vp.scrollTop = Math.max(0, Math.round(divTop - 115));
+    }
+    return true;
+  })()`);
+  await sleep(260);
+
+  // Tap center 1/3 -> Tomato quick panel opens cleanly (0 color dots in dock).
+  await evaluate(centerTapExpr);
+  await waitFor(`!!document.querySelector('[data-testid="reader-quick-panel"]') && !!document.querySelector('[data-testid="reader-bottom-dock"]')`, 5_000, 'center tap opens Tomato quick panel');
+  await sleep(280);
+  const contPanelCheck = await evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="reader-bottom-dock"]');
+    const btns = Array.from(dock.querySelectorAll('button'));
+    const ids = btns.map(b => b.getAttribute('data-testid')).sort();
+    return {
+      exactThree: JSON.stringify(ids) === JSON.stringify(['reader-dock-daynight', 'reader-dock-settings', 'reader-dock-toc']),
+      btnCount: btns.length,
+      untaggedBtns: dock.querySelectorAll('button:not([data-testid])').length,
+      hlDots: dock.querySelectorAll('[class*="hl-dot"]').length,
+    };
+  })()`);
+  if (!contPanelCheck.exactThree || contPanelCheck.btnCount !== 3 || contPanelCheck.untaggedBtns !== 0 || contPanelCheck.hlDots !== 0) {
+    throw new Error('Continuous scroll Tomato panel dock has color dots or wrong entries: ' + JSON.stringify(contPanelCheck));
+  }
+  await screenshot('song-continuous-scroll.png');
 
   await setReaderQuickPanel(true);
   await waitFor(
@@ -937,6 +1046,7 @@ const requiredShots = [
   'song-bookshelf-home.png',
   'song-categories.png',
   'song-reader-immersive.png',
+  'song-continuous-scroll.png',
   'song-reader-panel.png',
   'song-reader-zh-vertical.png',
   'song-reader-paginated.png',

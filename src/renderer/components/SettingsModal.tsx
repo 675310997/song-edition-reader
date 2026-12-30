@@ -163,7 +163,7 @@ function GeneralPanel() {
                 type="button"
                 data-testid={`settings-layout-${opt.id}`}
                 aria-pressed={layout === opt.id}
-                onClick={() => void updateSettings({ layout: opt.id })}
+                onClick={() => void updateSettings({ layout: opt.id, layoutUserSelected: true })}
                 className={`h-8 px-3.5 text-[12px] cursor-pointer ${layout === opt.id ? 'bg-[var(--folio-accent-soft)] text-[var(--folio-accent)] font-medium' : 'text-[var(--folio-muted)]'}`}
               >
                 {zh ? opt.labelZh : opt.labelEn}
