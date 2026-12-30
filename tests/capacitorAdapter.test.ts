@@ -1650,4 +1650,85 @@ describe('createCapacitorAdapter', () => {
     await freshAdapter.libraryRemove(book.id);
     expect(await adapter.libraryList()).toEqual(samples);
   });
+
+  it('supports on-demand loadBookChapter past chapter 6 and full-book downloadAllChapters with live progress on Android', async () => {
+    const TOTAL = 20;
+    const tocHtml = '<ul id="toc">' + Array.from({ length: TOTAL }, (_, i) => `<li><a href="/ch/${i + 1}.html">第${i + 1}章</a></li>`).join('') + '</ul>';
+    const routes: Record<string, { status?: number; data: unknown }> = {
+      'https://mobile-novel.example.org/book/mobile-full': { data: tocHtml },
+    };
+    for (let n = 1; n <= TOTAL; n += 1) {
+      routes[`https://mobile-novel.example.org/ch/${n}.html`] = {
+        data: `<div id="content"><p>移动端第${n}章正文内容。</p></div>`,
+      };
+    }
+    mockHttpRoutes(routes);
+
+    const adapter = createCapacitorAdapter();
+    await adapter.settingsUpdate({
+      customRuleSources: [{
+        id: 'mobile-rule-full',
+        name: '移动端全本测试源',
+        baseUrl: 'https://mobile-novel.example.org',
+        enabled: true,
+        search: { url: '/s?q={{key}}', list: '.item', title: 'a@text', bookUrl: 'a@href' },
+        toc: { list: '#toc li', title: 'a@text', url: 'a@href' },
+        content: { body: '#content@p@text' },
+      }],
+    });
+
+    const book: BookRecord = {
+      id: 'custom_rule:mobile-rule-full:book1',
+      source: 'custom_rule',
+      sourceId: 'book1',
+      customSourceId: 'mobile-rule-full',
+      title: '移动端全本测试',
+      authors: ['作者'],
+      language: 'zh',
+      coverAccent: '#2A4D3E',
+      customBookUrl: 'https://mobile-novel.example.org/book/mobile-full',
+      formats: { html: 'https://mobile-novel.example.org/book/mobile-full' },
+      copyright: { tier: 'open_access', readableInApp: true, label: '自定义书源', licenseName: '自定义', attributionUrl: '', notice: '' },
+    };
+
+    const initial = await adapter.loadBook(book);
+    expect(initial.chapters).toHaveLength(TOTAL);
+    expect(initial.chapters.filter((c) => c.loaded !== false).length).toBe(6);
+    expect(initial.chapters[12].loaded).toBe(false);
+
+    // Chapter 13 (index 12) loads on demand past the initial 6 chapters
+    const ch13 = await adapter.loadBookChapter!(book, 12);
+    expect(ch13.loaded).toBe(true);
+    expect(ch13.plainText).toContain('移动端第13章正文内容');
+
+    // Full-book download fetches all remaining chapters and emits live progress
+    const progressEvents: number[] = [];
+    const unsub = adapter.onBookDownloadProgress!((ev) => {
+      progressEvents.push(ev.loaded);
+    });
+    const full = await adapter.downloadAllChapters!(book);
+    unsub();
+    expect(full.chapters).toHaveLength(TOTAL);
+    expect(full.chapters.every((c) => c.loaded !== false)).toBe(true);
+    expect(full.chapters[TOTAL - 1].plainText).toContain(`移动端第${TOTAL}章正文内容`);
+    expect(progressEvents.length).toBeGreaterThan(1);
+    expect(progressEvents[progressEvents.length - 1]).toBe(TOTAL);
+  });
+
+  it('exposes loadBookChapter, downloadAllChapters, cancelDownloadAll, and onBookDownloadProgress through the lazy Capacitor API proxy', async () => {
+    const g = globalThis as { window?: unknown };
+    const prevWin = g.window;
+    g.window = { Capacitor: { isNativePlatform: () => true } };
+    try {
+      const { getFolioApi } = await import('../src/renderer/lib/api');
+      const mobileApi = getFolioApi();
+      expect(typeof mobileApi.loadBookChapter).toBe('function');
+      expect(typeof mobileApi.downloadAllChapters).toBe('function');
+      expect(typeof mobileApi.cancelDownloadAll).toBe('function');
+      expect(typeof mobileApi.onBookDownloadProgress).toBe('function');
+    } finally {
+      if (prevWin === undefined) delete g.window;
+      else g.window = prevWin;
+    }
+  });
 });

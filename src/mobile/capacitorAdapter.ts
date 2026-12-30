@@ -567,7 +567,7 @@ export function createCapacitorAdapter(): PlatformAdapter {
     });
   }
 
-  return {
+  const adapter: PlatformAdapter = {
     runtime: 'capacitor',
 
     async searchStart(query: SearchQuery) {
@@ -726,13 +726,14 @@ export function createCapacitorAdapter(): PlatformAdapter {
       const existing = inFlightMobileChapters.get(key);
       if (existing) return existing;
       const work = (async () => {
-        const content = activeMobileContent.get(book.id) ?? await this.loadBook(book);
+        const settings = await loadSettings();
+        const content = activeMobileContent.get(book.id) ?? await adapter.loadBook(book);
         activeMobileContent.set(book.id, content);
         const ch = content.chapters[chapterIndex];
         if (!ch) throw new Error('章节索引超出范围');
         if (ch.loaded !== false && ch.html) return ch;
         if (book.source !== 'custom_rule' || !ch.sourceUrl) return ch;
-        const rule = cachedSources.customRuleSources.find((item) => item.id === book.customSourceId);
+        const rule = (settings.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
         if (!rule) throw new Error('未找到对应的自定义规则');
         const nextChapterUrl = content.chapters[chapterIndex + 1]?.sourceUrl;
         const fetched = await fetchCustomRuleOneChapter(ch.sourceUrl, ch.title, chapterIndex, rule, { nextChapterUrl, retries: 2 });
@@ -766,16 +767,17 @@ export function createCapacitorAdapter(): PlatformAdapter {
         });
       };
       try {
-        const content = activeMobileContent.get(book.id) ?? await this.loadBook(book);
+        const settings = await loadSettings();
+        const content = activeMobileContent.get(book.id) ?? await adapter.loadBook(book);
         activeMobileContent.set(book.id, content);
         const total = content.chapters.length;
         if (book.source !== 'custom_rule') {
           emit({ bookId: book.id, loaded: total, total, failed: 0, done: true });
           return content;
         }
-        const rule = cachedSources.customRuleSources.find((item) => item.id === book.customSourceId);
+        const rule = (settings.customRuleSources ?? []).find((item) => item.id === book.customSourceId);
         if (!rule) throw new Error('未找到对应的自定义规则');
-        const cacheSettings = await getCacheSettings();
+        const cacheSettings = settings.cache ?? DEFAULT_CACHE_SETTINGS;
         const chapters = content.chapters.slice();
         const pendingIndices: number[] = [];
         let loaded = 0;
@@ -1191,4 +1193,5 @@ export function createCapacitorAdapter(): PlatformAdapter {
       };
     },
   };
+  return adapter;
 }

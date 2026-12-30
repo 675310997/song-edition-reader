@@ -481,12 +481,30 @@ function createLazyCapacitorProxy(): FolioApi {
     },
     getCuratedCatalog: () => load().then((a) => a.getCuratedCatalog()),
     loadBook: (b) => load().then((a) => a.loadBook(b)),
+    loadBookChapter: (b, idx) => load().then((a) => {
+      if (!a.loadBookChapter) return Promise.reject(new Error('当前平台暂不支持按章加载'));
+      return a.loadBookChapter(b, idx);
+    }),
+    downloadAllChapters: (b) => load().then((a) => {
+      if (!a.downloadAllChapters) return Promise.reject(new Error('当前平台暂不支持全本缓存'));
+      return a.downloadAllChapters(b);
+    }),
+    cancelDownloadAll: (bookId) => load().then((a) => a.cancelDownloadAll ? a.cancelDownloadAll(bookId) : undefined),
     onBookLoadProgress(cb) {
       let unsub: (() => void) | null = null;
       let disposed = false;
       void load().then((a) => {
         if (disposed) return;
         unsub = a.onBookLoadProgress(cb);
+      });
+      return () => { disposed = true; unsub?.(); };
+    },
+    onBookDownloadProgress(cb) {
+      let unsub: (() => void) | null = null;
+      let disposed = false;
+      void load().then((a) => {
+        if (disposed) return;
+        unsub = a.onBookDownloadProgress ? a.onBookDownloadProgress(cb) : null;
       });
       return () => { disposed = true; unsub?.(); };
     },
