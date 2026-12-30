@@ -1,19 +1,35 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Download, FileUp, Link2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { DEFAULT_CACHE_SETTINGS } from '../../shared/constants';
 import {
+  customImportLimitError,
+  formatImportByteSize,
+  LARGE_CUSTOM_IMPORT_WARN_BYTES,
   MAX_CUSTOM_IMPORT_BYTES,
   mergeCustomSources,
-  parseCustomSourceImport,
+  utf8ByteLength,
 } from '../../shared/customSourceParser';
 import { t } from '../../shared/i18n';
 import type {
   CustomOpdsFeed,
   CustomRuleSource,
   CustomSourceImportResult,
+  CustomSourceImportStage,
   ReaderLayout,
   SourceHealthState,
 } from '../../shared/types';
+import {
+  applyFilteredSelection,
+  CUSTOM_IMPORT_ERRORS_PAGE_SIZE,
+  CUSTOM_SOURCES_PAGE_SIZE,
+  filterSourceRows,
+  isAbortError,
+  LARGE_PASTE_THRESHOLD_CHARS,
+  paginateItems,
+  selectAllKeys,
+  startAsyncCustomSourceParse,
+  toggleSelectionSet,
+} from '../lib/customSourceParseClient';
 import { useAppStore } from '../store/useAppStore';
 import { ThemePicker } from './TitleBar';
 
@@ -258,9 +274,23 @@ interface ManagedRow {
   id: string;
   name: string;
   url: string;
+  host: string;
   group?: string;
   enabled: boolean;
   rule?: CustomRuleSource;
+}
+
+interface LargePasteBuffer {
+  text: string;
+  byteLength: number;
+  charCount: number;
+  preview: string;
+}
+
+interface ActiveImportView {
+  stage: CustomSourceImportStage;
+  text: string;
+  ratio: number | null;
 }
 
 interface HealthEntry {
@@ -317,6 +347,78 @@ function HealthBadge({ entry, loading, zh }: { entry?: HealthEntry; loading?: bo
   );
 }
 
+interface PreviewRowItemProps {
+  item: PreviewRow;
+  checked: boolean;
+  groupLabel: string;
+  onToggle: (key: string) => void;
+}
+
+const PreviewRowItem = memo(function PreviewRowItem({ item, checked, groupLabel, onToggle }: PreviewRowItemProps) {
+  return (
+    <li className={`flex items-center gap-1.5 min-w-0 overflow-hidden rounded-md px-2 py-1.5 border ${rule} bg-[var(--folio-surface)]`}>
+      <input
+        type="checkbox"
+        data-testid="custom-import-item-checkbox"
+        data-source-id={item.id}
+        checked={checked}
+        onChange={() => onToggle(item.key)}
+        aria-label={item.name}
+        className="custom-import-item-checkbox size-3.5 shrink-0 accent-[#B5322A]"
+      />
+      <span className="min-w-0 flex-1 truncate font-folio-serif text-[12px] text-[var(--folio-ink)]" title={item.name}>{item.name}</span>
+      <span className="shrink-0 inline-flex items-center px-1 h-4.5 rounded text-[9.5px] border border-[var(--folio-border)] text-[var(--folio-muted)]">
+        {item.kind === 'opds' ? 'OPDS' : 'JSON'}
+      </span>
+      <span className="min-w-0 max-w-[76px] shrink truncate text-[10px] text-[var(--folio-muted)]" title={item.host}>{item.host}</span>
+      {groupLabel && (
+        <span className="min-w-0 max-w-[56px] shrink truncate text-[10px] text-[var(--folio-faint)]" title={groupLabel}>{groupLabel}</span>
+      )}
+    </li>
+  );
+});
+
+function PaginationBar({ testId, page, totalPages, totalCount, zh, onPage }: {
+  testId: string;
+  page: number;
+  totalPages: number;
+  totalCount: number;
+  zh: boolean;
+  onPage: (next: number) => void;
+}) {
+  if (totalPages <= 1) return null;
+  return (
+    <div data-testid={testId} className="flex flex-wrap items-center justify-between gap-2 min-w-0 pt-1">
+      <button
+        type="button"
+        data-testid={`${testId}-prev`}
+        disabled={page <= 1}
+        onClick={() => onPage(clampPageSafe(page - 1, totalPages))}
+        className={`h-7 px-2.5 rounded-full text-[11px] border ${rule} text-[var(--folio-ink-soft)] disabled:opacity-40 cursor-pointer disabled:cursor-default shrink-0`}
+      >
+        {zh ? '上一页' : 'Prev'}
+      </button>
+      <span className="text-[11px] text-[var(--folio-muted)] tabular-nums whitespace-nowrap">
+        {zh ? `第 ${page} / ${totalPages} 页` : `Page ${page} of ${totalPages}`}
+        <span className="ml-1.5 opacity-80">({totalCount})</span>
+      </span>
+      <button
+        type="button"
+        data-testid={`${testId}-next`}
+        disabled={page >= totalPages}
+        onClick={() => onPage(clampPageSafe(page + 1, totalPages))}
+        className={`h-7 px-2.5 rounded-full text-[11px] border ${rule} text-[var(--folio-ink-soft)] disabled:opacity-40 cursor-pointer disabled:cursor-default shrink-0`}
+      >
+        {zh ? '下一页' : 'Next'}
+      </button>
+    </div>
+  );
+}
+
+function clampPageSafe(page: number, totalPages: number): number {
+  return Math.min(Math.max(1, page), Math.max(1, totalPages));
+}
+
 function CustomSourcesPanel() {
   const {
     settings,
@@ -325,8 +427,9 @@ function CustomSourcesPanel() {
     opdsTestFeed,
     testCustomRule,
     fetchCustomSourceUrl,
+    cancelCustomSourceFetch,
+    onCustomSourceImportProgress,
     pickCustomSourceJsonFile,
-    checkCustomSourcesHealth,
   } = useAppStore();
   const zh = settings.locale === 'zh';
   const opdsFeeds = useMemo(() => settings.customOpdsFeeds ?? [], [settings.customOpdsFeeds]);
@@ -336,22 +439,86 @@ function CustomSourcesPanel() {
   const [urlInput, setUrlInput] = useState('');
   const [urlBusy, setUrlBusy] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
+  const [parseBusy, setParseBusy] = useState(false);
   const [pasteText, setPasteText] = useState('');
+  const [largePaste, setLargePaste] = useState<LargePasteBuffer | null>(null);
+  const [largeNoticeBytes, setLargeNoticeBytes] = useState<number | null>(null);
+  const [activeImport, setActiveImport] = useState<ActiveImportView | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importSeqRef = useRef(0);
+  const activeJobIdRef = useRef<string | null>(null);
+  const activeUrlJobIdRef = useRef<string | null>(null);
+  const activeParseCancelRef = useRef<(() => void) | null>(null);
 
   const [preview, setPreview] = useState<CustomSourceImportResult | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [importGroup, setImportGroup] = useState('');
   const [overwriteSameName, setOverwriteSameName] = useState(true);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [previewSearch, setPreviewSearch] = useState('');
+  const [previewPage, setPreviewPage] = useState(1);
+  const [errorPage, setErrorPage] = useState(1);
 
+  const [managedSearch, setManagedSearch] = useState('');
+  const [managedPage, setManagedPage] = useState(1);
   const [groupFilter, setGroupFilter] = useState<string | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, HealthEntry>>({});
   const [testingKeys, setTestingKeys] = useState<Set<string>>(new Set());
   const [batchChecking, setBatchChecking] = useState(false);
+  const batchCheckAbortRef = useRef<AbortController | null>(null);
   const [editingGroupKey, setEditingGroupKey] = useState<string | null>(null);
   const [groupDraft, setGroupDraft] = useState('');
   const skipGroupBlurSaveRef = useRef(false);
+
+  const importInFlight = urlBusy || fileBusy || parseBusy || confirmBusy;
+
+  const cancelInFlightWork = useCallback(() => {
+    importSeqRef.current += 1;
+    const cancelParse = activeParseCancelRef.current;
+    activeParseCancelRef.current = null;
+    cancelParse?.();
+    const urlJobId = activeUrlJobIdRef.current;
+    activeUrlJobIdRef.current = null;
+    if (urlJobId) void cancelCustomSourceFetch(urlJobId).catch(() => {});
+    activeJobIdRef.current = null;
+  }, [cancelCustomSourceFetch]);
+
+  useEffect(() => {
+    return () => {
+      cancelInFlightWork();
+      batchCheckAbortRef.current?.abort();
+      batchCheckAbortRef.current = null;
+    };
+  }, [cancelInFlightWork]);
+
+  useEffect(() => {
+    return onCustomSourceImportProgress((event) => {
+      if (!event || event.jobId !== activeJobIdRef.current) return;
+      if (event.stage === 'downloading' || event.stage === 'reading') {
+        const loaded = event.loadedBytes ?? 0;
+        const total = event.totalBytes ?? 0;
+        const ratio = total > 0 ? Math.min(1, loaded / total) : null;
+        const pct = ratio != null ? ` (${Math.round(ratio * 100)}%)` : '';
+        const text = total > 0
+          ? (zh ? `下载中 ${formatImportByteSize(loaded)} / ${formatImportByteSize(total)}${pct}` : `Downloading ${formatImportByteSize(loaded)} / ${formatImportByteSize(total)}${pct}`)
+          : (zh ? `下载中 ${formatImportByteSize(loaded)}…` : `Downloading ${formatImportByteSize(loaded)}…`);
+        setActiveImport({ stage: 'downloading', text, ratio });
+      } else if (event.stage === 'parsing') {
+        const processed = event.processed ?? 0;
+        const total = event.total ?? 0;
+        const ratio = total > 0 ? Math.min(1, processed / total) : null;
+        setActiveImport({
+          stage: 'parsing',
+          text: total > 0
+            ? (zh ? `解析中 ${processed.toLocaleString()} / ${total.toLocaleString()} 条` : `Parsing ${processed.toLocaleString()} / ${total.toLocaleString()}`)
+            : (zh ? '解析中…' : 'Parsing…'),
+          ratio,
+        });
+      } else if (event.stage === 'saving') {
+        setActiveImport({ stage: 'saving', text: zh ? '保存中…' : 'Saving…', ratio: null });
+      }
+    });
+  }, [onCustomSourceImportProgress, zh]);
 
   const applyPreview = (result: CustomSourceImportResult) => {
     const next: CustomSourceImportResult = {
@@ -364,6 +531,9 @@ function CustomSourcesPanel() {
       ...next.opdsFeeds.map(f => `o:${f.id}`),
       ...next.ruleSources.map(r => `r:${r.id}`),
     ]));
+    setPreviewSearch('');
+    setPreviewPage(1);
+    setErrorPage(1);
   };
 
   const previewRows = useMemo<PreviewRow[]>(() => {
@@ -378,57 +548,192 @@ function CustomSourcesPanel() {
     ];
   }, [preview]);
   const showPreview = Boolean(preview && (previewRows.length > 0 || preview.errors.length > 0));
-  const selectedCount = previewRows.filter(r => selectedKeys.has(r.key)).length;
+  const selectedCount = selectedKeys.size;
   const allSelected = previewRows.length > 0 && selectedCount === previewRows.length;
   const someSelected = selectedCount > 0;
 
-  const togglePreviewKey = (key: string) => {
-    setSelectedKeys(prev => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key); else next.add(key);
-      return next;
+  const allPreviewKeys = useMemo(() => previewRows.map(r => r.key), [previewRows]);
+  const filteredPreviewRows = useMemo(() => filterSourceRows(previewRows, previewSearch), [previewRows, previewSearch]);
+  const filteredPreviewKeys = useMemo(() => filteredPreviewRows.map(r => r.key), [filteredPreviewRows]);
+  const previewSlice = useMemo(
+    () => paginateItems(filteredPreviewRows, previewPage, CUSTOM_SOURCES_PAGE_SIZE),
+    [filteredPreviewRows, previewPage],
+  );
+  useEffect(() => {
+    if (previewPage !== previewSlice.page) setPreviewPage(previewSlice.page);
+  }, [previewPage, previewSlice.page]);
+
+  const errorsList = useMemo(() => preview?.errors ?? [], [preview]);
+  const errorSlice = useMemo(
+    () => paginateItems(errorsList, errorPage, CUSTOM_IMPORT_ERRORS_PAGE_SIZE),
+    [errorsList, errorPage],
+  );
+
+  const previewHasFilter = previewSearch.trim().length > 0;
+  const allFilteredSelected = useMemo(
+    () => filteredPreviewKeys.length > 0 && filteredPreviewKeys.every(k => selectedKeys.has(k)),
+    [filteredPreviewKeys, selectedKeys],
+  );
+
+  const togglePreviewKey = useCallback((key: string) => {
+    setSelectedKeys(prev => toggleSelectionSet(prev, key));
+  }, []);
+
+  async function runAsyncParse(rawText: string, knownByteLength?: number) {
+    const seq = ++importSeqRef.current;
+    const isLarge = knownByteLength != null && knownByteLength >= LARGE_CUSTOM_IMPORT_WARN_BYTES;
+    if (isLarge) setLargeNoticeBytes(knownByteLength);
+    const sizeLabel = isLarge ? formatImportByteSize(knownByteLength) : '';
+    setParseBusy(true);
+    setActiveImport({
+      stage: 'parsing',
+      text: isLarge
+        ? (zh ? `文件较大（${sizeLabel}），正在后台分批解析，请稍候…` : `Large input (${sizeLabel}) — parsing in background…`)
+        : (zh ? '解析中…' : 'Parsing…'),
+      ratio: null,
     });
-  };
+    const job = startAsyncCustomSourceParse(rawText, {
+      knownByteLength,
+      onProgress: (p) => {
+        if (seq !== importSeqRef.current) return;
+        const ratio = p.total > 0 ? Math.min(1, p.processed / p.total) : null;
+        const detail = zh ? `解析中 ${p.processed.toLocaleString()} / ${p.total.toLocaleString()} 条` : `Parsing ${p.processed.toLocaleString()} / ${p.total.toLocaleString()}`;
+        setActiveImport({
+          stage: 'parsing',
+          text: isLarge ? (zh ? `文件较大（${sizeLabel}），${detail}` : `${sizeLabel}: ${detail}`) : detail,
+          ratio,
+        });
+      },
+    });
+    activeParseCancelRef.current = job.cancel;
+    try {
+      const result = await job.promise;
+      if (seq !== importSeqRef.current) return;
+      applyPreview(result);
+    } catch (err) {
+      if (seq !== importSeqRef.current || isAbortError(err)) return;
+      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
+    } finally {
+      if (seq === importSeqRef.current) {
+        activeParseCancelRef.current = null;
+        setParseBusy(false);
+        setActiveImport(null);
+      }
+    }
+  }
+
+  function handleCancelActiveImport() {
+    cancelInFlightWork();
+    setUrlBusy(false);
+    setFileBusy(false);
+    setParseBusy(false);
+    setActiveImport(null);
+  }
 
   async function handleFetchUrl() {
     const url = urlInput.trim();
-    if (!url || urlBusy) return;
+    if (!url || importInFlight) return;
+    const seq = ++importSeqRef.current;
+    const jobId = `url-import-${Date.now()}-${seq}`;
+    activeJobIdRef.current = jobId;
+    activeUrlJobIdRef.current = jobId;
     setUrlBusy(true);
+    setLargeNoticeBytes(null);
+    setActiveImport({ stage: 'downloading', text: zh ? '下载中…' : 'Downloading…', ratio: null });
     try {
-      applyPreview(await fetchCustomSourceUrl(url));
+      const result = await fetchCustomSourceUrl(url, { jobId });
+      if (seq !== importSeqRef.current) return;
+      applyPreview(result);
     } catch (err) {
+      if (seq !== importSeqRef.current || isAbortError(err)) return;
       applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
     } finally {
-      setUrlBusy(false);
+      if (seq === importSeqRef.current) {
+        activeJobIdRef.current = null;
+        activeUrlJobIdRef.current = null;
+        setUrlBusy(false);
+        setActiveImport(null);
+      }
     }
   }
 
   async function handlePickFile() {
-    if (fileBusy) return;
+    if (importInFlight) return;
+    const seq = ++importSeqRef.current;
     setFileBusy(true);
+    setActiveImport({ stage: 'reading', text: zh ? '读取文件中…' : 'Reading file…', ratio: null });
+    let picked: { name: string; content: string; byteLength?: number } | null = null;
     try {
-      const picked = await pickCustomSourceJsonFile();
-      if (picked) applyPreview(parseCustomSourceImport(picked.content));
+      picked = await pickCustomSourceJsonFile();
     } catch (err) {
-      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
+      if (seq === importSeqRef.current && !isAbortError(err)) {
+        applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
+      }
     } finally {
-      setFileBusy(false);
+      if (seq === importSeqRef.current) {
+        setFileBusy(false);
+        setActiveImport(null);
+      }
     }
+    if (!picked || seq !== importSeqRef.current) return;
+    const byteLength = picked.byteLength ?? utf8ByteLength(picked.content);
+    if (byteLength > MAX_CUSTOM_IMPORT_BYTES) {
+      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file')] });
+      return;
+    }
+    await runAsyncParse(picked.content, byteLength);
   }
 
   async function handleDirectFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.currentTarget.files?.[0];
     e.currentTarget.value = '';
-    if (!file) return;
+    if (!file || importInFlight) return;
     if (file.size > MAX_CUSTOM_IMPORT_BYTES) {
-      applyPreview({ opdsFeeds: [], ruleSources: [], errors: ['导入文件超过 2 MB 上限'] });
+      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file')] });
       return;
     }
+    const seq = ++importSeqRef.current;
+    setFileBusy(true);
+    setActiveImport({ stage: 'reading', text: zh ? '读取文件中…' : 'Reading file…', ratio: null });
+    let content: string | null = null;
     try {
-      applyPreview(parseCustomSourceImport(await file.text()));
+      content = await file.text();
     } catch (err) {
-      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
+      if (seq === importSeqRef.current && !isAbortError(err)) {
+        applyPreview({ opdsFeeds: [], ruleSources: [], errors: [err instanceof Error ? err.message : String(err)] });
+      }
+    } finally {
+      if (seq === importSeqRef.current) {
+        setFileBusy(false);
+        setActiveImport(null);
+      }
     }
+    if (content === null || seq !== importSeqRef.current) return;
+    await runAsyncParse(content, file.size);
+  }
+
+  function ingestLargeText(text: string): boolean {
+    const byteLength = utf8ByteLength(text);
+    if (byteLength > MAX_CUSTOM_IMPORT_BYTES) {
+      setLargePaste(null);
+      setPasteText('');
+      applyPreview({ opdsFeeds: [], ruleSources: [], errors: [customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'content')] });
+      return false;
+    }
+    setLargePaste({ text, byteLength, charCount: text.length, preview: text.slice(0, 280) });
+    setPasteText('');
+    if (byteLength >= LARGE_CUSTOM_IMPORT_WARN_BYTES) setLargeNoticeBytes(byteLength);
+    return true;
+  }
+
+  function handlePasteEvent(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (!text || text.length < LARGE_PASTE_THRESHOLD_CHARS) {
+      if (largePaste) setLargePaste(null);
+      return;
+    }
+    e.preventDefault();
+    ingestLargeText(text);
   }
 
   async function handleClipboard() {
@@ -439,6 +744,13 @@ function CustomSourcesPanel() {
         addToast(zh ? '剪贴板为空，请手动粘贴书源内容' : 'Clipboard is empty', 'info');
         return;
       }
+      if (text.length >= LARGE_PASTE_THRESHOLD_CHARS) {
+        if (ingestLargeText(text)) {
+          addToast(zh ? '已读取剪贴板大文本，可点击「解析并预览」在后台分批解析' : 'Large clipboard text staged — click Parse & Preview', 'info');
+        }
+        return;
+      }
+      setLargePaste(null);
       setPasteText(text);
       addToast(zh ? '已读取剪贴板，可点击「解析并预览」' : 'Clipboard loaded', 'info');
     } catch {
@@ -446,9 +758,20 @@ function CustomSourcesPanel() {
     }
   }
 
+  async function handleParsePaste() {
+    if (importInFlight) return;
+    if (largePaste) {
+      await runAsyncParse(largePaste.text, largePaste.byteLength);
+      return;
+    }
+    const bytes = pasteText.length >= LARGE_PASTE_THRESHOLD_CHARS ? utf8ByteLength(pasteText) : undefined;
+    await runAsyncParse(pasteText, bytes);
+  }
+
   async function handleConfirmImport() {
     if (!preview || selectedCount === 0 || confirmBusy) return;
     setConfirmBusy(true);
+    setActiveImport({ stage: 'saving', text: zh ? '保存中…' : 'Saving…', ratio: null });
     try {
       const merged = mergeCustomSources(
         opdsFeeds,
@@ -457,25 +780,29 @@ function CustomSourcesPanel() {
         preview.ruleSources.filter(r => selectedKeys.has(`r:${r.id}`)),
         { overwriteSameName, defaultGroup: importGroup.trim() || undefined },
       );
-      await updateSettings({ customOpdsFeeds: merged.opdsFeeds, customRuleSources: merged.ruleSources });
+      await updateSettings({ customOpdsFeeds: merged.opdsFeeds, customRuleSources: merged.ruleSources }, { rethrow: true });
       addToast(`新增 ${merged.added} · 覆盖 ${merged.updated} · 跳过 ${merged.skipped}`, 'success');
       setPreview(null);
       setSelectedKeys(new Set());
       setPasteText('');
+      setLargePaste(null);
+      setLargeNoticeBytes(null);
       setUrlInput('');
+      setPreviewSearch('');
     } catch (err) {
       addToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setConfirmBusy(false);
+      setActiveImport(null);
     }
   }
 
   const managedRows = useMemo<ManagedRow[]>(() => [
     ...opdsFeeds.map(f => ({
-      kind: 'opds' as const, key: `opds:${f.id}`, id: f.id, name: f.name, url: f.url, group: f.group, enabled: f.enabled,
+      kind: 'opds' as const, key: `opds:${f.id}`, id: f.id, name: f.name, url: f.url, host: hostnameOf(f.url), group: f.group, enabled: f.enabled,
     })),
     ...ruleSources.map(r => ({
-      kind: 'rule' as const, key: `custom_rule:${r.id}`, id: r.id, name: r.name, url: r.baseUrl, group: r.group, enabled: r.enabled, rule: r,
+      kind: 'rule' as const, key: `custom_rule:${r.id}`, id: r.id, name: r.name, url: r.baseUrl, host: hostnameOf(r.baseUrl), group: r.group, enabled: r.enabled, rule: r,
     })),
   ], [opdsFeeds, ruleSources]);
 
@@ -489,31 +816,39 @@ function CustomSourcesPanel() {
     return out;
   }, [managedRows]);
 
-  const showGroupPills = groupNames.length >= 2;
-  const groupPillValues = useMemo(() => {
+  const showGroupPills = groupNames.length > 0 && groupNames.length <= 12;
+  const showGroupSelect = groupNames.length > 12;
+  const groupFilterOptions = useMemo(() => {
     const vals: Array<string | null> = [null, ...groupNames];
     if (managedRows.some(r => !r.group?.trim())) vals.push('');
     return vals;
   }, [groupNames, managedRows]);
-  const effectiveGroupFilter = groupFilter !== null && (!showGroupPills || !groupPillValues.includes(groupFilter))
+  const hasGroupFilterUi = showGroupPills || showGroupSelect;
+  const effectiveGroupFilter = groupFilter !== null && (!hasGroupFilterUi || !groupFilterOptions.includes(groupFilter))
     ? null
     : groupFilter;
 
-  const visibleRows = useMemo(() => (
-    effectiveGroupFilter === null
-      ? managedRows
-      : managedRows.filter(r => (r.group?.trim() || '') === effectiveGroupFilter)
-  ), [managedRows, effectiveGroupFilter]);
+  const visibleRows = useMemo(
+    () => filterSourceRows(managedRows, managedSearch, effectiveGroupFilter),
+    [managedRows, managedSearch, effectiveGroupFilter],
+  );
+  const managedSlice = useMemo(
+    () => paginateItems(visibleRows, managedPage, CUSTOM_SOURCES_PAGE_SIZE),
+    [visibleRows, managedPage],
+  );
+  useEffect(() => {
+    if (managedPage !== managedSlice.page) setManagedPage(managedSlice.page);
+  }, [managedPage, managedSlice.page]);
 
   const groupedSections = useMemo(() => {
     const map = new Map<string, ManagedRow[]>();
-    for (const row of visibleRows) {
+    for (const row of managedSlice.items) {
       const g = row.group?.trim() || '';
       const list = map.get(g);
       if (list) list.push(row); else map.set(g, [row]);
     }
     return Array.from(map.entries());
-  }, [visibleRows]);
+  }, [managedSlice.items]);
 
   const toggleEnabled = (row: ManagedRow, enabled: boolean) => {
     if (row.kind === 'opds') {
@@ -579,33 +914,98 @@ function CustomSourcesPanel() {
   };
 
   const runBatchCheck = async () => {
-    if (batchChecking) return;
-    setBatchChecking(true);
-    try {
-      const results = await checkCustomSourcesHealth();
-      if (!results.length) {
-        addToast(zh ? '没有可校验的已启用书源（预览模式不发起网络请求）' : 'No enabled custom sources to check', 'info');
-        return;
-      }
-      const next: Record<string, HealthEntry> = {};
-      for (const item of results) {
-        const legacyId = (item as { id?: string }).id;
-        const key = item.sourceKey ?? (item.source === 'opds'
-          ? `opds:${legacyId ?? ''}`
-          : item.source === 'custom_rule'
-            ? `custom_rule:${legacyId ?? ''}`
-            : String(item.source));
-        next[key] = { state: item.state, latencyMs: item.latencyMs, message: item.message };
-      }
-      setHealthMap(prev => ({ ...prev, ...next }));
-      const okCount = results.filter(r => r.state === 'ok').length;
-      addToast(zh ? `测速校验完成：${okCount} 正常 / 共 ${results.length} 个` : `Checked ${results.length} sources`, 'success');
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
+    if (batchCheckAbortRef.current) {
+      batchCheckAbortRef.current.abort();
+      batchCheckAbortRef.current = null;
       setBatchChecking(false);
+      setTestingKeys(new Set());
+      return;
+    }
+    const rows = managedSlice.items.slice(0, CUSTOM_SOURCES_PAGE_SIZE);
+    if (!rows.length) {
+      addToast(zh ? '当前页没有可校验的书源' : 'No sources on this page to check', 'info');
+      return;
+    }
+    const controller = new AbortController();
+    batchCheckAbortRef.current = controller;
+    const signal = controller.signal;
+    const pageKeys = new Set(rows.map(row => row.key));
+    setBatchChecking(true);
+    setTestingKeys(prev => new Set([...prev, ...pageKeys]));
+
+    let nextIndex = 0;
+    let checkedCount = 0;
+    let okCount = 0;
+
+    const worker = async () => {
+      while (nextIndex < rows.length && !signal.aborted) {
+        const row = rows[nextIndex++];
+        try {
+          if (row.kind === 'opds') {
+            const res = await opdsTestFeed(row.url);
+            if (signal.aborted) continue;
+            checkedCount += 1;
+            if (res.ok) okCount += 1;
+            setHealthMap(prev => ({
+              ...prev,
+              [row.key]: res.ok
+                ? { state: res.latencyMs > 4500 ? 'slow' : 'ok', latencyMs: res.latencyMs, message: res.version ? `OPDS ${res.version}` : 'OPDS' }
+                : { state: 'error', latencyMs: res.latencyMs, message: res.error },
+            }));
+          } else if (row.rule) {
+            const res = await testCustomRule(row.rule);
+            if (signal.aborted) continue;
+            checkedCount += 1;
+            if (res.ok) okCount += 1;
+            setHealthMap(prev => ({
+              ...prev,
+              [row.key]: res.ok
+                ? { state: res.latencyMs > 4500 ? 'slow' : 'ok', latencyMs: res.latencyMs, message: res.itemCount != null ? `${res.itemCount} items` : 'OK' }
+                : { state: 'error', latencyMs: res.latencyMs, message: res.error },
+            }));
+          }
+        } catch (err) {
+          if (signal.aborted) continue;
+          checkedCount += 1;
+          setHealthMap(prev => ({
+            ...prev,
+            [row.key]: { state: 'error', latencyMs: 0, message: err instanceof Error ? err.message : String(err) },
+          }));
+        } finally {
+          if (!signal.aborted) {
+            setTestingKeys(prev => {
+              const nextKeys = new Set(prev);
+              nextKeys.delete(row.key);
+              return nextKeys;
+            });
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, rows.length) }, () => worker()));
+      if (!signal.aborted) {
+        addToast(
+          zh ? `本页测速校验完成：${okCount} 正常 / 共 ${checkedCount} 个` : `Checked ${checkedCount} sources on this page (${okCount} OK)`,
+          'success',
+        );
+      }
+    } finally {
+      if (batchCheckAbortRef.current === controller) {
+        batchCheckAbortRef.current = null;
+        setBatchChecking(false);
+        setTestingKeys(prev => {
+          const nextKeys = new Set(prev);
+          for (const key of pageKeys) nextKeys.delete(key);
+          return nextKeys;
+        });
+      }
     }
   };
+
+  const effectiveLargeNoticeBytes = largeNoticeBytes
+    ?? (largePaste && largePaste.byteLength >= LARGE_CUSTOM_IMPORT_WARN_BYTES ? largePaste.byteLength : null);
 
   const renderRow = (row: ManagedRow) => {
     const isEditingGroup = editingGroupKey === row.key;
@@ -697,6 +1097,25 @@ function CustomSourcesPanel() {
 
   return (
     <div className="pt-4 pb-7 md:py-5 md:pb-8 space-y-4 min-w-0" data-testid="custom-sources-panel">
+      {typeof settings.customSourcesLoadError === 'string' && settings.customSourcesLoadError.trim() !== '' && (
+        <div
+          data-testid="custom-sources-load-error"
+          className={`min-w-0 max-w-full rounded-xl border ${rule} bg-[var(--folio-warn-soft)] px-3.5 py-3 space-y-1.5`}
+        >
+          <p className="font-folio-serif text-[13px] font-semibold text-[var(--folio-ink)] break-words">
+            {zh ? '自定义书源文件暂时无法读取' : 'Custom source file could not be read'}
+          </p>
+          <p className="text-[12px] leading-relaxed text-[var(--folio-ink-soft)] break-words">
+            {zh
+              ? '磁盘上的原有书源数据已受到保护，不会被空列表覆盖。请检查或备份书源文件后重启应用。'
+              : 'Existing source data on disk is protected from being overwritten by an empty list. Please inspect or back up the source file, then restart the app.'}
+          </p>
+          <p className="text-[11px] leading-relaxed text-[var(--folio-muted)] break-all">
+            {settings.customSourcesLoadError}
+          </p>
+        </div>
+      )}
+
       <p className="text-[11.5px] leading-relaxed text-[var(--folio-muted)] break-words">
         {zh
           ? '仅提供通用格式解析，不内置任何第三方书源，用户自行导入的外部书源由用户自担合规责任。'
@@ -746,14 +1165,18 @@ function CustomSourcesPanel() {
               <button
                 type="button"
                 data-testid="custom-url-fetch-btn"
-                disabled={urlBusy || !urlInput.trim()}
+                disabled={importInFlight || !urlInput.trim()}
                 onClick={() => void handleFetchUrl()}
                 className="shrink-0 h-9 px-4 rounded-full text-[12px] font-medium bg-[var(--folio-accent)] text-[var(--folio-accent-ink)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-45 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 {urlBusy && <Loader2 size={12} className="animate-spin" />}{zh ? '获取并预览' : 'Fetch & Preview'}
               </button>
             </div>
-            <p className={`${quiet} text-[11px]`}>{zh ? '自动识别 JSON 规则（含规则数组）或标准 OPDS 目录，单个导入不超过 2 MB。' : 'Detects JSON rules (single or array) and standard OPDS feeds, up to 2 MB.'}</p>
+            <p className={`${quiet} text-[11px]`}>
+              {zh
+                ? `自动识别 JSON 规则（含规则数组）或标准 OPDS 目录，单次导入上限 ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)}。`
+                : `Detects JSON rules (single or array) and standard OPDS feeds, up to ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)} per import.`}
+            </p>
           </div>
         )}
 
@@ -763,7 +1186,7 @@ function CustomSourcesPanel() {
               <button
                 type="button"
                 data-testid="custom-file-pick-btn"
-                disabled={fileBusy}
+                disabled={importInFlight}
                 onClick={() => void handlePickFile()}
                 className="h-9 px-4 rounded-full text-[12px] font-medium border border-[var(--folio-accent)] text-[var(--folio-accent)] hover:bg-[var(--folio-accent-soft)] inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-45"
               >
@@ -771,8 +1194,9 @@ function CustomSourcesPanel() {
               </button>
               <button
                 type="button"
+                disabled={importInFlight}
                 onClick={() => fileInputRef.current?.click()}
-                className="h-9 px-3 rounded-full text-[12px] text-[var(--folio-muted)] hover:text-[var(--folio-accent)] cursor-pointer"
+                className="h-9 px-3 rounded-full text-[12px] text-[var(--folio-muted)] hover:text-[var(--folio-accent)] disabled:opacity-45 cursor-pointer"
               >
                 {zh ? '手动浏览' : 'Browse'}
               </button>
@@ -785,38 +1209,118 @@ function CustomSourcesPanel() {
               className="hidden"
               onChange={e => void handleDirectFile(e)}
             />
-            <p className={`${quiet} text-[11px]`}>{zh ? '支持本机通用规则 JSON、规则数组或 OPDS JSON 文件（≤ 2 MB）。' : 'Local rule JSON, rule arrays, or OPDS JSON up to 2 MB.'}</p>
+            <p className={`${quiet} text-[11px]`}>
+              {zh
+                ? `支持本机通用规则 JSON、规则数组或 OPDS JSON 文件（≤ ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)}），大文件后台分批解析。`
+                : `Local rule JSON, rule arrays, or OPDS JSON up to ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)}, parsed in batches off the UI thread.`}
+            </p>
           </div>
         )}
 
         {importMode === 'paste' && (
           <div className="space-y-2.5 min-w-0">
+            {largePaste && (
+              <div data-testid="custom-large-paste-summary" className={`rounded-lg border ${rule} bg-[var(--folio-surface)] p-2.5 space-y-1.5 min-w-0`}>
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  <span className="min-w-0 text-[12px] font-folio-serif font-medium text-[var(--folio-ink)] tabular-nums">
+                    {zh
+                      ? `已暂存大文本 · ${formatImportByteSize(largePaste.byteLength)} · ${largePaste.charCount.toLocaleString()} 字符`
+                      : `Staged large text · ${formatImportByteSize(largePaste.byteLength)} · ${largePaste.charCount.toLocaleString()} chars`}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="custom-large-paste-clear-btn"
+                    disabled={importInFlight}
+                    onClick={() => { setLargePaste(null); setLargeNoticeBytes(null); }}
+                    className={`shrink-0 h-7 px-2.5 rounded-full text-[11px] border ${rule} text-[var(--folio-muted)] hover:text-[var(--folio-accent)] cursor-pointer`}
+                  >
+                    {zh ? '清除' : 'Clear'}
+                  </button>
+                </div>
+                <p className="font-mono text-[10.5px] leading-relaxed text-[var(--folio-muted)] break-all whitespace-pre-wrap line-clamp-3">
+                  {largePaste.preview}
+                </p>
+              </div>
+            )}
             <textarea
               data-testid="custom-json-textarea"
-              rows={4}
+              rows={largePaste ? 2 : 4}
               value={pasteText}
-              onChange={e => setPasteText(e.target.value)}
-              placeholder={zh ? '粘贴 OPDS 地址、通用 JSON 规则或规则数组' : 'Paste an OPDS URL, JSON rule, or array of rules'}
+              onChange={e => {
+                const value = e.target.value;
+                if (value.length >= LARGE_PASTE_THRESHOLD_CHARS) {
+                  setPasteText('');
+                  ingestLargeText(value);
+                  return;
+                }
+                if (largePaste) setLargePaste(null);
+                setPasteText(value);
+              }}
+              onPaste={handlePasteEvent}
+              placeholder={largePaste
+                ? (zh ? '大文本已暂存，点击「解析并预览」或「清除」后重新输入' : 'Large text staged — parse or clear to type new content')
+                : (zh ? '粘贴 OPDS 地址、通用 JSON 规则或规则数组' : 'Paste an OPDS URL, JSON rule, or array of rules')}
               aria-label={zh ? '粘贴书源内容' : 'Paste source JSON'}
               className="w-full max-w-full min-w-0 resize-none rounded-lg bg-[var(--folio-surface)] border border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] outline-none p-2.5 font-mono text-[12px] leading-relaxed text-[var(--folio-ink)] placeholder:text-[var(--folio-muted)] placeholder:font-sans break-all"
             />
-            <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className={`${quiet} text-[11px]`}>
+                {zh ? `上限 ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)}，超大文本自动后台解析` : `Up to ${formatImportByteSize(MAX_CUSTOM_IMPORT_BYTES)} · large pastes parsed in background`}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="custom-paste-clipboard-btn"
+                  disabled={importInFlight}
+                  onClick={() => void handleClipboard()}
+                  className={`h-8 px-3 rounded-full text-[12px] border ${rule} text-[var(--folio-muted)] hover:text-[var(--folio-ink)] disabled:opacity-45 cursor-pointer`}
+                >
+                  {zh ? '读取剪贴板' : 'Read clipboard'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="custom-json-parse-btn"
+                  disabled={importInFlight}
+                  onClick={() => void handleParsePaste()}
+                  className="h-8 px-4 rounded-full text-[12px] font-medium bg-[var(--folio-accent)] text-[var(--folio-accent-ink)] hover:bg-[var(--folio-accent-hover)] disabled:opacity-45 cursor-pointer transition-colors inline-flex items-center gap-1.5"
+                >
+                  {parseBusy && <Loader2 size={12} className="animate-spin" />}{zh ? '解析并预览' : 'Parse & Preview'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {effectiveLargeNoticeBytes !== null && (
+          <p data-testid="custom-import-large-hint" className="rounded-lg bg-[var(--folio-info-soft)] text-[var(--folio-info)] text-[11.5px] leading-relaxed px-3 py-2 break-words">
+            {parseBusy
+              ? (zh ? `文件较大（${formatImportByteSize(effectiveLargeNoticeBytes)}），正在后台分批解析，请稍候…` : `Large input (${formatImportByteSize(effectiveLargeNoticeBytes)}) — parsing in batches in the background…`)
+              : (zh ? `文件较大（${formatImportByteSize(effectiveLargeNoticeBytes)}），解析将在后台分批进行，不会阻塞界面。` : `Large input (${formatImportByteSize(effectiveLargeNoticeBytes)}) — will be parsed in background batches without blocking the UI.`)}
+          </p>
+        )}
+
+        {activeImport && (
+          <div data-testid="custom-import-progress" role="status" aria-live="polite" className={`rounded-lg border ${rule} bg-[var(--folio-surface)] px-3 py-2.5 space-y-2 min-w-0`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <span className="min-w-0 flex-1 inline-flex items-center gap-1.5 text-[11.5px] text-[var(--folio-ink-soft)] break-words">
+                <Loader2 size={12} className="shrink-0 animate-spin text-[#B5322A]" />
+                <span className="min-w-0 break-words">{activeImport.text}</span>
+              </span>
               <button
                 type="button"
-                data-testid="custom-paste-clipboard-btn"
-                onClick={() => void handleClipboard()}
-                className={`h-8 px-3 rounded-full text-[12px] border ${rule} text-[var(--folio-muted)] hover:text-[var(--folio-ink)] cursor-pointer`}
+                data-testid="custom-import-cancel-active-btn"
+                disabled={confirmBusy}
+                onClick={handleCancelActiveImport}
+                className={`shrink-0 h-7 px-3 rounded-full text-[11px] border ${rule} text-[var(--folio-ink-soft)] hover:text-[var(--folio-accent)] hover:border-[var(--folio-accent)] disabled:opacity-40 cursor-pointer`}
               >
-                {zh ? '读取剪贴板' : 'Read clipboard'}
+                {zh ? '取消' : 'Cancel'}
               </button>
-              <button
-                type="button"
-                data-testid="custom-json-parse-btn"
-                onClick={() => applyPreview(parseCustomSourceImport(pasteText))}
-                className="h-8 px-4 rounded-full text-[12px] font-medium bg-[var(--folio-accent)] text-[var(--folio-accent-ink)] hover:bg-[var(--folio-accent-hover)] cursor-pointer transition-colors"
-              >
-                {zh ? '解析并预览' : 'Parse & Preview'}
-              </button>
+            </div>
+            <div className="h-[2px] w-full overflow-hidden rounded-full bg-[var(--folio-border)]">
+              <div
+                className="h-full bg-[#B5322A] transition-all duration-200"
+                style={{ width: activeImport.ratio != null ? `${Math.max(2, Math.round(activeImport.ratio * 100))}%` : '35%' }}
+              />
             </div>
           </div>
         )}
@@ -825,16 +1329,14 @@ function CustomSourcesPanel() {
       {/* Import preview panel */}
       {showPreview && preview && (
         <section data-testid="custom-import-preview" className="min-w-0 rounded-xl border border-[var(--folio-border-strong)] bg-[var(--folio-bg)] p-3 space-y-3">
-          <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
             <label className="inline-flex items-center gap-2 text-[12.5px] font-folio-serif font-semibold text-[var(--folio-ink)] cursor-pointer">
               <input
                 type="checkbox"
                 data-testid="custom-import-select-all"
                 checked={allSelected}
                 ref={el => { if (el) el.indeterminate = !allSelected && someSelected; }}
-                onChange={e => {
-                  setSelectedKeys(e.target.checked ? new Set(previewRows.map(r => r.key)) : new Set());
-                }}
+                onChange={e => setSelectedKeys(selectAllKeys(allPreviewKeys, e.target.checked))}
                 className="size-3.5 accent-[#B5322A]"
               />
               <span>{zh ? '导入预览' : 'Import Preview'}</span>
@@ -845,29 +1347,57 @@ function CustomSourcesPanel() {
           </div>
 
           {previewRows.length > 0 && (
-            <ul className="max-h-44 overflow-y-auto overscroll-contain space-y-1.5 pr-0.5 min-w-0">
-              {previewRows.map(item => (
-                <li key={item.key} className={`flex items-center gap-1.5 min-w-0 overflow-hidden rounded-md px-2 py-1.5 border ${rule} bg-[var(--folio-surface)]`}>
-                  <input
-                    type="checkbox"
-                    data-testid="custom-import-item-checkbox"
-                    data-source-id={item.id}
-                    checked={selectedKeys.has(item.key)}
-                    onChange={() => togglePreviewKey(item.key)}
-                    aria-label={item.name}
-                    className="custom-import-item-checkbox size-3.5 shrink-0 accent-[#B5322A]"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-folio-serif text-[12px] text-[var(--folio-ink)]" title={item.name}>{item.name}</span>
-                  <span className="shrink-0 inline-flex items-center px-1 h-4.5 rounded text-[9.5px] border border-[var(--folio-border)] text-[var(--folio-muted)]">
-                    {item.kind === 'opds' ? 'OPDS' : 'JSON'}
-                  </span>
-                  <span className="min-w-0 max-w-[76px] shrink truncate text-[10px] text-[var(--folio-muted)]" title={item.host}>{item.host}</span>
-                  {(item.group || importGroup.trim()) && (
-                    <span className="min-w-0 max-w-[56px] shrink truncate text-[10px] text-[var(--folio-faint)]" title={item.group || importGroup.trim()}>{item.group || importGroup.trim()}</span>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <div className="space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <input
+                  type="text"
+                  data-testid="custom-preview-search"
+                  value={previewSearch}
+                  onChange={e => { setPreviewSearch(e.target.value); setPreviewPage(1); }}
+                  placeholder={zh ? '筛选名称、分组或主机…' : 'Filter by name, group or host…'}
+                  aria-label={zh ? '筛选预览书源' : 'Filter preview sources'}
+                  className="w-full sm:w-auto min-w-0 flex-1 h-8 rounded-full bg-[var(--folio-surface)] border border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] outline-none px-3 text-[12px] max-md:text-[16px] text-[var(--folio-ink)] placeholder:text-[var(--folio-muted)]"
+                />
+                {previewHasFilter && (
+                  <button
+                    type="button"
+                    data-testid="custom-import-select-filtered"
+                    disabled={filteredPreviewKeys.length === 0}
+                    onClick={() => setSelectedKeys(prev => applyFilteredSelection(prev, filteredPreviewKeys, !allFilteredSelected))}
+                    className="max-w-full h-8 px-3 rounded-full text-[11.5px] border border-[var(--folio-accent)] text-[var(--folio-accent)] hover:bg-[var(--folio-accent-soft)] disabled:opacity-45 cursor-pointer transition-colors"
+                  >
+                    {allFilteredSelected
+                      ? (zh ? `取消当前筛选 (${filteredPreviewKeys.length})` : `Deselect filtered (${filteredPreviewKeys.length})`)
+                      : (zh ? `选择当前筛选结果 (${filteredPreviewKeys.length})` : `Select filtered (${filteredPreviewKeys.length})`)}
+                  </button>
+                )}
+              </div>
+
+              {previewSlice.items.length > 0 ? (
+                <ul className="max-h-56 overflow-y-auto overscroll-contain space-y-1.5 pr-0.5 min-w-0">
+                  {previewSlice.items.map(item => (
+                    <PreviewRowItem
+                      key={item.key}
+                      item={item}
+                      checked={selectedKeys.has(item.key)}
+                      groupLabel={item.group || importGroup.trim()}
+                      onToggle={togglePreviewKey}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <p className={`${quiet} py-2`}>{zh ? '没有符合筛选条件的预览书源' : 'No preview sources match the filter'}</p>
+              )}
+
+              <PaginationBar
+                testId="custom-preview-pagination"
+                page={previewSlice.page}
+                totalPages={previewSlice.totalPages}
+                totalCount={filteredPreviewRows.length}
+                zh={zh}
+                onPage={setPreviewPage}
+              />
+            </div>
           )}
 
           {previewRows.length > 0 && (
@@ -896,30 +1426,63 @@ function CustomSourcesPanel() {
           )}
 
           {preview.errors.length > 0 && (
-            <ul data-testid="custom-import-errors" className="max-h-24 overflow-y-auto space-y-1 rounded-lg bg-[var(--folio-warn-soft)] text-[var(--folio-warn)] text-[11px] leading-relaxed px-2.5 py-2">
-              {preview.errors.map((err, idx) => (
-                <li key={`${idx}-${err}`} className="break-words">{err}</li>
-              ))}
-            </ul>
+            <div className="rounded-lg bg-[var(--folio-warn-soft)] text-[var(--folio-warn)] text-[11px] leading-relaxed px-2.5 py-2 space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="tabular-nums">{zh ? `共 ${preview.errors.length} 条错误` : `${preview.errors.length} errors total`}</span>
+                {errorSlice.totalPages > 1 && (
+                  <span className="tabular-nums opacity-80">
+                    {zh ? `第 ${errorSlice.page} / ${errorSlice.totalPages} 页` : `Page ${errorSlice.page} / ${errorSlice.totalPages}`}
+                  </span>
+                )}
+              </div>
+              <ul data-testid="custom-import-errors" className="max-h-24 overflow-y-auto space-y-1">
+                {errorSlice.items.map((err, idx) => (
+                  <li key={`${errorSlice.startIndex + idx}-${err}`} className="break-all">{err}</li>
+                ))}
+              </ul>
+              {errorSlice.totalPages > 1 && (
+                <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    data-testid="custom-import-errors-prev"
+                    disabled={errorSlice.page <= 1}
+                    onClick={() => setErrorPage(p => clampPageSafe(p - 1, errorSlice.totalPages))}
+                    className={`h-6 px-2 rounded-full border ${rule} text-[10.5px] disabled:opacity-40 cursor-pointer`}
+                  >
+                    {zh ? '上一页' : 'Prev'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="custom-import-errors-next"
+                    disabled={errorSlice.page >= errorSlice.totalPages}
+                    onClick={() => setErrorPage(p => clampPageSafe(p + 1, errorSlice.totalPages))}
+                    className={`h-6 px-2 rounded-full border ${rule} text-[10.5px] disabled:opacity-40 cursor-pointer`}
+                  >
+                    {zh ? '显示更多' : 'Next'}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
             <button
               type="button"
               data-testid="custom-import-cancel-btn"
-              onClick={() => { setPreview(null); setSelectedKeys(new Set()); }}
-              className={`h-8.5 px-3.5 rounded-full text-[12px] border ${rule} text-[var(--folio-muted)] hover:text-[var(--folio-ink)] cursor-pointer`}
+              disabled={confirmBusy}
+              onClick={() => { setPreview(null); setSelectedKeys(new Set()); setPreviewSearch(''); }}
+              className={`h-8.5 px-3.5 rounded-full text-[12px] border ${rule} text-[var(--folio-muted)] hover:text-[var(--folio-ink)] disabled:opacity-45 cursor-pointer`}
             >
               {zh ? '取消' : 'Cancel'}
             </button>
             <button
               type="button"
               data-testid="custom-import-confirm-btn"
-              disabled={selectedCount === 0 || confirmBusy}
+              disabled={selectedCount === 0 || importInFlight}
               onClick={() => void handleConfirmImport()}
               className="h-8.5 px-4 rounded-full text-[12px] font-medium bg-[#B5322A] text-[#FAF7F0] hover:bg-[#98271F] disabled:opacity-45 shadow-xs cursor-pointer transition-colors"
             >
-              {zh ? `确认导入（已选 ${selectedCount} 项）` : `Import (${selectedCount})`}
+              {confirmBusy ? (zh ? '保存中…' : 'Saving…') : (zh ? `确认导入（已选 ${selectedCount} 项）` : `Import (${selectedCount})`)}
             </button>
           </div>
         </section>
@@ -936,12 +1499,16 @@ function CustomSourcesPanel() {
             <button
               type="button"
               data-testid="custom-sources-batch-check-btn"
-              disabled={batchChecking}
+              aria-busy={batchChecking}
               onClick={() => void runBatchCheck()}
               className="h-8 px-3 rounded-full text-[11.5px] border border-[var(--folio-border-strong)] text-[var(--folio-ink-soft)] hover:border-[var(--folio-accent)] hover:text-[var(--folio-accent)] disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               {batchChecking && <Loader2 size={11} className="animate-spin" />}
-              {batchChecking ? (zh ? '校验中…' : 'Checking…') : (zh ? '一键测速校验' : 'Check all')}
+              {batchChecking
+                ? (zh ? '停止校验' : 'Stop')
+                : visibleRows.length > CUSTOM_SOURCES_PAGE_SIZE
+                  ? (zh ? '校验本页' : 'Check page')
+                  : (zh ? '一键测速校验' : 'Check all')}
             </button>
           )}
         </div>
@@ -956,9 +1523,19 @@ function CustomSourcesPanel() {
           </div>
         ) : (
           <div className="space-y-3 min-w-0">
+            <input
+              type="text"
+              data-testid="custom-managed-search"
+              value={managedSearch}
+              onChange={e => { setManagedSearch(e.target.value); setManagedPage(1); }}
+              placeholder={zh ? '搜索名称、主机或分组…' : 'Search by name, host or group…'}
+              aria-label={zh ? '搜索已导入书源' : 'Search imported sources'}
+              className="w-full min-w-0 h-8.5 rounded-full bg-[var(--folio-bg)] border border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] outline-none px-3.5 text-[12px] max-md:text-[16px] text-[var(--folio-ink)] placeholder:text-[var(--folio-muted)]"
+            />
+
             {showGroupPills && (
               <div data-testid="custom-group-pills" className="flex flex-wrap items-center gap-1.5 min-w-0">
-                {groupPillValues.map(val => {
+                {groupFilterOptions.map(val => {
                   const active = effectiveGroupFilter === val;
                   const label = val === null ? (zh ? '全部' : 'All') : val === '' ? (zh ? '未分组' : 'Ungrouped') : val;
                   return (
@@ -966,7 +1543,7 @@ function CustomSourcesPanel() {
                       key={val === null ? '__all__' : val || '__ungrouped__'}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setGroupFilter(val)}
+                      onClick={() => { setGroupFilter(val); setManagedPage(1); }}
                       className={`max-w-full truncate h-7 px-2.5 rounded-full text-[11px] border cursor-pointer transition-colors ${
                         active
                           ? 'bg-[var(--folio-accent-soft)] border-[var(--folio-accent)] text-[var(--folio-accent)] font-medium'
@@ -980,16 +1557,49 @@ function CustomSourcesPanel() {
               </div>
             )}
 
-            {groupedSections.map(([groupKey, rows]) => (
-              <div key={groupKey || '__ungrouped__'} className="space-y-2 min-w-0">
-                {showGroupPills && (
-                  <h4 className="text-[11px] font-folio-serif text-[var(--folio-muted)] tracking-wide pt-1">
-                    {groupKey || (zh ? '未分组' : 'Ungrouped')} · {rows.length}
-                  </h4>
-                )}
-                {rows.map(renderRow)}
-              </div>
-            ))}
+            {showGroupSelect && (
+              <select
+                data-testid="custom-group-select"
+                aria-label={zh ? '按分组筛选' : 'Filter by group'}
+                value={String(Math.max(0, groupFilterOptions.indexOf(effectiveGroupFilter)))}
+                onChange={e => {
+                  const idx = Number(e.target.value);
+                  setGroupFilter(groupFilterOptions[idx] ?? null);
+                  setManagedPage(1);
+                }}
+                className="w-full min-w-0 max-w-full h-8.5 rounded-full bg-[var(--folio-bg)] border border-[var(--folio-border-strong)] focus:border-[var(--folio-accent)] outline-none px-3.5 text-[12px] max-md:text-[16px] text-[var(--folio-ink)]"
+              >
+                {groupFilterOptions.map((val, idx) => (
+                  <option key={val === null ? '__all__' : val || '__ungrouped__'} value={String(idx)}>
+                    {val === null ? (zh ? '全部分组' : 'All groups') : val === '' ? (zh ? '未分组' : 'Ungrouped') : val}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {visibleRows.length === 0 ? (
+              <p className={`${quiet} py-3 text-center`}>{zh ? '没有符合筛选条件的已导入书源' : 'No imported sources match the filter'}</p>
+            ) : (
+              groupedSections.map(([groupKey, rows]) => (
+                <div key={groupKey || '__ungrouped__'} className="space-y-2 min-w-0">
+                  {hasGroupFilterUi && (
+                    <h4 className="text-[11px] font-folio-serif text-[var(--folio-muted)] tracking-wide pt-1">
+                      {groupKey || (zh ? '未分组' : 'Ungrouped')} · {rows.length}
+                    </h4>
+                  )}
+                  {rows.map(renderRow)}
+                </div>
+              ))
+            )}
+
+            <PaginationBar
+              testId="custom-managed-pagination"
+              page={managedSlice.page}
+              totalPages={managedSlice.totalPages}
+              totalCount={visibleRows.length}
+              zh={zh}
+              onPage={setManagedPage}
+            />
           </div>
         )}
       </section>

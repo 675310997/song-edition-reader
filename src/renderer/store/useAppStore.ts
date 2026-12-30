@@ -19,6 +19,7 @@ import type {
   CacheSettings,
   CacheStats,
   CustomRuleSource,
+  CustomSourceImportProgressEvent,
   CustomSourceImportResult,
   CustomSourceTestResult,
   CuratedCatalogResponse,
@@ -40,7 +41,7 @@ import { syncNativeSystemBars } from '../lib/nativeLifecycle';
 export type AppView = 'bookshelf' | 'categories' | 'notes' | 'reader';
 export type SettingsTab = 'general' | 'custom_sources' | 'cache';
 export type SearchScope = 'local' | 'custom';
-type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
+export type SettingsPatch = Omit<Partial<ReaderSettings>, 'cache'> & { cache?: Partial<CacheSettings> };
 type LegacyViewInput = AppView | 'discover' | 'browse' | 'search';
 
 /** Legacy export kept so unmounted legacy modules still type-check offline; never triggers network calls. */
@@ -113,7 +114,7 @@ export interface AppContextValue {
   exportMarkdown: (bookId?: string) => Promise<void>;
   importLocalBooks: () => Promise<void>;
   importLocalPaths: (paths: string[]) => Promise<void>;
-  updateSettings: (patch: SettingsPatch) => Promise<void>;
+  updateSettings: (patch: SettingsPatch, opts?: { rethrow?: boolean }) => Promise<void>;
   settingsModalOpen: boolean;
   settingsModalTab: SettingsTab;
   openSettings: (tab?: SettingsTab | 'sources') => void;
@@ -129,8 +130,12 @@ export interface AppContextValue {
   clearCustomSearch: () => void;
   opdsTestFeed: (url: string) => Promise<OpdsTestResult>;
   testCustomRule: (rule: CustomRuleSource) => Promise<CustomSourceTestResult>;
-  fetchCustomSourceUrl: (url: string) => Promise<CustomSourceImportResult>;
-  pickCustomSourceJsonFile: () => Promise<{ name: string; content: string } | null>;
+  fetchCustomSourceUrl: (url: string, opts?: { jobId?: string }) => Promise<CustomSourceImportResult>;
+  cancelCustomSourceFetch: (jobId: string) => Promise<void>;
+  onCustomSourceImportProgress: (cb: (event: CustomSourceImportProgressEvent) => void) => () => void;
+  pickCustomSourceJsonFile: () => Promise<{ name: string; content: string; byteLength?: number } | null>;
+  customOpdsNameMap: Map<string, string>;
+  customRuleNameMap: Map<string, string>;
   checkCustomSourcesHealth: () => Promise<SourceHealthResult[]>;
   cacheStats: CacheStats | null;
   refreshCacheStats: () => Promise<void>;
@@ -176,6 +181,23 @@ function createOfflineStatuses(): Record<BookSource, ProviderSearchStatus> {
   return result;
 }
 
+function mergeDefinedPatch(base: ReaderSettings, patch: Partial<ReaderSettings>): ReaderSettings {
+  const next: ReaderSettings = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (key === 'cache') {
+      next.cache = {
+        ...DEFAULT_CACHE_SETTINGS,
+        ...base.cache,
+        ...(value as Partial<CacheSettings>),
+      };
+    } else {
+      Object.assign(next, { [key]: value });
+    }
+  }
+  return next;
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -191,6 +213,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [annotations, setAnnotations] = useState<BookAnnotation[]>([]);
   const [settings, setSettings] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
   const settingsRef = useRef<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const confirmedSettingsRef = useRef<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const pendingPatchesRef = useRef<Array<{ id: number; patch: Partial<ReaderSettings> }>>([]);
+  const patchSeqRef = useRef(0);
+  const recomputeOptimisticSettings = useCallback((): ReaderSettings => {
+    let next = confirmedSettingsRef.current;
+    for (const entry of pendingPatchesRef.current) {
+      next = mergeDefinedPatch(next, entry.patch);
+    }
+    return next;
+  }, []);
   const settingsWrite = useRef(Promise.resolve());
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab>('general');
@@ -243,13 +275,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...DEFAULT_READER_SETTINGS, ...loadedSettings,
           cache: { ...DEFAULT_CACHE_SETTINGS, ...loadedSettings.cache },
         };
-        settingsRef.current = mergedSettings;
-        setSettings(mergedSettings);
-        if (typeof document !== 'undefined') {
-          document.documentElement.dataset.theme = mergedSettings.theme;
-          document.documentElement.lang = mergedSettings.locale === 'zh' ? 'zh-CN' : 'en';
+        confirmedSettingsRef.current = mergedSettings;
+        const hydratedSettings = recomputeOptimisticSettings();
+        settingsRef.current = hydratedSettings;
+        setSettings(hydratedSettings);
+        if (typeof mergedSettings.customSourcesLoadError === 'string' && mergedSettings.customSourcesLoadError.trim()) {
+          addToast(
+            mergedSettings.locale === 'zh'
+              ? `自定义书源文件读取失败：${mergedSettings.customSourcesLoadError}（已保护磁盘原有数据，不会被空列表覆盖）`
+              : `Custom sources could not be loaded: ${mergedSettings.customSourcesLoadError} (existing disk data is protected from being overwritten)`,
+            'error',
+          );
         }
-        syncNativeSystemBars(mergedSettings.theme);
+        if (typeof document !== 'undefined') {
+          document.documentElement.dataset.theme = hydratedSettings.theme;
+          document.documentElement.lang = hydratedSettings.locale === 'zh' ? 'zh-CN' : 'en';
+        }
+        syncNativeSystemBars(hydratedSettings.theme);
         setLibrary(loadedLibrary);
         setAnnotations(loadedAnnotations);
         setStats(loadedStats);
@@ -264,7 +306,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [addToast, recomputeOptimisticSettings]);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -670,8 +712,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const seq = customSearchSeqRef.current;
     setIsCustomSearching(true);
     setHasCustomSearched(true);
-    const customOpdsFeeds = settingsRef.current.customOpdsFeeds ?? [];
-    const customRuleSources = settingsRef.current.customRuleSources ?? [];
 
     let resolvedSearchId: string | null = null;
     let latestMerged: BookRecord[] = [];
@@ -730,6 +770,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     customSearchTimerRef.current = window.setTimeout(() => {
       if (seq !== customSearchSeqRef.current) return;
+      const activeId = resolvedSearchId ?? customSearchIdRef.current;
+      if (activeId) void api.searchCancel(activeId).catch(() => {});
       cleanupStream();
       setIsCustomSearching(false);
       setCustomSearchError('检索超时，请稍后重试或检查书源连通性。');
@@ -738,11 +780,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       await settingsWrite.current;
       if (seq !== customSearchSeqRef.current) return;
+      // Backend reads persisted custom sources from dedicated storage — never send full arrays over IPC.
       const { searchId } = await api.searchStart({
         query,
         sources: ['opds', 'custom_rule'],
-        customOpdsFeeds,
-        customRuleSources,
       });
       if (seq !== customSearchSeqRef.current) {
         void api.searchCancel(searchId).catch(() => {});
@@ -766,11 +807,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!api.testCustomRule) return { ok: false, kind: 'rule', latencyMs: 0, error: '当前平台暂不支持规则测速' };
     return api.testCustomRule(rule);
   }, []);
-  const fetchCustomSourceUrl = useCallback(async (url: string): Promise<CustomSourceImportResult> => {
+  const fetchCustomSourceUrl = useCallback(async (url: string, opts?: { jobId?: string }): Promise<CustomSourceImportResult> => {
     if (!api.fetchCustomSourceUrl) return { opdsFeeds: [], ruleSources: [], errors: ['当前平台暂不支持网络导入'] };
-    return api.fetchCustomSourceUrl(url);
+    return api.fetchCustomSourceUrl(url, opts);
   }, []);
-  const pickCustomSourceJsonFile = useCallback(async (): Promise<{ name: string; content: string } | null> => {
+  const cancelCustomSourceFetch = useCallback(async (jobId: string): Promise<void> => {
+    if (!api.cancelCustomSourceFetch) return;
+    await api.cancelCustomSourceFetch(jobId);
+  }, []);
+  const onCustomSourceImportProgress = useCallback((cb: (event: CustomSourceImportProgressEvent) => void): (() => void) => {
+    if (!api.onCustomSourceImportProgress) return () => {};
+    return api.onCustomSourceImportProgress(cb);
+  }, []);
+  const pickCustomSourceJsonFile = useCallback(async (): Promise<{ name: string; content: string; byteLength?: number } | null> => {
     if (!api.pickCustomSourceJsonFile) return null;
     return api.pickCustomSourceJsonFile();
   }, []);
@@ -797,30 +846,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearCache = useCallback(() => cacheAction('cacheClear'), [cacheAction]);
   const runCacheCleanup = useCallback(() => cacheAction('cacheRunCleanup'), [cacheAction]);
 
-  const updateSettings = useCallback(async ({ cache, ...fields }: SettingsPatch) => {
+  const updateSettings = useCallback(async (patchInput: SettingsPatch, opts?: { rethrow?: boolean }): Promise<void> => {
+    const { cache, ...fields } = patchInput;
     if (fields.customOpdsFeeds !== undefined || fields.customRuleSources !== undefined) {
       clearCustomSearch();
     }
     const patch: Partial<ReaderSettings> = { ...fields };
     if (cache) patch.cache = { ...DEFAULT_CACHE_SETTINGS, ...settingsRef.current.cache, ...cache };
-    const next = { ...settingsRef.current, ...patch };
+    const id = ++patchSeqRef.current;
+    pendingPatchesRef.current = [...pendingPatchesRef.current, { id, patch }];
+    const next = recomputeOptimisticSettings();
     settingsRef.current = next;
     setSettings(next);
-    // Persist settings sequentially so rapid toggles never overwrite newer state with stale replies.
-    settingsWrite.current = settingsWrite.current.then(async () => {
+    // Persist sequentially so rapid toggles never overwrite newer state with stale replies.
+    const op = settingsWrite.current.then(async () => {
       try {
         const saved = await api.settingsUpdate(patch);
-        if (settingsRef.current === next) {
-          settingsRef.current = { ...next, ...saved };
-          setSettings(settingsRef.current);
-        }
-      } catch {
-        addToast(next.locale === 'zh' ? '设置未能保存，重启后可能失效。' : 'Settings could not be saved.', 'error');
+        pendingPatchesRef.current = pendingPatchesRef.current.filter(entry => entry.id !== id);
+        // Advance confirmed state from patch (covers source arrays omitted by lightweight replies)
+        // and saved (backend-normalized values win when present).
+        const confirmed = mergeDefinedPatch(
+          mergeDefinedPatch(confirmedSettingsRef.current, patch),
+          saved ?? {},
+        );
+        confirmedSettingsRef.current = confirmed;
+        const reconciled = recomputeOptimisticSettings();
+        settingsRef.current = reconciled;
+        setSettings(reconciled);
+      } catch (err) {
+        pendingPatchesRef.current = pendingPatchesRef.current.filter(entry => entry.id !== id);
+        const rolledBack = recomputeOptimisticSettings();
+        settingsRef.current = rolledBack;
+        setSettings(rolledBack);
+        if (opts?.rethrow) throw err;
+        addToast(rolledBack.locale === 'zh' ? '设置未能保存，重启后可能失效。' : 'Settings could not be saved.', 'error');
       }
     });
-    await settingsWrite.current;
+    settingsWrite.current = op.catch(() => {});
+    await op;
     if (cache) await refreshCacheStats();
-  }, [addToast, clearCustomSearch, refreshCacheStats]);
+  }, [addToast, clearCustomSearch, recomputeOptimisticSettings, refreshCacheStats]);
+
+  const customOpdsNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const feed of settings.customOpdsFeeds ?? []) map.set(feed.id, feed.name);
+    return map;
+  }, [settings.customOpdsFeeds]);
+
+  const customRuleNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rule of settings.customRuleSources ?? []) map.set(rule.id, rule.name);
+    return map;
+  }, [settings.customRuleSources]);
 
   const openExternal = useCallback(async () => {
     // Pure-local edition never opens online links.
@@ -876,7 +953,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       opdsTestFeed,
       testCustomRule,
       fetchCustomSourceUrl,
+      cancelCustomSourceFetch,
+      onCustomSourceImportProgress,
       pickCustomSourceJsonFile,
+      customOpdsNameMap,
+      customRuleNameMap,
       checkCustomSourcesHealth,
       cacheStats,
       refreshCacheStats,
@@ -906,6 +987,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [
       addToast,
       annotations,
+      cancelCustomSourceFetch,
       checkCustomSourcesHealth,
       clearCustomSearch,
       clearReaderTargetChapter,
@@ -919,6 +1001,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dismissToast,
       exportMarkdown,
       fetchCustomSourceUrl,
+      onCustomSourceImportProgress,
+      customOpdsNameMap,
+      customRuleNameMap,
       hasCustomSearched,
       hasImportedSources,
       importLocalBooks,

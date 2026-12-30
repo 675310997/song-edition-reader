@@ -13,7 +13,7 @@ export function BookCard({ book, libraryEntry, compact = false }: {
   libraryEntry?: LibraryEntry;
   compact?: boolean;
 }) {
-  const { libraryMap, openBookDetail, openBook, settings } = useAppStore();
+  const { libraryMap, openBookDetail, openBook, settings, customOpdsNameMap, customRuleNameMap } = useAppStore();
   const { locale } = settings;
   const entry = libraryEntry ?? libraryMap.get(book.id);
   const percent = entry?.progress?.percent ?? 0;
@@ -25,8 +25,8 @@ export function BookCard({ book, libraryEntry, compact = false }: {
       : (locale === 'zh' ? '未读' : 'Unread');
   const isCustomSource = book.source === 'opds' || book.source === 'custom_rule';
   const customSourceName = book.source === 'opds'
-    ? settings.customOpdsFeeds?.find(f => f.id === book.opdsFeedId)?.name || book.copyright?.licenseName || 'OPDS'
-    : settings.customRuleSources?.find(r => r.id === book.customSourceId)?.name || book.copyright?.licenseName || (locale === 'zh' ? '规则' : 'Rule');
+    ? (book.opdsFeedId ? customOpdsNameMap.get(book.opdsFeedId) : undefined) || book.copyright?.licenseName || 'OPDS'
+    : (book.customSourceId ? customRuleNameMap.get(book.customSourceId) : undefined) || book.copyright?.licenseName || (locale === 'zh' ? '规则' : 'Rule');
   const formatLabel = getBookFormatLabel(book);
   const desc = plainDescription(book.description) || book.authors.join(' · ') || (locale === 'zh' ? '佚名' : 'Unknown');
 

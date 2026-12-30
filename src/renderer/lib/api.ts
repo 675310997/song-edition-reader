@@ -1,10 +1,11 @@
-import { DEFAULT_READER_SETTINGS } from '../../shared/constants';
+import { DEFAULT_CACHE_SETTINGS, DEFAULT_READER_SETTINGS } from '../../shared/constants';
 import {
   getBundledBookContent,
   getBundledSampleBooks,
   isBundledPath,
 } from '../../shared/bundledBooks';
-import { MAX_CUSTOM_IMPORT_BYTES } from '../../shared/customSourceParser';
+import { customImportLimitError, MAX_CUSTOM_IMPORT_BYTES, utf8ByteLength } from '../../shared/customSourceParser';
+import { createCustomSourceStorage } from '../../mobile/customSourceStorage';
 import type {
   AppMeta,
   ExportMarkdownResult,
@@ -148,7 +149,41 @@ function applyMetaPatch(book: BookRecord, patch: { title?: string; authors?: str
 }
 
 function createMockFolioApi(): FolioApi {
-  let settings: ReaderSettings = { ...DEFAULT_READER_SETTINGS };
+  let settings: ReaderSettings = { ...DEFAULT_READER_SETTINGS, cache: { ...DEFAULT_CACHE_SETTINGS } };
+  const customSourceStorage = typeof indexedDB !== 'undefined' ? createCustomSourceStorage() : null;
+  let sourcesHydrated = false;
+  let customSourcesLoadError: string | undefined;
+  let memorySources = {
+    customOpdsFeeds: [...(settings.customOpdsFeeds ?? [])],
+    customRuleSources: [...(settings.customRuleSources ?? [])],
+  };
+  let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+
+  const ensureSourcesLoaded = async (): Promise<void> => {
+    if (!customSourceStorage || sourcesHydrated) return;
+    try {
+      const stored = await customSourceStorage.load();
+      if (stored) {
+        memorySources = {
+          customOpdsFeeds: stored.customOpdsFeeds,
+          customRuleSources: stored.customRuleSources,
+        };
+      }
+      sourcesHydrated = true;
+      customSourcesLoadError = undefined;
+    } catch (err) {
+      customSourcesLoadError = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  const settingsSnapshot = (): ReaderSettings => ({
+    ...settings,
+    cache: { ...DEFAULT_CACHE_SETTINGS, ...settings.cache },
+    customOpdsFeeds: [...memorySources.customOpdsFeeds],
+    customRuleSources: [...memorySources.customRuleSources],
+    ...(customSourcesLoadError ? { customSourcesLoadError } : {}),
+  });
+
   const library: LibraryEntry[] = getBundledSampleBooks().map(createBundledLibraryEntry);
   const annotations: BookAnnotation[] = [];
   const listeners = new Set<(event: SearchStreamEvent) => void>();
@@ -253,12 +288,18 @@ function createMockFolioApi(): FolioApi {
         input.click();
       });
       if (!file) return null;
-      if (file.size > MAX_CUSTOM_IMPORT_BYTES) throw new Error('导入文件超过 2 MB 上限');
+      if (file.size > MAX_CUSTOM_IMPORT_BYTES) throw new Error(customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'file'));
       const content = await file.text();
-      if (new TextEncoder().encode(content).byteLength > MAX_CUSTOM_IMPORT_BYTES) {
-        throw new Error('导入内容超过 2 MB 上限');
+      if (utf8ByteLength(content) > MAX_CUSTOM_IMPORT_BYTES) {
+        throw new Error(customImportLimitError(MAX_CUSTOM_IMPORT_BYTES, 'content'));
       }
-      return { name: file.name, content };
+      return { name: file.name, content, byteLength: file.size };
+    },
+    async cancelCustomSourceFetch() {
+      // no-op in browser preview
+    },
+    onCustomSourceImportProgress() {
+      return () => {};
     },
     async checkSourceHealth() {
       return [];
@@ -351,11 +392,37 @@ function createMockFolioApi(): FolioApi {
       return { canceled: false, markdown };
     },
     async settingsGet() {
-      return { ...settings };
+      await ensureSourcesLoaded();
+      return settingsSnapshot();
     },
     async settingsUpdate(patch) {
-      settings = { ...settings, ...patch };
-      return { ...settings };
+      const run = settingsWriteQueue.then(async () => {
+        await ensureSourcesLoaded();
+        const { customOpdsFeeds, customRuleSources, cache, ...light } = patch ?? {};
+        if (customOpdsFeeds !== undefined || customRuleSources !== undefined) {
+          const nextSources = {
+            customOpdsFeeds: customOpdsFeeds !== undefined ? customOpdsFeeds : memorySources.customOpdsFeeds,
+            customRuleSources: customRuleSources !== undefined ? customRuleSources : memorySources.customRuleSources,
+          };
+          if (customSourceStorage) {
+            await customSourceStorage.save(nextSources);
+          }
+          memorySources = {
+            customOpdsFeeds: [...nextSources.customOpdsFeeds],
+            customRuleSources: [...nextSources.customRuleSources],
+          };
+          sourcesHydrated = true;
+          customSourcesLoadError = undefined;
+        }
+        settings = {
+          ...settings,
+          ...light,
+          cache: { ...DEFAULT_CACHE_SETTINGS, ...settings.cache, ...(cache ?? {}) },
+        };
+        return settingsSnapshot();
+      });
+      settingsWriteQueue = run.catch(() => {});
+      return run;
     },
     async importLocalBooks() {
       return [];
@@ -431,9 +498,21 @@ function createLazyCapacitorProxy(): FolioApi {
     testCustomRule: (rule) => load().then((a) => a.testCustomRule
       ? a.testCustomRule(rule)
       : { ok: false, kind: 'rule' as const, latencyMs: 0, error: '当前平台暂不支持规则测速' }),
-    fetchCustomSourceUrl: (url) => load().then((a) => a.fetchCustomSourceUrl
-      ? a.fetchCustomSourceUrl(url)
+    fetchCustomSourceUrl: (url, opts) => load().then((a) => a.fetchCustomSourceUrl
+      ? a.fetchCustomSourceUrl(url, opts)
       : { opdsFeeds: [], ruleSources: [], errors: ['当前平台暂不支持网络导入'] }),
+    cancelCustomSourceFetch: (jobId) => load().then((a) => a.cancelCustomSourceFetch
+      ? a.cancelCustomSourceFetch(jobId)
+      : undefined),
+    onCustomSourceImportProgress(cb) {
+      let unsub: (() => void) | null = null;
+      let disposed = false;
+      void load().then((a) => {
+        if (disposed) return;
+        unsub = a.onCustomSourceImportProgress ? a.onCustomSourceImportProgress(cb) : null;
+      });
+      return () => { disposed = true; unsub?.(); };
+    },
     pickCustomSourceJsonFile: () => load().then((a) => a.pickCustomSourceJsonFile ? a.pickCustomSourceJsonFile() : null),
     checkSourceHealth: (sources) => load().then((a) => a.checkSourceHealth ? a.checkSourceHealth(sources) : []),
     libraryList: () => load().then((a) => a.libraryList()),

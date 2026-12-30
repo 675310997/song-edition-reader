@@ -348,6 +348,7 @@ async function stepReaderImmersiveAndPanel() {
   })()`);
   if (!ch2Title) throw new Error('Chapter 2 heading not found in pre-mounted section 1');
 
+  await send('Page.bringToFront').catch(() => {});
   await evaluate(`(() => {
     const vp = document.querySelector('[data-testid="reader-viewport"]');
     const sec1 = vp.querySelector('section[data-chapter-index="1"]');
@@ -521,6 +522,7 @@ async function stepSongciVerticalAndPaginated() {
 
 // Step 5: Settings (阅读与导入 / 自定义书源 / 存储与缓存) + custom-source import -> scope toggle -> clean reset.
 async function stepSettingsLocal() {
+  const errorsBeforeCustomSources = summary.errors.length;
   await evaluate(`document.querySelector('[data-testid="reader-back-btn"]').click(); true`);
   await waitFor(`!!document.querySelector('[data-testid="bookshelf-view"]')`, 10_000, 'bookshelf before settings');
   const outOfBoxScope = await evaluate(`!!document.querySelector('[data-testid="search-scope-toggle"]')`);
@@ -579,6 +581,128 @@ async function stepSettingsLocal() {
   await sleep(300);
   await screenshot('song-custom-sources-empty.png');
 
+  // 5a-2. All three import tabs must use the dynamic 256 MB limit and never mention the stale legacy limit.
+  const limitCopyCheck = await evaluate(`(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const panel = document.querySelector('[data-testid="custom-sources-panel"]');
+    const results = {};
+    for (const tab of ['url', 'file', 'paste']) {
+      panel.querySelector('[data-testid="custom-import-tab-' + tab + '"]').click();
+      await sleep(90);
+      const t = panel.textContent || '';
+      results[tab] = { has2MB: t.includes('2 MB'), has256MB: t.includes('256 MB') };
+    }
+    const ta = panel.querySelector('[data-testid="custom-json-textarea"]');
+    return { results, textareaHasMaxLength: !!ta && ta.hasAttribute('maxlength') };
+  })()`);
+  if (
+    limitCopyCheck.results.url.has2MB || limitCopyCheck.results.file.has2MB || limitCopyCheck.results.paste.has2MB
+    || !limitCopyCheck.results.url.has256MB || !limitCopyCheck.results.file.has256MB
+    || limitCopyCheck.textareaHasMaxLength
+  ) {
+    throw new Error('Custom sources import limit copy / textarea maxLength invalid: ' + JSON.stringify(limitCopyCheck));
+  }
+
+  // 5a-3. Paginated preview (50/page) + search + cross-page select-all + error capping in real Electron async parse.
+  await evaluate(`(() => {
+    const items = Array.from({ length: 120 }, (_, i) => ({
+      type: 'opds', name: '分页书源 ' + i, url: 'https://example.org/opds/' + i, group: i % 2 === 0 ? '偶数组' : '奇数组',
+    }));
+    const el = document.querySelector('[data-testid="custom-json-textarea"]');
+    const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    set.call(el, JSON.stringify(items));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(60);
+  await evaluate(`document.querySelector('[data-testid="custom-json-parse-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-preview-pagination"]')`, 15_000, 'async worker preview with pagination (120 items)');
+  const pagCheck = await evaluate(`(() => {
+    const pv = document.querySelector('[data-testid="custom-import-preview"]');
+    return {
+      rendered: pv.querySelectorAll('[data-testid="custom-import-item-checkbox"]').length,
+      pageText: (pv.querySelector('[data-testid="custom-preview-pagination"]')?.textContent || '').replace(/\\s+/g, ' '),
+      hasSearch: !!pv.querySelector('[data-testid="custom-preview-search"]'),
+      hasSelectAll: !!pv.querySelector('[data-testid="custom-import-select-all"]'),
+      internalOverflow: pv.scrollWidth - pv.clientWidth,
+    };
+  })()`);
+  if (pagCheck.rendered !== 50 || !pagCheck.pageText.includes('1 / 3') || !pagCheck.hasSearch || !pagCheck.hasSelectAll || pagCheck.internalOverflow > 0) {
+    throw new Error('Preview pagination assertions failed: ' + JSON.stringify(pagCheck));
+  }
+  // Cross-page select-all: unselect all 120, reselect all 120, turn to page 2, verify count label persists.
+  await evaluate(`(() => {
+    const pv = document.querySelector('[data-testid="custom-import-preview"]');
+    const all = pv.querySelector('[data-testid="custom-import-select-all"]');
+    all.click();
+    all.click();
+    pv.querySelector('[data-testid="custom-preview-pagination-next"]').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('[data-testid="custom-preview-pagination"]')?.textContent || '').includes('2 / 3')`, 5_000, 'preview page 2 active');
+  const crossPageCount = await evaluate(`(document.querySelector('[data-testid="custom-import-preview"]')?.textContent || '').includes('已选 120 / 120 项')`);
+  if (!crossPageCount) throw new Error('Cross-page select-all lost selection count on page 2');
+
+  // Preview search filter -> secondary select-filtered action appears and preserves other selections.
+  await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="custom-preview-search"]');
+    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    set.call(el, '奇数组');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-import-select-filtered"]')`, 5_000, 'select-filtered button appears for active filter');
+  await evaluate(`(() => { document.querySelector('[data-testid="custom-import-select-filtered"]').click(); return true; })()`);
+  await waitFor(`(document.querySelector('[data-testid="custom-import-select-filtered"]')?.textContent || '').includes('选择当前筛选结果 (60)')`, 5_000, 'filtered deselect updates label');
+  const filteredState = await evaluate(`({
+    label: document.querySelector('[data-testid="custom-import-select-filtered"]')?.textContent || '',
+    pvText: document.querySelector('[data-testid="custom-import-preview"]')?.textContent || '',
+  })`);
+  if (!filteredState.pvText.includes('已选 60 / 120 项')) {
+    throw new Error('Filtered deselect should preserve the other 60 items: ' + JSON.stringify(filteredState));
+  }
+  await evaluate(`(() => { document.querySelector('[data-testid="custom-import-select-filtered"]').click(); return true; })()`);
+  await waitFor(`(document.querySelector('[data-testid="custom-import-select-filtered"]')?.textContent || '').includes('取消当前筛选 (60)') && (document.querySelector('[data-testid="custom-import-preview"]')?.textContent || '').includes('已选 120 / 120 项')`, 5_000, 'filtered reselect restores all 120');
+  // Cancel preview cleanly (does not import these 120 synthetic feeds).
+  await evaluate(`document.querySelector('[data-testid="custom-import-cancel-btn"]').click(); true`);
+  await waitFor(`!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-sources-empty"]')`, 5_000, 'preview canceled back to clean empty state');
+
+  // 5a-4. Large paste (>= 200,000 chars) -> summary buffer (textarea stays small) -> background parse -> preview.
+  const largePasteCheck = await evaluate(`(() => {
+    const bigItems = Array.from({ length: 5000 }, (_, i) => ({
+      type: 'opds', name: '大文本书源 ' + i, url: 'https://example.org/large/' + i,
+    }));
+    const raw = JSON.stringify(bigItems);
+    const dt = new DataTransfer();
+    dt.setData('text/plain', raw);
+    const ta = document.querySelector('[data-testid="custom-json-textarea"]');
+    const evt = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    const notPrevented = ta.dispatchEvent(evt);
+    return { charLength: raw.length, defaultPrevented: !notPrevented };
+  })()`);
+  if (largePasteCheck.charLength < 200_000 || !largePasteCheck.defaultPrevented) {
+    throw new Error('Large paste event was not intercepted: ' + JSON.stringify(largePasteCheck));
+  }
+  await waitFor(`!!document.querySelector('[data-testid="custom-large-paste-summary"]')`, 5_000, 'large paste summary box shown');
+  const stagedBox = await evaluate(`(() => ({
+    taValueLen: (document.querySelector('[data-testid="custom-json-textarea"]')?.value || '').length,
+    hasClear: !!document.querySelector('[data-testid="custom-large-paste-clear-btn"]'),
+    summaryLen: (document.querySelector('[data-testid="custom-large-paste-summary"]')?.textContent || '').length,
+  }))()`);
+  if (stagedBox.taValueLen > 1000 || !stagedBox.hasClear || stagedBox.summaryLen === 0) {
+    throw new Error('Large paste leaked into textarea or summary missing: ' + JSON.stringify(stagedBox));
+  }
+  await evaluate(`document.querySelector('[data-testid="custom-json-parse-btn"]').click(); true`);
+  await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]')`, 20_000, 'large paste parsed asynchronously into preview');
+  const largePreviewCount = await evaluate(`(document.querySelector('[data-testid="custom-import-preview"]')?.textContent || '').includes('已选 5000 / 5000 项')`);
+  if (!largePreviewCount) throw new Error('Large paste preview missing expected 5,000 selected items');
+  await evaluate(`(() => {
+    document.querySelector('[data-testid="custom-import-cancel-btn"]').click();
+    document.querySelector('[data-testid="custom-large-paste-clear-btn"]')?.click();
+    return true;
+  })()`);
+  await waitFor(`!document.querySelector('[data-testid="custom-import-preview"]') && !document.querySelector('[data-testid="custom-large-paste-summary"]')`, 5_000, 'large paste preview and summary cleared');
+
   // 5b. Paste a neutral synthetic Legado-style JSON rule (example.org only) -> preview -> import.
   const syntheticRule = [{
     bookSourceName: '松烟示例规则',
@@ -612,7 +736,8 @@ async function stepSettingsLocal() {
   })()`);
   await sleep(80);
   await evaluate(`document.querySelector('[data-testid="custom-json-parse-btn"]').click(); true`);
-  await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-import-overwrite"]')`, 5_000, 'import preview shown');
+  await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-import-overwrite"]')`, 15_000, 'import preview shown via async worker parse');
+  await waitFor(`!document.querySelector('[data-testid="custom-json-parse-btn"]')?.disabled`, 5_000, 'parse trigger re-enabled after parse');
 
   const previewCheck = await evaluate(`(() => {
     const pv = document.querySelector('[data-testid="custom-import-preview"]');
@@ -687,7 +812,13 @@ async function stepSettingsLocal() {
   })()`);
   await sleep(200);
 
-  return `3 tabs [${cleanCheck.tabs.join(', ')}]; empty→import→scope-toggle→delete→empty transitions clean; zero built-in sources`;
+  if (summary.errors.length !== errorsBeforeCustomSources) {
+    throw new Error('Console/CSP/runtime errors during custom source Worker flow: ' + JSON.stringify(summary.errors.slice(errorsBeforeCustomSources)));
+  }
+  const panel2MBLeftover = await evaluate(`!document.querySelector('[data-testid="custom-sources-panel"]')?.textContent?.includes('2 MB') ?? true`);
+  if (!panel2MBLeftover) throw new Error('Stale legacy size-limit copy remains on custom sources screen');
+
+  return `3 tabs [${cleanCheck.tabs.join(', ')}]; async worker parse + 50/page pagination + filtered select + 200k-char paste summary verified; zero legacy size copy, zero CSP/console errors; empty→import→scope-toggle→delete→empty clean`;
 }
 
 // Step 6: Mobile portrait 390x844 — all journeys with strict 0px horizontal overflow.
@@ -929,6 +1060,36 @@ async function stepMobilePortrait() {
     await waitFor(`!!document.querySelector('[data-testid="custom-json-textarea"]')`, 5_000, 'mobile paste tab');
     await sleep(200);
     await assertMobileNoOverflow('mobile custom sources paste');
+    const mobile2MB = await evaluate(`(document.querySelector('[data-testid="custom-sources-panel"]')?.textContent || '').includes('2 MB')`);
+    if (mobile2MB) throw new Error('Mobile custom sources still contains legacy size-limit text');
+
+    // Mobile paginated preview + search filter hold 0px horizontal overflow at 390x844.
+    await evaluate(`(() => {
+      const items = Array.from({ length: 75 }, (_, i) => ({
+        type: 'opds', name: '移动书源 ' + i, url: 'https://example.org/m/' + i, group: i % 2 ? '乙' : '甲',
+      }));
+      const el = document.querySelector('[data-testid="custom-json-textarea"]');
+      const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      set.call(el, JSON.stringify(items));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(60);
+    await evaluate(`document.querySelector('[data-testid="custom-json-parse-btn"]').click(); true`);
+    await waitFor(`!!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-preview-pagination"]')`, 15_000, 'mobile async preview with pagination');
+    await assertMobileNoOverflow('mobile custom sources preview');
+    await evaluate(`(() => {
+      const el = document.querySelector('[data-testid="custom-preview-search"]');
+      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      set.call(el, '甲');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await waitFor(`!!document.querySelector('[data-testid="custom-import-select-filtered"]')`, 5_000, 'mobile select-filtered button');
+    await assertMobileNoOverflow('mobile custom sources preview filter');
+    await evaluate(`document.querySelector('[data-testid="custom-import-cancel-btn"]').click(); true`);
+    await waitFor(`!document.querySelector('[data-testid="custom-import-preview"]') && !!document.querySelector('[data-testid="custom-sources-empty"]')`, 5_000, 'mobile preview canceled cleanly');
+
     await evaluate(`document.querySelector('[data-testid="settings-modal"] header button[aria-label]').click(); true`);
     await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, 5_000, 'mobile settings closed');
 
@@ -962,6 +1123,8 @@ async function main() {
     '.',
     `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${tempUserDataDir}`,
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
   ], {
     cwd: repoRoot,
     env: childEnv,

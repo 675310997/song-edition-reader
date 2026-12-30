@@ -16,6 +16,8 @@ export const BookDetailModal: React.FC = () => {
     toggleShelf,
     removeFromShelf,
     updateBookMeta,
+    customOpdsNameMap,
+    customRuleNameMap,
   } = useAppStore();
   const { locale } = settings;
 
@@ -47,8 +49,8 @@ export const BookDetailModal: React.FC = () => {
   const hasProgress = percent > 0 || Boolean(entry?.lastOpenedAt) || minutes > 0;
   const isCustomSource = liveBook.source === 'opds' || liveBook.source === 'custom_rule';
   const customSourceName = liveBook.source === 'opds'
-    ? settings.customOpdsFeeds?.find(f => f.id === liveBook.opdsFeedId)?.name || liveBook.copyright?.licenseName || 'OPDS'
-    : settings.customRuleSources?.find(r => r.id === liveBook.customSourceId)?.name || liveBook.copyright?.licenseName || (zh ? '规则' : 'Rule');
+    ? (liveBook.opdsFeedId ? customOpdsNameMap.get(liveBook.opdsFeedId) : undefined) || liveBook.copyright?.licenseName || 'OPDS'
+    : (liveBook.customSourceId ? customRuleNameMap.get(liveBook.customSourceId) : undefined) || liveBook.copyright?.licenseName || (zh ? '规则' : 'Rule');
 
   const cleanDescription = (liveBook.description ?? '')
     .replace(/<[^>]+>/g, ' ')
