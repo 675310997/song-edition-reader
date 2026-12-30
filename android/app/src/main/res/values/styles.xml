@@ -2,13 +2,13 @@
 <resources>
 
     <!-- Song Edition (宋刻新印) xuan-paper & vermilion-seal theme -->
-    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+    <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
         <item name="colorAccent">@color/colorAccent</item>
         <item name="android:windowBackground">@color/folioPaper</item>
         <item name="android:statusBarColor">@color/folioPaper</item>
-        <item name="android:navigationBarColor">@color/folioNavBar</item>
+        <item name="android:navigationBarColor">@color/folioPaper</item>
         <item name="android:textColorPrimary">@color/folioInk</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
@@ -23,7 +23,7 @@
         <item name="colorAccent">@color/colorAccent</item>
         <item name="android:windowBackground">@color/folioPaper</item>
         <item name="android:statusBarColor">@color/folioPaper</item>
-        <item name="android:navigationBarColor">@color/folioNavBar</item>
+        <item name="android:navigationBarColor">@color/folioPaper</item>
         <item name="android:textColorPrimary">@color/folioInk</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
@@ -34,7 +34,7 @@
         <item name="android:background">@color/folioPaper</item>
         <item name="android:windowBackground">@color/folioPaper</item>
         <item name="android:statusBarColor">@color/folioPaper</item>
-        <item name="android:navigationBarColor">@color/folioNavBar</item>
+        <item name="android:navigationBarColor">@color/folioPaper</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
     </style>

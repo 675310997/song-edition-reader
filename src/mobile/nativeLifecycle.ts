@@ -3,6 +3,16 @@ import { KeepAwake } from '@capacitor-community/keep-awake';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { isCapacitorNative } from './capacitorHttp';
 
+export function syncNativeSystemBars(bgHex: string, isLight: boolean): void {
+  if (typeof window === 'undefined' || !/^#[0-9a-fA-F]{6}$/.test(bgHex)) return;
+  try {
+    (window as { FolioSystemBar?: { setBarStyle?: (bg: string, light: boolean) => void } })
+      .FolioSystemBar?.setBarStyle?.(bgHex, isLight);
+  } catch {
+    // 桌面、浏览器和旧版原生外壳都可以独立切换页面主题。
+  }
+}
+
 let wakeSeq = 0;
 let wakeQueue: Promise<void> = Promise.resolve();
 

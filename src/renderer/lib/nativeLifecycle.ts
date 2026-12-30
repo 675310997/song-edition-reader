@@ -1,6 +1,45 @@
+import type { ReaderTheme } from '../../shared/types';
 import { isNativeMobileRuntime } from './api';
 
 type NativeLifecycleModule = typeof import('../../mobile/nativeLifecycle');
+
+const SYSTEM_BAR_STYLES: Record<ReaderTheme, { bg: string; isLight: boolean }> = {
+  purewhite: { bg: '#FFFFFF', isLight: true },
+  paper: { bg: '#F3EEE3', isLight: true },
+  bean: { bg: '#DCECD8', isLight: true },
+  mistblue: { bg: '#DCE6F2', isLight: true },
+  warm: { bg: '#F4E8CE', isLight: true },
+  sepia: { bg: '#F4ECD8', isLight: true },
+  sage: { bg: '#E6ECE4', isLight: true },
+  oled: { bg: '#000000', isLight: false },
+  charcoal: { bg: '#1A1C20', isLight: false },
+  softink: { bg: '#26282C', isLight: false },
+  midnight: { bg: '#141619', isLight: false },
+};
+
+export function syncNativeSystemBars(theme: ReaderTheme): void {
+  const style = SYSTEM_BAR_STYLES[theme] ?? SYSTEM_BAR_STYLES.paper;
+  try {
+    if (typeof document !== 'undefined') {
+      let meta = document.querySelector('meta[name="theme-color"]');
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', 'theme-color');
+        document.head?.appendChild(meta);
+      }
+      meta.setAttribute('content', style.bg);
+    }
+    if (typeof window !== 'undefined') {
+      (
+        window as {
+          FolioSystemBar?: { setBarStyle?: (bg: string, light: boolean) => void };
+        }
+      ).FolioSystemBar?.setBarStyle?.(style.bg, style.isLight);
+    }
+  } catch {
+    // Electron / Web environments have no native bar bridge — safe no-op.
+  }
+}
 
 let modulePromise: Promise<NativeLifecycleModule | null> | null = null;
 
